@@ -8,7 +8,7 @@
 <link rel="icon" href="logo.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500&family=Fraunces:opsz,wght@9..144,400;9..144,500&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -19,6 +19,7 @@
   <nav aria-label="Sections">
     <a href="#direction">Direction</a>
     <a href="#demo">Demo</a>
+    <a href="#watch">Watch</a>
     <a href="#cycle">Sync cycle</a>
     <a href="#compare">Compare</a>
     <a href="#shields">Shields</a>
@@ -29,6 +30,7 @@
 
 <main id="main">
 <section class="hero" id="top">
+  <canvas class="hero-web" aria-hidden="true"></canvas>
   <div class="hero-text">
     <p class="kicker"><span class="sig">⇄</span> v2.28.2 · Linux, macOS, Windows</p>
     <h1>Git autopilot, one way or both</h1>
@@ -125,12 +127,76 @@
   </div>
 </section>
 
+<section class="chapter" id="watch">
+  <header class="ch-head">
+    <p class="ch-num">Plate II</p>
+    <h2>Watch it work</h2>
+    <p class="ch-lede"><code>syncalibur watch</code> opens a live monitor for one repository: the push lane, the pull lane when two-way is on, every event the daemon logs, and the state of the branch. It is a real prompt: type <code>help</code>, <code>syncalibur status</code> or <code>syncalibur watch</code>. Inside the monitor, <kbd>s</kbd>, <kbd>p</kbd> and <kbd>q</kbd> work like the real one.</p>
+  </header>
+
+  <div class="plate shell" tabindex="-1">
+    <div class="plate-bar">
+      <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="plate-title">yusuf@laptop: ~/code/api</span>
+      <div class="plate-ctl">
+        <button type="button" class="btn btn-small" data-watch-dir="two" aria-pressed="true">Two-way</button>
+        <button type="button" class="btn btn-small" data-watch-dir="one" aria-pressed="false">One-way</button>
+      </div>
+    </div>
+    <pre class="term-head" aria-hidden="true"></pre>
+    <div class="term-scroll">
+      <pre class="term-screen"></pre>
+      <label class="term-prompt"><span class="w-ok">yusuf@laptop</span>:<span class="w-sync">~/code/api</span>$ <input class="term-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Type a command"></label>
+    </div>
+  </div>
+</section>
+
 <section class="chapter" id="cycle">
   <header class="ch-head">
     <p class="ch-num">Chapter II</p>
     <h2>Fetch, check, rebase, push</h2>
     <p class="ch-lede">In two-way repositories, every 45 seconds or right away with <code>syncalibur pull</code>, the pull loop runs beside the push loop.</p>
   </header>
+  <figure class="sketch" role="img" aria-label="Commit graph: a laptop commits twice while the VPS pushes one commit; Syncalibur checks the merge in memory, replays the laptop commits on top and pushes">
+    <svg viewBox="0 0 960 320" aria-hidden="true">
+      <defs>
+        <filter id="pencil" x="-5%" y="-5%" width="110%" height="110%">
+          <feTurbulence type="fractalNoise" baseFrequency="0.04" numOctaves="2" seed="3" result="n"/>
+          <feDisplacementMap in="SourceGraphic" in2="n" scale="3.5"/>
+        </filter>
+        <marker id="tip" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M1 1 L9 5 L1 9" fill="none" stroke="currentColor" stroke-width="1.4"/>
+        </marker>
+      </defs>
+      <g filter="url(#pencil)" fill="none" stroke-linecap="round">
+        <path class="ink" style="--d:0" pathLength="1" d="M40 120 C 300 117, 600 123, 880 119"/>
+        <path class="ink faint" style="--d:0.1" pathLength="1" d="M42 124 C 300 122, 600 127, 878 124"/>
+        <path class="ink gold" style="--d:0.5" pathLength="1" d="M250 120 C 290 160, 300 230, 360 236 L 520 238"/>
+        <path class="ink sync" style="--d:1.1" pathLength="1" marker-end="url(#tip)" d="M420 40 C 425 70, 425 90, 422 108"/>
+        <path class="ink gold dash" style="--d:1.7" pathLength="1" marker-end="url(#tip)" d="M380 230 C 450 200, 520 160, 585 132"/>
+        <path class="ink gold dash" style="--d:1.9" pathLength="1" marker-end="url(#tip)" d="M500 232 C 580 200, 650 160, 705 132"/>
+        <path class="ink" style="--d:2.4" pathLength="1" marker-end="url(#tip)" d="M820 116 C 850 90, 870 70, 900 50"/>
+        <path class="ink faint" style="--d:2.2" pathLength="1" d="M560 290 C 610 284, 700 286, 760 282"/>
+      </g>
+      <g class="dots" filter="url(#pencil)">
+        <circle style="--d:0.2" cx="130" cy="120" r="11"/>
+        <circle style="--d:0.3" cx="250" cy="120" r="11"/>
+        <circle class="sync" style="--d:1.3" cx="420" cy="120" r="11"/>
+        <circle class="gold" style="--d:0.8" cx="380" cy="236" r="11"/>
+        <circle class="gold" style="--d:0.9" cx="500" cy="238" r="11"/>
+        <circle class="gold" style="--d:2.1" cx="600" cy="120" r="11"/>
+        <circle class="gold" style="--d:2.2" cx="720" cy="120" r="11"/>
+      </g>
+      <g class="hand">
+        <text style="--d:0.1" x="40" y="96">origin/main</text>
+        <text style="--d:0.7" x="250" y="292">your laptop, two commits</text>
+        <text class="sync" style="--d:1.2" x="436" y="44">the vps pushed one</text>
+        <text style="--d:1.9" x="560" y="270">merge checked in memory: clean</text>
+        <text class="gold" style="--d:2.2" x="610" y="92">replayed on top</text>
+        <text style="--d:2.6" x="852" y="40">push</text>
+      </g>
+    </svg>
+  </figure>
   <ol class="steps">
     <li>
       <span class="step-n">01</span>
@@ -264,5 +330,12 @@ syncalibur fleet status</pre>
 </footer>
 
 <script src="app.js"></script>
+<script src="term.js"></script>
+<script src="hero.js"></script>
+<script>
+  // Draw the sketch once it scrolls into view
+  new IntersectionObserver((en, ob) => { en.forEach((e) => { if (e.isIntersecting) { e.target.classList.add("drawn"); ob.unobserve(e.target); } }); }, { threshold: 0.4 })
+    .observe(document.querySelector(".sketch"));
+</script>
 </body>
 </html>
