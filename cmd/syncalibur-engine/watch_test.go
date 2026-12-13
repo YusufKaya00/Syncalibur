@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -80,5 +84,91 @@ func TestAppendEventCollapsesSettle(t *testing.T) {
 	}
 	if len(evs) != 3 || !evs[0].Time.Equal(ev("commit", 2).Time) || !evs[2].Time.Equal(ev("commit", 4).Time) {
 		t.Fatalf("max: %+v", evs)
+	}
+}
+
+func tailWrite(t *testing.T, p, s string, appendMode bool) {
+	t.Helper()
+	flag := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if appendMode {
+		flag = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	}
+	f, err := os.OpenFile(p, flag, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func tailRead(t *testing.T, tl *logTail, want []string) {
+	t.Helper()
+	got, err := tl.readNew()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestTailReadsOnlyNew(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "l")
+	tailWrite(t, p, "a\nb\n", false)
+	tl := &logTail{path: p}
+	tailRead(t, tl, []string{"a", "b"})
+	tailWrite(t, p, "c\n", true)
+	tailRead(t, tl, []string{"c"})
+	tailRead(t, tl, nil)
+}
+
+func TestTailHoldsPartialLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "l")
+	tailWrite(t, p, "a\nhal", false)
+	tl := &logTail{path: p}
+	tailRead(t, tl, []string{"a"})
+	tailWrite(t, p, "f\n", true)
+	tailRead(t, tl, []string{"half"})
+}
+
+func TestTailRestartsAfterTruncate(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "l")
+	tailWrite(t, p, "a\nb\nc\n", false)
+	tl := &logTail{path: p}
+	tailRead(t, tl, []string{"a", "b", "c"})
+	tailWrite(t, p, "x\n", false)
+	tailRead(t, tl, []string{"x"})
+}
+
+func TestTailMissingFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "l")
+	tl := &logTail{path: p}
+	tailRead(t, tl, nil)
+	tailWrite(t, p, "a\n", false)
+	tailRead(t, tl, []string{"a"})
+}
+
+func TestLastLines(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "l")
+	var sb strings.Builder
+	for i := 0; i < 1000; i++ {
+		fmt.Fprintf(&sb, "line-%d ✓ ↗ padding-padding-padding-padding\n", i)
+	}
+	tailWrite(t, p, sb.String(), false)
+	got, size, err := lastLines(p, 200)
+	if err != nil || len(got) != 200 || !strings.HasPrefix(got[0], "line-800 ") || !strings.HasPrefix(got[199], "line-999 ") || size != int64(sb.Len()) {
+		t.Fatalf("err=%v len=%d size=%d/%d", err, len(got), size, sb.Len())
+	}
+	all, _, _ := lastLines(p, 5000)
+	if len(all) != 1000 || !strings.HasPrefix(all[0], "line-0 ") {
+		t.Fatalf("all: len=%d", len(all))
+	}
+	// unterminated tail: excluded, size just after last '\n'
+	tailWrite(t, p, "a\nb\nfrag", false)
+	got, size, _ = lastLines(p, 5)
+	if !reflect.DeepEqual(got, []string{"a", "b"}) || size != 4 {
+		t.Fatalf("frag: %q size=%d", got, size)
 	}
 }
