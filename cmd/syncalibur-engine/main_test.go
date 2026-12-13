@@ -1648,3 +1648,27 @@ func TestNewerSemVer(t *testing.T) {
 		}
 	}
 }
+
+func TestColorDepth(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	cases := []struct {
+		name string
+		m    map[string]string
+		tty  bool
+		want int
+	}{
+		{"pipe", map[string]string{"COLORTERM": "truecolor"}, false, 0},
+		{"no_color", map[string]string{"NO_COLOR": "1", "COLORTERM": "truecolor"}, true, 0},
+		{"dumb", map[string]string{"TERM": "dumb"}, true, 0},
+		{"truecolor", map[string]string{"COLORTERM": "truecolor"}, true, 24},
+	}
+	for _, c := range cases {
+		if got := colorDepth(env(c.m), c.tty); got != c.want {
+			t.Errorf("%s: colorDepth = %d; want %d", c.name, got, c.want)
+		}
+	}
+	applyPalette(0)
+	if cGold != "" || cReset != "" {
+		t.Errorf("palette not cleared for depth 0")
+	}
+}

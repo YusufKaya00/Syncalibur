@@ -927,16 +927,37 @@ auto_create_or_bind_remote() {
 # Terminal Theme, High-Definition PNG Emblem Renderer & Styled Log Formatter
 # ==============================================================================
 
-C_RESET=$'\033[0m'
-C_BOLD=$'\033[1m'
-C_DIM=$'\033[2m'
-C_GOLD=$'\033[38;2;245;194;66m'
-C_CYAN=$'\033[38;2;56;189;248m'
-C_GREEN=$'\033[38;2;52;211;153m'
-C_RED=$'\033[38;2;248;113;113m'
-C_AMBER=$'\033[38;2;251;191;36m'
-C_SLATE=$'\033[38;2;148;163;184m'
-C_WHITE=$'\033[38;2;241;245;249m'
+# Colour depth: none for pipes/NO_COLOR/dumb terminals (https://no-color.org),
+# 256 when the terminal does not advertise truecolor, else 24-bit.
+syncalibur_color_depth() {
+  if [[ -n "${NO_COLOR+x}" || "${TERM:-}" == "dumb" || ! -t 1 ]]; then
+    echo 0
+  elif [[ "${COLORTERM:-}" =~ ^(truecolor|24bit)$ || "${OS_KERNEL:-}" =~ ^(MINGW|MSYS|CYGWIN) ]]; then
+    echo 24
+  else
+    echo 8
+  fi
+}
+SYNCALIBUR_COLOR_DEPTH="$(syncalibur_color_depth)"
+case "${SYNCALIBUR_COLOR_DEPTH}" in
+  24)
+    C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+    C_GOLD=$'\033[38;2;245;194;66m'; C_CYAN=$'\033[38;2;56;189;248m'
+    C_GREEN=$'\033[38;2;52;211;153m'; C_RED=$'\033[38;2;248;113;113m'
+    C_AMBER=$'\033[38;2;251;191;36m'; C_SLATE=$'\033[38;2;148;163;184m'
+    C_WHITE=$'\033[38;2;241;245;249m' ;;
+  8)
+    # Nearest xterm-256 cells to the truecolor palette above
+    C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+    C_GOLD=$'\033[38;5;221m'; C_CYAN=$'\033[38;5;75m'
+    C_GREEN=$'\033[38;5;79m'; C_RED=$'\033[38;5;210m'
+    C_AMBER=$'\033[38;5;214m'; C_SLATE=$'\033[38;5;103m'
+    C_WHITE=$'\033[38;5;255m' ;;
+  *)
+    C_RESET=''; C_BOLD=''; C_DIM=''; C_GOLD=''; C_CYAN=''
+    C_GREEN=''; C_RED=''; C_AMBER=''; C_SLATE=''; C_WHITE='' ;;
+esac
+export SYNCALIBUR_COLOR_DEPTH
 
 ensure_logo_ansi() {
   [[ -f "${LOGO_ANSI_FILE}" ]] && return 0
@@ -1249,7 +1270,8 @@ print_syncalibur_dashboard() {
 
   local -a logo_lines=()
   local line
-  if [[ -f "${LOGO_ANSI_FILE}" ]]; then
+  # The emblem is 24-bit art; it only renders on truecolor terminals
+  if [[ "${SYNCALIBUR_COLOR_DEPTH}" == "24" && -f "${LOGO_ANSI_FILE}" ]]; then
     while IFS= read -r line; do
       logo_lines+=("${line}")
     done < "${LOGO_ANSI_FILE}"
@@ -3519,7 +3541,7 @@ cmd_hook() {
 # Universal pre-commit protection: Secret Shield & Syntax Hold
 if command -v syncalibur >/dev/null 2>&1; then
   if ! syncalibur check 2>&1; then
-    echo -e "\033[38;2;239;68;68m✕ [SYNCALIBUR HOOK] Commit rejected: fix syntax errors or remove secrets.\033[0m" >&2
+    echo -e "${C_RED}✕ [SYNCALIBUR HOOK] Commit rejected: fix syntax errors or remove secrets.${C_RESET}" >&2
     exit 1
   fi
 fi

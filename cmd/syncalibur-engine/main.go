@@ -46,22 +46,51 @@ import (
 )
 
 
-// ANSI Color Palette (24-bit TrueColor & 16-color Fallback)
-const (
-	cReset = "\033[0m"
-	cBold  = "\033[1m"
-	cDim   = "\033[2m"
-	cGold  = "\033[38;2;245;194;66m"
-	cCyan  = "\033[38;2;56;189;248m"
-	cGreen = "\033[38;2;52;211;153m"
-	cRed   = "\033[38;2;248;113;113m"
-	cAmber = "\033[38;2;251;191;36m"
-	cSlate = "\033[38;2;148;163;184m"
-	cWhite = "\033[38;2;241;245;249m"
-	cDark  = "\033[38;2;71;85;105m"
-	cBlue  = "\033[38;2;59;130;246m"
-	cBgBar = "\033[48;2;30;41;59m"
+// ANSI colour palette, chosen once at startup by colorDepth():
+// 24-bit, nearest xterm-256 cell, or empty for pipes / NO_COLOR / TERM=dumb.
+var (
+	cReset, cBold, cDim                  string
+	cGold, cCyan, cGreen, cRed, cAmber   string
+	cSlate, cWhite, cDark, cBlue, cBgBar string
 )
+
+func init() { applyPalette(colorDepth(os.Getenv, stdoutIsTerminal())) }
+
+func stdoutIsTerminal() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// colorDepth follows https://no-color.org and only emits colour to a terminal.
+func colorDepth(getenv func(string) string, tty bool) int {
+	if _, set := os.LookupEnv("NO_COLOR"); set || getenv("NO_COLOR") != "" || getenv("TERM") == "dumb" || !tty {
+		return 0
+	}
+	if ct := getenv("COLORTERM"); ct == "truecolor" || ct == "24bit" || runtime.GOOS == "windows" {
+		return 24
+	}
+	return 8
+}
+
+func applyPalette(depth int) {
+	switch depth {
+	case 24:
+		cReset, cBold, cDim = "\033[0m", "\033[1m", "\033[2m"
+		cGold, cCyan, cGreen = "\033[38;2;245;194;66m", "\033[38;2;56;189;248m", "\033[38;2;52;211;153m"
+		cRed, cAmber, cSlate = "\033[38;2;248;113;113m", "\033[38;2;251;191;36m", "\033[38;2;148;163;184m"
+		cWhite, cDark, cBlue = "\033[38;2;241;245;249m", "\033[38;2;71;85;105m", "\033[38;2;59;130;246m"
+		cBgBar = "\033[48;2;30;41;59m"
+	case 8:
+		cReset, cBold, cDim = "\033[0m", "\033[1m", "\033[2m"
+		cGold, cCyan, cGreen = "\033[38;5;221m", "\033[38;5;75m", "\033[38;5;79m"
+		cRed, cAmber, cSlate = "\033[38;5;210m", "\033[38;5;214m", "\033[38;5;103m"
+		cWhite, cDark, cBlue = "\033[38;5;255m", "\033[38;5;60m", "\033[38;5;69m"
+		cBgBar = "\033[48;5;236m"
+	default:
+		cReset, cBold, cDim, cGold, cCyan, cGreen, cRed = "", "", "", "", "", "", ""
+		cAmber, cSlate, cWhite, cDark, cBlue, cBgBar = "", "", "", "", "", ""
+	}
+}
 
 // Syncalibur Official Release & Semantic Version
 const (
