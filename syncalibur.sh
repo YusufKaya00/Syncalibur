@@ -3890,7 +3890,11 @@ cmd_watch() {
   done
 
   local target_repo=""
-  if [[ -n "${target_arg}" && -d "${target_arg}" ]]; then
+  if [[ -n "${target_arg}" ]]; then
+    if [[ ! -d "${target_arg}" ]]; then
+      echo "syncalibur watch: ${target_arg} is not a git repository" >&2
+      return 2
+    fi
     target_repo="$(git -C "${target_arg}" rev-parse --show-toplevel 2>/dev/null || echo "${target_arg}")"
   elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
     target_repo="${cur_repo}"

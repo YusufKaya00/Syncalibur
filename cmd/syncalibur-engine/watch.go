@@ -222,7 +222,7 @@ func truncRunes(s string, n int) string {
 
 func eventColor(kind string) string {
 	switch kind {
-	case kindPushed, kindPull, kindRebase:
+	case kindCommit, kindPushed, kindPull, kindRebase:
 		return cGreen
 	case kindClash, kindError:
 		return cRed
@@ -265,7 +265,7 @@ func renderWatch(st watchState, width, height int) []string {
 	if st.TwoWay {
 		mode = "two-way"
 	}
-	out[0] = paint(cBold+cGold, fmt.Sprintf("✦ Syncalibur · %s · %s · %s · %s", st.Repo, st.Branch, mode, st.Mode))
+	out[0] = paint(cBold+cGold, fmt.Sprintf("Syncalibur watch · %s · %s · %s · %s", st.Repo, st.Branch, mode, st.Mode))
 	out[1] = rule
 
 	laneCol := func(c string) string {
@@ -319,7 +319,7 @@ func renderWatch(st watchState, width, height int) []string {
 	if st.Notice != "" {
 		tail = st.Notice
 	}
-	out[height-1] = paint(cBgBar+cWhite, fmt.Sprintf("daemon %s · ahead %s · behind %s · HEAD %s · last push %s · %s", daemon, ahead, behind, st.Head, push, tail))
+	out[height-1] = paint(cBgBar+cWhite, fmt.Sprintf("%s · daemon %s · ahead %s · behind %s · HEAD %s · last push %s", tail, daemon, ahead, behind, st.Head, push))
 	return out
 }
 
@@ -424,8 +424,7 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 	if os.IsNotExist(err) {
 		st.Notice = "waiting for the daemon to write its first event"
 	} else if err != nil {
-		fmt.Fprintf(os.Stderr, "syncalibur watch: %v\n", err)
-		os.Exit(1)
+		st.Notice = "log: " + err.Error()
 	}
 	tail.off = size
 	for _, l := range backlog {
@@ -452,13 +451,27 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 		for _, e := range evs {
 			emit(formatPlain(e))
 		}
+		lastErr := ""
+		if os.IsNotExist(err) {
+			fmt.Fprintln(os.Stderr, "waiting for the daemon to write its first event")
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "syncalibur watch: log: %v\n", err)
+			lastErr = err.Error()
+		}
 		poll := time.NewTicker(250 * time.Millisecond)
 		for {
 			select {
 			case <-sigCh:
 				return
 			case <-poll.C:
-				lines, _ := tail.readNew()
+				lines, rerr := tail.readNew()
+				if rerr != nil && rerr.Error() != lastErr {
+					fmt.Fprintf(os.Stderr, "syncalibur watch: log: %v\n", rerr)
+				}
+				lastErr = ""
+				if rerr != nil {
+					lastErr = rerr.Error()
+				}
 				for _, l := range lines {
 					if e, ok := parseLogLine(l); ok {
 						emit(formatPlain(e))
@@ -519,6 +532,7 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 			return false
 		}
 		cmd := exec.Command("bash", scriptPath, verb, repoRoot) // nil Stdout/Stderr → discarded
+		setupProcessGroup(cmd)                                  // own group: Ctrl-C must not SIGINT a running pull
 		if err := cmd.Start(); err != nil {
 			notify("cannot run syncalibur: " + err.Error())
 			return false
@@ -577,7 +591,14 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 				dirty = true
 			}
 		case <-poll.C:
-			lines, _ := tail.readNew()
+			lines, rerr := tail.readNew()
+			if rerr != nil {
+				if n := "log: " + rerr.Error(); st.Notice != n {
+					st.Notice, noticeUntil, dirty = n, time.Time{}, true
+				}
+			} else if strings.HasPrefix(st.Notice, "log: ") {
+				st.Notice, dirty = "", true
+			}
 			for _, l := range lines {
 				if e, ok := parseLogLine(l); ok {
 					if noticeUntil.IsZero() {

@@ -220,6 +220,9 @@ func checkWidth(t *testing.T, lines []string, width int) {
 func TestRenderTwoWay(t *testing.T) {
 	st := renderBase(t)
 	ls := renderWatch(st, 80, 20)
+	if !strings.HasPrefix(ls[0], "Syncalibur watch") || !strings.Contains(ls[19], "q quit  s sync  p pause") {
+		t.Errorf("header/hints: %q / %q", ls[0], ls[19])
+	}
 	if len(ls) != 20 {
 		t.Fatalf("len %d", len(ls))
 	}
@@ -281,6 +284,15 @@ func TestRenderTooSmall(t *testing.T) {
 	ls := renderWatch(st, 50, 10)
 	if len(ls) != 10 || !strings.Contains(ls[0], "enlarge the terminal") {
 		t.Errorf("got %q", ls)
+	}
+}
+
+func TestRenderNoticeVisibleAt80(t *testing.T) {
+	st := renderBase(t)
+	st.Notice = "waiting for the daemon to write its first event"
+	ls := renderWatch(st, 80, 20)
+	if !strings.Contains(ls[19], st.Notice) {
+		t.Errorf("notice truncated: %q", ls[19])
 	}
 }
 
