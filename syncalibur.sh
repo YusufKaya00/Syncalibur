@@ -3914,16 +3914,16 @@ cmd_watch() {
   ensure_go_engine || { echo "syncalibur watch needs the Go engine" >&2; return 1; }
 
   # Apply the target repo's own .syncalibur overrides (subshell keeps globals intact).
-  local repo_mode repo_bidi cfg
+  local repo_mode repo_bidi repo_interval cfg
   repo_mode="$(resolve_current_repo_mode "${target_repo}")"
-  repo_bidi="$(
+  read -r repo_bidi repo_interval < <(
     for cfg in "${target_repo}/.syncalibur" "${target_repo}/.syncalibur.env" "${target_repo}/syncalibur.env"; do
-      [[ -f "${cfg}" ]] && { load_config "${cfg}" 1 2>/dev/null; break; }
+      [[ -f "${cfg}" ]] && { load_config "${cfg}" 1 2>/dev/null; derive_settings; break; }
     done
-    echo "${SYNCALIBUR_BIDIRECTIONAL:-${BIDIRECTIONAL_SYNC}}"
-  )"
+    echo "${BIDIRECTIONAL_SYNC} ${PULL_INTERVAL}"
+  )
 
-  SYNCALIBUR_MODE="${repo_mode:-${MODE:-autopilot}}" SYNCALIBUR_BIDIRECTIONAL="${repo_bidi}" SYNCALIBUR_PULL_INTERVAL="${PULL_INTERVAL}" \
+  SYNCALIBUR_MODE="${repo_mode:-${MODE:-autopilot}}" SYNCALIBUR_BIDIRECTIONAL="${repo_bidi}" SYNCALIBUR_PULL_INTERVAL="${repo_interval}" \
     "${GO_ENGINE_BIN}" watch "${SCRIPT_PATH}" "${target_repo}" ${plain_flag}
 }
 
