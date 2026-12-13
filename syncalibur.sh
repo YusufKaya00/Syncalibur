@@ -362,32 +362,36 @@ fi
 # Repository & Scope Resolution
 # ==============================================================================
 
-AUTO_CREATE_REMOTE="${SYNCALIBUR_AUTO_CREATE_REMOTE:-false}"
-REPO_VISIBILITY="${SYNCALIBUR_REPO_VISIBILITY:-private}"
-[[ "${REPO_VISIBILITY}" == "public" ]] || REPO_VISIBILITY="private"
-BIDIRECTIONAL_SYNC="${SYNCALIBUR_BIDIRECTIONAL:-true}"
-PULL_INTERVAL="${SYNCALIBUR_PULL_INTERVAL:-45}"
-[[ "${PULL_INTERVAL}" =~ ^[0-9]+$ ]] || PULL_INTERVAL=45
-SEMANTIC_COMMITS="${SYNCALIBUR_SEMANTIC_COMMITS:-true}"
-if [[ "${SYNCALIBUR_COMMIT_STYLE:-conventional}" == "simple" ]]; then
-  SEMANTIC_COMMITS="false"
-fi
-AI_COMMIT="${SYNCALIBUR_AI_COMMIT:-false}"
-SMART_STAGING="${SYNCALIBUR_SMART_STAGING:-true}"
-OLLAMA_MODEL="${SYNCALIBUR_OLLAMA_MODEL:-qwen2.5-coder:1.5b}"
-SELF_AUTO_UPDATE="${SYNCALIBUR_SELF_AUTO_UPDATE:-true}"
-SELF_CHECK_INTERVAL="${SYNCALIBUR_SELF_CHECK_INTERVAL:-120}"
-[[ "${SELF_CHECK_INTERVAL}" =~ ^[0-9]+$ ]] || SELF_CHECK_INTERVAL=120
-(( SELF_CHECK_INTERVAL < 15 )) && SELF_CHECK_INTERVAL=15
-ALERT_TERMINAL="${SYNCALIBUR_ALERT_TERMINAL:-true}"
-ALERT_COOLDOWN="${SYNCALIBUR_ALERT_COOLDOWN:-600}"
-[[ "${ALERT_COOLDOWN}" =~ ^[0-9]+$ ]] || ALERT_COOLDOWN=600
-TELEGRAM_BOT_TOKEN="${SYNCALIBUR_TELEGRAM_BOT_TOKEN:-}"
-TELEGRAM_CHAT_ID="${SYNCALIBUR_TELEGRAM_CHAT_ID:-}"
-WEBHOOK_URL="${SYNCALIBUR_WEBHOOK_URL:-}"
-WEBHOOK_EVENTS="${SYNCALIBUR_WEBHOOK_EVENTS:-failure,recovery,summary}"
-WEBHOOK_ON_SUCCESS="${SYNCALIBUR_WEBHOOK_ON_SUCCESS:-false}"
-USE_FS_EVENTS="${SYNCALIBUR_USE_FS_EVENTS:-true}"
+# Derived settings; re-run after per-repo config so .syncalibur overrides take effect.
+derive_settings() {
+  AUTO_CREATE_REMOTE="${SYNCALIBUR_AUTO_CREATE_REMOTE:-false}"
+  REPO_VISIBILITY="${SYNCALIBUR_REPO_VISIBILITY:-private}"
+  [[ "${REPO_VISIBILITY}" == "public" ]] || REPO_VISIBILITY="private"
+  BIDIRECTIONAL_SYNC="${SYNCALIBUR_BIDIRECTIONAL:-true}"
+  PULL_INTERVAL="${SYNCALIBUR_PULL_INTERVAL:-45}"
+  [[ "${PULL_INTERVAL}" =~ ^[0-9]+$ ]] || PULL_INTERVAL=45
+  SEMANTIC_COMMITS="${SYNCALIBUR_SEMANTIC_COMMITS:-true}"
+  if [[ "${SYNCALIBUR_COMMIT_STYLE:-conventional}" == "simple" ]]; then
+    SEMANTIC_COMMITS="false"
+  fi
+  AI_COMMIT="${SYNCALIBUR_AI_COMMIT:-false}"
+  SMART_STAGING="${SYNCALIBUR_SMART_STAGING:-true}"
+  OLLAMA_MODEL="${SYNCALIBUR_OLLAMA_MODEL:-qwen2.5-coder:1.5b}"
+  SELF_AUTO_UPDATE="${SYNCALIBUR_SELF_AUTO_UPDATE:-true}"
+  SELF_CHECK_INTERVAL="${SYNCALIBUR_SELF_CHECK_INTERVAL:-120}"
+  [[ "${SELF_CHECK_INTERVAL}" =~ ^[0-9]+$ ]] || SELF_CHECK_INTERVAL=120
+  (( SELF_CHECK_INTERVAL < 15 )) && SELF_CHECK_INTERVAL=15
+  ALERT_TERMINAL="${SYNCALIBUR_ALERT_TERMINAL:-true}"
+  ALERT_COOLDOWN="${SYNCALIBUR_ALERT_COOLDOWN:-600}"
+  [[ "${ALERT_COOLDOWN}" =~ ^[0-9]+$ ]] || ALERT_COOLDOWN=600
+  TELEGRAM_BOT_TOKEN="${SYNCALIBUR_TELEGRAM_BOT_TOKEN:-}"
+  TELEGRAM_CHAT_ID="${SYNCALIBUR_TELEGRAM_CHAT_ID:-}"
+  WEBHOOK_URL="${SYNCALIBUR_WEBHOOK_URL:-}"
+  WEBHOOK_EVENTS="${SYNCALIBUR_WEBHOOK_EVENTS:-failure,recovery,summary}"
+  WEBHOOK_ON_SUCCESS="${SYNCALIBUR_WEBHOOK_ON_SUCCESS:-false}"
+  USE_FS_EVENTS="${SYNCALIBUR_USE_FS_EVENTS:-true}"
+}
+derive_settings
 
 resolve_default_watch_fallback() {
   local fallback
@@ -436,6 +440,7 @@ for repo_cfg in "${REPO_ROOT}/.syncalibur" "${REPO_ROOT}/.syncalibur.env" "${REP
     repo_cfg_resolved="$(resolve_path "${repo_cfg}")"
     if [[ -z "${CONFIG_FILE}" || "${repo_cfg_resolved}" != "${CONFIG_FILE}" ]]; then
       load_config "${repo_cfg}" 1
+      derive_settings
       break
     fi
   fi
@@ -1697,7 +1702,9 @@ safe_bidirectional_sync() {
   # Ensure any local uncommitted changes are committed cleanly before fast-forward or rebase
   if has_changes_in_scope; then
     wait_for_quiet
-    commit_changes || return 1
+    local commit_rc=0
+    commit_changes || commit_rc=$?
+    (( commit_rc == 1 )) && return 1
     ahead="$(git rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)"
   fi
 
@@ -2530,7 +2537,8 @@ commit_changes() {
     fi
   done < <(git diff --cached --name-only -z --diff-filter=ACMR)
 
-  git diff --cached --quiet && return 1
+  # 2 = nothing committable (only blocked files / dirty submodules): not a hold, not a failure
+  git diff --cached --quiet && return 2
 
   while IFS= read -r line; do
     [[ -n "${line}" ]] && files+=("${line}")
@@ -3540,7 +3548,7 @@ cmd_hook() {
 # --- BEGIN SYNCALIBUR PRE-COMMIT HOOK ---
 # Universal pre-commit protection: Secret Shield & Syntax Hold
 if command -v syncalibur >/dev/null 2>&1; then
-  if ! syncalibur check 2>&1; then
+  if ! syncalibur check "$(git rev-parse --show-toplevel)" 2>&1; then
     echo -e "${C_RED}✕ [SYNCALIBUR HOOK] Commit rejected: fix syntax errors or remove secrets.${C_RESET}" >&2
     exit 1
   fi
@@ -4227,7 +4235,12 @@ run_daemon() {
         log "✦ Changes detected; waiting for writes to settle..."
         (( ! force_sync )) && wait_for_quiet
         repo_busy >/dev/null && continue
-        if commit_changes; then
+        commit_rc=0
+        commit_changes || commit_rc=$?
+        if (( commit_rc == 2 )); then
+          idle_snapshot="$(snapshot)"
+          last_hold_snapshot=""
+        elif (( commit_rc == 0 )); then
           idle_snapshot="$(snapshot)"
           last_hold_snapshot=""
           push_pending=1
