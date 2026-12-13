@@ -9,7 +9,7 @@
 
 ## 1. Executive Summary & Mission Statement
 
-**Syncalibur** is an autonomous, production-grade Git synchronization platform, developer code guard, and **Developer Flight Recorder**. It operates as both a zero-friction background daemon and an ergonomic, one-shot CLI tool (`syncalibur save`, `syncalibur undo`, `syncalibur redo`, `syncalibur prompt`, `syncalibur ui`, `syncalibur check`, `syncalibur mode`, `syncalibur fleet`, `syncalibur doctor`).
+**Syncalibur** is an autonomous, production-grade Git synchronization platform, developer code guard, and **Developer Flight Recorder**. It operates as both a zero-friction background daemon and an ergonomic, one-shot CLI tool (`syncalibur save`, `syncalibur undo`, `syncalibur redo`, `syncalibur prompt`, `syncalibur ui`, `syncalibur watch`, `syncalibur check`, `syncalibur mode`, `syncalibur fleet`, `syncalibur doctor`).
  
 ### Core Design Philosophy
 1. **Zero Data Loss Guarantee & Flight Recorder:** File changes are snapshotted and committed locally immediately upon debounce quiescence (5s). Even if the workstation loses power, the OS freezes, or the network drops, uncommitted edits are never lost.
@@ -76,6 +76,7 @@ The compiled binary resides in `bin/syncalibur` (symlinked as `bin/syncalibur-en
   - **Exit Code 3:** Secret Shield (high-entropy credential detected; specific files are quarantined from git add).
   - **Exit Code 4:** DevOps Policy Hold (Kubernetes port mismatch, ConfigMap secret, Dockerfile :latest / root USER, or Terraform hygiene failure; commit is held until fixed).
 - `status / ui [scriptPath] [repoRoot]`: Launches fullscreen interactive two-pane cockpit with live telemetry, active operating mode, and log viewport.
+- `watch <scriptPath> <repoRoot> [--plain]`: Live monitor of pushes, pulls and conflicts as they happen (animated TUI in a TTY, plain lines when piped or with `--plain`); reads `SYNCALIBUR_MODE`, `SYNCALIBUR_BIDIRECTIONAL`, `SYNCALIBUR_PULL_INTERVAL` from the bash supervisor.
 - `render-logo <src.png> <dst.ansi>`: Downsamples PNG to 44x21 character TrueColor ANSI using 2x2 quadrant subpixel clustering.
 - `sparkline [repoRoot]`: Computes 7-day commit velocity bar chart (`  ▂▃▄▅▆▇█`).
 - `fleet-scan [dir]`: Recursively discovers Git repositories up to depth 3 using parallel goroutines.

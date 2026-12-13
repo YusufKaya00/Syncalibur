@@ -249,6 +249,7 @@ Autonomous Daemon & Fleet Control:
   syncalibur install [path]         Configure OS auto-start, compile Go engine, link global CLI & start now
   syncalibur status [path] [--static] Launch interactive cockpit (or static dashboard; auto-detects current repo)
   syncalibur ui [path]              Launch interactive TrueColor cockpit & live log viewer
+  syncalibur watch [path]           Live monitor: pushes, pulls and conflicts as they happen
   syncalibur mode [name]            Inspect or toggle operating architecture: autopilot | manual
   syncalibur logs                   Stream live colorized telemetry
   syncalibur fleet <subcmd>         Manage multi-repo fleet: status | add <path> | remove <path> | scan | start | stop

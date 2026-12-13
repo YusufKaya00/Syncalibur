@@ -12,7 +12,7 @@
 #   - First-Class Telegram Bot & Multi-Channel Webhooks (Discord, Slack, Telegram)
 #   - Self-Watching & Upstream Hot-Reload Auto-Updater + 10-Point `doctor` Suite
 #
-# Usage : syncalibur {install [path]|uninstall|start|stop|restart|status|logs|fleet|doctor|notify|pull|alert|run}
+# Usage : syncalibur {install [path]|uninstall|start|stop|restart|status|watch|logs|fleet|doctor|notify|pull|alert|run}
 # Docs  : ./README.md
 # ==============================================================================
 
@@ -3883,6 +3883,38 @@ cmd_ui() {
   cmd_status "$@"
 }
 
+cmd_watch() {
+  local plain_flag="" target_arg="" a
+  for a in "$@"; do
+    if [[ "${a}" == "--plain" ]]; then plain_flag="--plain"; elif [[ -z "${target_arg}" ]]; then target_arg="${a}"; fi
+  done
+
+  local target_repo=""
+  if [[ -n "${target_arg}" && -d "${target_arg}" ]]; then
+    target_repo="$(git -C "${target_arg}" rev-parse --show-toplevel 2>/dev/null || echo "${target_arg}")"
+  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+    target_repo="${cur_repo}"
+  else
+    target_repo="${REPO_ROOT}"
+  fi
+  target_repo="$(resolve_path "${target_repo}")"
+
+  ensure_go_engine || { echo "syncalibur watch needs the Go engine" >&2; return 1; }
+
+  # Apply the target repo's own .syncalibur overrides (subshell keeps globals intact).
+  local repo_mode repo_bidi cfg
+  repo_mode="$(resolve_current_repo_mode "${target_repo}")"
+  repo_bidi="$(
+    for cfg in "${target_repo}/.syncalibur" "${target_repo}/.syncalibur.env" "${target_repo}/syncalibur.env"; do
+      [[ -f "${cfg}" ]] && { load_config "${cfg}" 1 2>/dev/null; break; }
+    done
+    echo "${SYNCALIBUR_BIDIRECTIONAL:-${BIDIRECTIONAL_SYNC}}"
+  )"
+
+  SYNCALIBUR_MODE="${repo_mode:-${MODE:-autopilot}}" SYNCALIBUR_BIDIRECTIONAL="${repo_bidi}" SYNCALIBUR_PULL_INTERVAL="${PULL_INTERVAL}" \
+    "${GO_ENGINE_BIN}" watch "${SCRIPT_PATH}" "${target_repo}" ${plain_flag}
+}
+
 cmd_doctor() {
   print_syncalibur_dashboard
   printf '  %s╭────────────────────────────────────────────────────────────────────────────────────────╮%s\n' "${C_GOLD}" "${C_RESET}"
@@ -4785,6 +4817,7 @@ usage() {
   ${C_GOLD}${C_BOLD}Autonomous Daemon & Fleet Control:${C_RESET}
     ${C_CYAN}install [path]${C_RESET}         Configure OS auto-start, compile Go engine, link global CLI & start now
     ${C_CYAN}status [--static]${C_RESET}      Launch interactive cockpit in TTY (or static dashboard with --static)
+    ${C_CYAN}watch [path]${C_RESET}           Live monitor: pushes, pulls and conflicts as they happen
     ${C_CYAN}mode [name]${C_RESET}            Inspect or toggle operating architecture: ${C_WHITE}autopilot | manual${C_RESET}
     ${C_CYAN}logs${C_RESET}                   Stream live colorized telemetry
     ${C_CYAN}fleet <subcmd>${C_RESET}         Manage multi-repo fleet: ${C_WHITE}status | add <path> | remove <path> | scan [dir] | start | stop${C_RESET}
@@ -4824,6 +4857,7 @@ case "${1:-}" in
   status)     shift; cmd_status "$@" ;;
   logs | log) cmd_logs ;;
   ui)         shift; cmd_status "$@" ;;
+  watch)      shift; cmd_watch "$@" ;;
   fleet)      cmd_fleet "${2:-status}" "${3:-}" ;;
   doctor)     cmd_doctor ;;
   notify | telegram-test | webhook-test)
