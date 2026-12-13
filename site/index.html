@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Syncalibur — two-way Git autopilot</title>
+<meta name="description" content="Syncalibur pushes your work when you pause typing and pulls what your other machines pushed. Fast-forward, verified rebase, or a safe abort. No force-push.">
+<link rel="icon" href="logo.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <a class="brand" href="#top"><img src="logo.png" alt="" width="28" height="28"> Syncalibur</a>
+  <nav aria-label="Sections">
+    <a href="#demo">Demo</a>
+    <a href="#cycle">Sync cycle</a>
+    <a href="#compare">Compare</a>
+    <a href="#shields">Shields</a>
+    <a href="#cli">CLI</a>
+  </nav>
+  <a class="btn btn-quiet" href="https://github.com/YusufKaya00/Syncalibur">GitHub</a>
+</header>
+
+<main id="main">
+<section class="hero" id="top">
+  <div class="hero-text">
+    <p class="kicker"><span class="sig">⇄</span> v2.28.2 · Linux, macOS, Windows</p>
+    <h1>Git sync that works in both directions</h1>
+    <p class="lede">Syncalibur commits and pushes your work the moment you stop typing, and pulls what your laptop, your server or your teammate pushed. It fast-forwards when it can, rebases when the merge is proven clean in memory, and stops before touching a file when it is not.</p>
+
+    <div class="install" data-tabs>
+      <div class="tabs" role="tablist" aria-label="Install method">
+        <button role="tab" aria-selected="true" data-tab="curl">curl</button>
+        <button role="tab" aria-selected="false" data-tab="go">go install</button>
+        <button role="tab" aria-selected="false" data-tab="clone">clone</button>
+      </div>
+      <div class="cmd" data-panel="curl"><code>curl -fsSL https://raw.githubusercontent.com/YusufKaya00/Syncalibur/main/install.sh | bash</code><button class="copy" type="button">Copy</button></div>
+      <div class="cmd" data-panel="go" hidden><code>go install github.com/YusufKaya00/Syncalibur/cmd/syncalibur-engine@latest</code><button class="copy" type="button">Copy</button></div>
+      <div class="cmd" data-panel="clone" hidden><code>git clone https://github.com/YusufKaya00/Syncalibur.git &amp;&amp; ./Syncalibur/syncalibur.sh install .</code><button class="copy" type="button">Copy</button></div>
+    </div>
+
+    <div class="actions">
+      <a class="btn btn-primary" href="#demo">Watch a sync</a>
+      <a class="btn btn-quiet" href="https://github.com/YusufKaya00/Syncalibur#readme">Read the docs</a>
+    </div>
+  </div>
+  <figure class="hero-art">
+    <img src="logo.png" alt="Syncalibur emblem: an armored helm with a gold ring and a blue two-way sync eye" width="512" height="512">
+  </figure>
+</section>
+
+<section class="chapter" id="demo">
+  <header class="ch-head">
+    <p class="ch-num">Plate I</p>
+    <h2>One repository, two machines</h2>
+    <p class="ch-lede">A laptop and a VPS both run Syncalibur against the same <code>origin/main</code>. Watch what happens when they commit at the same time, and when they edit the same lines.</p>
+  </header>
+
+  <div class="plate">
+    <div class="plate-bar">
+      <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="plate-title">syncalibur logs — laptop · origin · vps</span>
+      <div class="plate-ctl">
+        <button type="button" class="btn btn-small" data-run="clean">Replay clean sync</button>
+        <button type="button" class="btn btn-small" data-run="clash">Simulate a conflict</button>
+        <button type="button" class="btn btn-small btn-ghost" data-pause aria-pressed="false">Pause</button>
+      </div>
+    </div>
+
+    <div class="stage">
+      <svg class="wires" viewBox="0 0 900 40" preserveAspectRatio="none" aria-hidden="true">
+        <line x1="150" y1="20" x2="450" y2="20"/>
+        <line x1="450" y1="20" x2="750" y2="20"/>
+      </svg>
+      <div class="node" data-node="laptop">
+        <p class="node-name">laptop</p>
+        <p class="node-head">HEAD <span data-head>9e01b7c</span></p>
+        <ol class="commits" data-commits></ol>
+      </div>
+      <div class="node node-remote" data-node="origin">
+        <p class="node-name">origin <span class="muted">GitHub</span></p>
+        <p class="node-head">main <span data-head>9e01b7c</span></p>
+        <ol class="commits" data-commits></ol>
+      </div>
+      <div class="node" data-node="vps">
+        <p class="node-name">vps</p>
+        <p class="node-head">HEAD <span data-head>9e01b7c</span></p>
+        <ol class="commits" data-commits></ol>
+      </div>
+      <span class="packet" aria-hidden="true"></span>
+    </div>
+
+    <pre class="log" aria-live="polite" aria-label="Sync log"></pre>
+  </div>
+</section>
+
+<section class="chapter" id="cycle">
+  <header class="ch-head">
+    <p class="ch-num">Chapter II</p>
+    <h2>Fetch, check, rebase, push</h2>
+    <p class="ch-lede">Every 45 seconds, or right away with <code>syncalibur pull</code>, the pull loop runs beside the push loop.</p>
+  </header>
+  <ol class="steps">
+    <li>
+      <span class="step-n">01</span>
+      <h3>Fetch</h3>
+      <p>Probes the network first. Offline, it queues local commits and tries again on reconnect.</p>
+      <code>git fetch origin main</code>
+    </li>
+    <li>
+      <span class="step-n">02</span>
+      <h3>Commit what is open</h3>
+      <p>Unsaved work goes through the Secret Shield and Syntax Gate and is committed, so a pull never lands on an open buffer.</p>
+      <code>feat(api): add rate limiter (+24/-3)</code>
+    </li>
+    <li>
+      <span class="step-n">03</span>
+      <h3>Check in memory</h3>
+      <p>Only the remote moved: fast-forward. Both moved: simulate the merge without touching the index or the working tree.</p>
+      <code>git merge-tree --write-tree HEAD origin/main</code>
+    </li>
+    <li>
+      <span class="step-n">04</span>
+      <h3>Rebase or stop</h3>
+      <p>Clean: rebase and push to every remote in parallel. Conflict: abort before disk, send an alert, wait for you.</p>
+      <code>syncalibur resolve --theirs</code>
+    </li>
+  </ol>
+</section>
+
+<section class="chapter" id="compare">
+  <header class="ch-head">
+    <p class="ch-num">Chapter III</p>
+    <h2>What push-only tools cannot see</h2>
+    <p class="ch-lede">A loop script or a file watcher sends your work out. Nothing comes back in until a push is rejected.</p>
+  </header>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col"></th><th scope="col">Loop script</th><th scope="col">gitwatch</th><th scope="col" class="us">Syncalibur</th></tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">Pulls remote commits</th><td>No</td><td>No</td><td class="us">Every 45 s, fast-forward or rebase</td></tr>
+        <tr><th scope="row">Conflict check before rebase</th><td>Breaks mid-rebase</td><td>No</td><td class="us">In memory with <code>merge-tree</code></td></tr>
+        <tr><th scope="row">Force-push</th><td>Often the fallback</td><td>Possible</td><td class="us">Never</td></tr>
+        <tr><th scope="row">When to commit</th><td>Fixed timer</td><td>Every save</td><td class="us">After 5 s of quiet typing</td></tr>
+        <tr><th scope="row">Secrets in the diff</th><td>Pushed</td><td>Pushed</td><td class="us">Quarantined by entropy and signature</td></tr>
+        <tr><th scope="row">Half-written code</th><td>Committed</td><td>Committed</td><td class="us">Held until braces balance</td></tr>
+        <tr><th scope="row">Undo</th><td>Reflog</td><td>Reflog</td><td class="us"><kbd>z</kbd> or <code>syncalibur undo</code></td></tr>
+        <tr><th scope="row">Remotes</th><td>One</td><td>One</td><td class="us">All, in parallel</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="chapter" id="shields">
+  <header class="ch-head">
+    <p class="ch-num">Chapter IV</p>
+    <h2>Three gates before anything leaves</h2>
+  </header>
+  <div class="shields">
+    <article>
+      <h3>Secret Shield</h3>
+      <p>Scores every token by Shannon entropy and checks known signatures: AWS, GitHub, OpenAI and Slack keys, private key blocks, <code>.env</code> files. Anything at or above 4.4 bits per character stays out of the index.</p>
+      <p class="formula">H(X) = −Σ P(x) log₂ P(x)</p>
+    </article>
+    <article>
+      <h3>Syntax Gate</h3>
+      <p>Holds a commit while braces, brackets, quotes or template literals are open, or while conflict markers remain. Twenty-two languages, from Go and TypeScript to Terraform and SQL.</p>
+    </article>
+    <article>
+      <h3>Time Machine</h3>
+      <p>Every commit writes a checkpoint under <code>refs/syncalibur/timeline</code>. Undo is a soft reset, so the working tree and open files stay as they are, and redo brings it back.</p>
+    </article>
+  </div>
+</section>
+
+<section class="chapter" id="never">
+  <header class="ch-head">
+    <p class="ch-num">Chapter V</p>
+    <h2>Four things it will not do</h2>
+  </header>
+  <ol class="rules">
+    <li><span class="step-n">1</span><p>Force-push over another machine's commits</p></li>
+    <li><span class="step-n">2</span><p>Start a rebase it has not already proven clean</p></li>
+    <li><span class="step-n">3</span><p>Push a file that looks like a secret</p></li>
+    <li><span class="step-n">4</span><p>Auto-push a repository you set to <code>manual</code></p></li>
+  </ol>
+</section>
+
+<section class="chapter" id="cli">
+  <header class="ch-head">
+    <p class="ch-num">Chapter VI</p>
+    <h2>The commands you will use</h2>
+    <p class="ch-lede">Run it as a daemon, or only when you ask. Team repositories with heavy CI can stay on <code>manual</code>.</p>
+  </header>
+  <pre class="term"><span class="c"># set up the background service for a repository</span>
+syncalibur install ~/projects/api
+
+<span class="c"># pull now: fast-forward, or rebase after the in-memory check</span>
+syncalibur pull
+
+<span class="c"># a conflict was found: pick a side, or roll back</span>
+syncalibur resolve --ours
+syncalibur abort
+
+<span class="c"># one-shot save without the daemon</span>
+syncalibur save "feat: add user login"
+
+<span class="c"># rewind and replay checkpoints</span>
+syncalibur undo 3
+syncalibur redo
+
+<span class="c"># per repository: autopilot or manual</span>
+syncalibur mode manual
+
+<span class="c"># every repository on this machine</span>
+syncalibur fleet status</pre>
+</section>
+</main>
+
+<footer class="foot">
+  <div class="brand"><img src="logo.png" alt="" width="24" height="24"> Syncalibur v2.28.2</div>
+  <p class="muted">Pure Go standard library engine with a Bash supervisor. MIT licensed.</p>
+  <nav aria-label="Project">
+    <a href="https://github.com/YusufKaya00/Syncalibur">GitHub</a>
+    <a href="https://github.com/YusufKaya00/Syncalibur/blob/main/CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/YusufKaya00/Syncalibur/blob/main/LICENSE">License</a>
+  </nav>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
