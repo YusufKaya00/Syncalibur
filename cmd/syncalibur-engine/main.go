@@ -359,8 +359,8 @@ func main() {
 				plain = true
 			} else if strings.HasSuffix(arg, ".sh") || (strings.Contains(arg, "syncalibur") && !isGitRepoDir(arg)) {
 				scriptPath = arg
-			} else if fi, err := os.Stat(arg); err == nil && fi.IsDir() {
-				repoRoot = arg
+			} else {
+				repoRoot = arg // a bad path fails runWatch's git check instead of watching another repo
 			}
 		}
 		if repoRoot == "" {

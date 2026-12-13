@@ -352,26 +352,49 @@ func refreshRepoState(st *watchState, repoRoot string) {
 		out, err := exec.Command("git", append([]string{"-C", repoRoot}, args...)...).Output()
 		return strings.TrimSpace(string(out)), err
 	}
-	branch, err1 := git("rev-parse", "--abbrev-ref", "HEAD")
-	remotes, err2 := git("remote")
-	head, err3 := git("rev-parse", "--short", "HEAD")
-	counts, err4 := git("rev-list", "--left-right", "--count", "@{u}...HEAD")
-	f := strings.Fields(counts)
-	behind, ahead := 0, 0
-	var err5, err6 error
-	if len(f) == 2 {
-		behind, err5 = strconv.Atoi(f[0])
-		ahead, err6 = strconv.Atoi(f[1])
+	if b, err := git("rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		st.Branch = b
 	}
-	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || len(f) != 2 || err5 != nil || err6 != nil {
-		st.Stale = true
-	} else {
-		st.Branch, st.Remotes, st.Head = branch, strings.Fields(remotes), head
-		st.Behind, st.Ahead, st.Stale = behind, ahead, false
+	if r, err := git("remote"); err == nil {
+		st.Remotes = strings.Fields(r)
+	}
+	if h, err := git("rev-parse", "--short", "HEAD"); err == nil {
+		st.Head = h
+	}
+	// No upstream (or any failure) only makes ahead/behind unknown.
+	st.Stale = true
+	if counts, err := git("rev-list", "--left-right", "--count", "@{u}...HEAD"); err == nil {
+		if f := strings.Fields(counts); len(f) == 2 {
+			behind, err1 := strconv.Atoi(f[0])
+			ahead, err2 := strconv.Atoi(f[1])
+			if err1 == nil && err2 == nil {
+				st.Behind, st.Ahead, st.Stale = behind, ahead, false
+			}
+		}
 	}
 	pidData, err := os.ReadFile(filepath.Join(resolveGitDir(repoRoot), "syncalibur.pid"))
 	pid, perr := strconv.Atoi(strings.TrimSpace(string(pidData)))
 	st.DaemonAlive = err == nil && perr == nil && pid > 0 && isProcessAlive(pid)
+}
+
+// checkShellScript rejects an empty path or a file bash cannot run (e.g. the engine binary itself).
+func checkShellScript(path string) error {
+	if path == "" {
+		return fmt.Errorf("script not found")
+	}
+	if strings.HasSuffix(path, ".sh") {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(f, head); err != nil || string(head) != "#!" {
+		return fmt.Errorf("%s is not a shell script", filepath.Base(path))
+	}
+	return nil
 }
 
 func runWatch(scriptPath, repoRoot string, plain bool) {
@@ -380,7 +403,8 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 		fmt.Fprintf(os.Stderr, "syncalibur watch: %s is not a git repository\n", repoRoot)
 		os.Exit(2)
 	}
-	logPath := filepath.Join(strings.TrimSpace(string(out)), "syncalibur.log")
+	gitDir := strings.TrimSpace(string(out))
+	logPath := filepath.Join(gitDir, "syncalibur.log")
 
 	mode := os.Getenv("SYNCALIBUR_MODE")
 	if mode == "" {
@@ -488,13 +512,20 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 
 	var noticeUntil time.Time // zero → notice stays until replaced
 	notify := func(msg string) { st.Notice, noticeUntil = msg, time.Now().Add(3*time.Second) }
-	runScript := func(verb string) {
-		cmd := exec.Command("bash", scriptPath, verb, repoRoot) // nil Stdout/Stderr → discarded
-		if cmd.Start() == nil {
-			go cmd.Wait()
+	// runScript reports whether the daemon script was started; on failure it sets an error notice.
+	runScript := func(verb string) bool {
+		if err := checkShellScript(scriptPath); err != nil {
+			notify("cannot run syncalibur: " + err.Error())
+			return false
 		}
+		cmd := exec.Command("bash", scriptPath, verb, repoRoot) // nil Stdout/Stderr → discarded
+		if err := cmd.Start(); err != nil {
+			notify("cannot run syncalibur: " + err.Error())
+			return false
+		}
+		go cmd.Wait()
+		return true
 	}
-	paused := false
 	draw := func() {
 		rows, cols := getTerminalSize()
 		fmt.Print("\033[H" + strings.Join(renderWatch(st, cols, rows), "\033[K\r\n") + "\033[K\033[J")
@@ -514,18 +545,16 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 			case 's':
 				if !st.TwoWay {
 					notify("pull is off for this repo")
-				} else {
-					runScript("pull")
+				} else if runScript("pull") {
 					notify("sync requested")
 				}
 			case 'p':
-				paused = !paused
-				if paused {
-					runScript("pause")
+				if _, err := os.Stat(filepath.Join(gitDir, "syncalibur.pause")); err == nil {
+					if runScript("resume") {
+						notify("resumed")
+					}
+				} else if runScript("pause") {
 					notify("paused")
-				} else {
-					runScript("resume")
-					notify("resumed")
 				}
 			default:
 				continue

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -328,5 +329,33 @@ func TestFormatPlain(t *testing.T) {
 	e.Kind, e.Text, e.Count = kindSettle, "✦ settle", 14
 	if got, want := formatPlain(e), "18:29:10 settle ✦ settle ×14"; got != want {
 		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+func TestRefreshRepoStateNoUpstream(t *testing.T) {
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "main"},
+		{"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	var st watchState
+	refreshRepoState(&st, dir)
+	if !st.Stale || st.Branch != "main" || st.Head == "" || st.DaemonAlive {
+		t.Errorf("got Stale=%v Branch=%q Head=%q DaemonAlive=%v", st.Stale, st.Branch, st.Head, st.DaemonAlive)
+	}
+}
+
+func TestCheckShellScript(t *testing.T) {
+	dir := t.TempDir()
+	sh := filepath.Join(dir, "syncalibur")
+	bin := filepath.Join(dir, "engine")
+	os.WriteFile(sh, []byte("#!/usr/bin/env bash\n"), 0o755)
+	os.WriteFile(bin, []byte("\x7fELF"), 0o755)
+	if checkShellScript("") == nil || checkShellScript(bin) == nil || checkShellScript(sh) != nil {
+		t.Error("checkShellScript misclassified")
 	}
 }
