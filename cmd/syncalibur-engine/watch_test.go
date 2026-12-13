@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestParseLogLine(t *testing.T) {
@@ -185,5 +186,112 @@ func TestLastLines(t *testing.T) {
 	got, size, _ := lastLines(p, 5)
 	if !reflect.DeepEqual(got, []string{"a", "b"}) || size != 4 {
 		t.Fatalf("frag: %q size=%d", got, size)
+	}
+}
+
+func renderBase(t *testing.T) watchState {
+	t.Helper()
+	applyPalette(0)
+	t.Cleanup(func() { applyPalette(24) })
+	return watchState{Repo: "api", Branch: "main", Mode: "autopilot", TwoWay: true, PullInterval: 45,
+		Remotes: []string{"origin", "gitlab"}, Head: "abc1234", DaemonAlive: true, PacketFrame: -1,
+		Now: time.Date(2026, 12, 13, 18, 30, 0, 0, time.UTC)}
+}
+
+func hasLine(lines []string, sub string) bool {
+	for _, l := range lines {
+		if strings.Contains(l, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkWidth(t *testing.T, lines []string, width int) {
+	t.Helper()
+	for i, l := range lines {
+		if !utf8.ValidString(l) || utf8.RuneCountInString(l) > width {
+			t.Errorf("line %d invalid or wider than %d: %q", i, width, l)
+		}
+	}
+}
+
+func TestRenderTwoWay(t *testing.T) {
+	st := renderBase(t)
+	ls := renderWatch(st, 80, 20)
+	if len(ls) != 20 {
+		t.Fatalf("len %d", len(ls))
+	}
+	for _, w := range []string{"api", "main", "two-way", "autopilot"} {
+		if !strings.Contains(ls[0], w) {
+			t.Errorf("header missing %q: %q", w, ls[0])
+		}
+	}
+	if !hasLine(ls, "pull every 45s") || !hasLine(ls, "origin · gitlab") {
+		t.Errorf("lane missing: %q", ls)
+	}
+	checkWidth(t, ls, 80)
+}
+
+func TestRenderOneWay(t *testing.T) {
+	st := renderBase(t)
+	st.TwoWay = false
+	ls := renderWatch(st, 80, 20)
+	if !hasLine(ls, "pull off") || hasLine(ls, "pull every") || !strings.Contains(ls[0], "one-way") {
+		t.Errorf("one-way wrong: %q", ls)
+	}
+}
+
+func TestRenderStaleState(t *testing.T) {
+	st := renderBase(t)
+	st.Stale = true
+	ls := renderWatch(st, 80, 20)
+	if !strings.Contains(ls[19], "ahead ? · behind ?") {
+		t.Errorf("status: %q", ls[19])
+	}
+}
+
+func TestRenderTruncatesWideGlyphs(t *testing.T) {
+	st := renderBase(t)
+	st.Events = []Event{{Time: st.Now, Kind: kindPush, Text: "⇄ " + strings.Repeat("x", 200)}}
+	ls := renderWatch(st, 60, 20)
+	checkWidth(t, ls, 60)
+}
+
+func TestRenderCollapsedCount(t *testing.T) {
+	st := renderBase(t)
+	st.Events = []Event{{Time: st.Now, Kind: kindSettle, Text: "settling", Count: 14}}
+	if !hasLine(renderWatch(st, 80, 20), "×14") {
+		t.Error("no ×14")
+	}
+}
+
+func TestRenderNoEscapesAtDepth0(t *testing.T) {
+	st := renderBase(t)
+	st.PacketFrame = 5
+	st.Events = []Event{{Time: st.Now, Kind: kindError, Text: "boom"}}
+	if hasLine(renderWatch(st, 80, 20), "\033") {
+		t.Error("escape code at depth 0")
+	}
+}
+
+func TestRenderTooSmall(t *testing.T) {
+	st := renderBase(t)
+	ls := renderWatch(st, 50, 10)
+	if len(ls) != 10 || !strings.Contains(ls[0], "enlarge the terminal") {
+		t.Errorf("got %q", ls)
+	}
+}
+
+func TestRenderNoticeAndPacket(t *testing.T) {
+	st := renderBase(t)
+	st.Notice = "pull is off for this repo"
+	st.PacketRow, st.PacketFrame = 1, 11
+	ls := renderWatch(st, 100, 20)
+	if !strings.Contains(ls[19], "pull is off for this repo") || strings.Contains(ls[19], "q quit") {
+		t.Errorf("notice: %q", ls[19])
+	}
+	if !strings.Contains(ls[3], "●") || strings.Contains(ls[2], "●") {
+		t.Errorf("packet rows: %q %q", ls[2], ls[3])
 	}
 }
