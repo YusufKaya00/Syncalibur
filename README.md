@@ -4,8 +4,8 @@
 
 # Syncalibur
 
-**Two-Way Git Autopilot — Local ⇄ Remote, Zero Data Loss**  
-*Bidirectional Sync • In-Memory Clash Shield • Shannon Entropy Secret Shield • AST Semantic Commits • Time Machine Rollback*
+**Git Autopilot, One Way or Both — Zero Data Loss**  
+*One-Way Instant Push • Two-Way Sync • In-Memory Clash Shield • Shannon Entropy Secret Shield • AST Semantic Commits • Time Machine Rollback*
 
 [![Release Version](https://img.shields.io/github/v/release/YusufKaya00/Syncalibur?style=for-the-badge&logo=github&color=blue&label=Release)](https://github.com/YusufKaya00/Syncalibur/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/YusufKaya00/Syncalibur?style=for-the-badge&logo=star&color=gold)](https://github.com/YusufKaya00/Syncalibur/stargazers)
@@ -13,10 +13,10 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-0ea5e9?style=for-the-badge)](#cli-command-reference)
 [![Engine](https://img.shields.io/badge/Core-Go%20Standard%20Library%20(0%20Deps)-00ADD8?style=for-the-badge&logo=go&logoColor=white)](#architecture)
 [![Secret Shield](https://img.shields.io/badge/Secret%20Shield-Shannon%20Entropy%20(H%E2%89%A54.4)-10b981?style=for-the-badge)](#shannon-entropy-secret-shield)
-[![Sync](https://img.shields.io/badge/Sync-Bidirectional%20%E2%87%84-e8b10f?style=for-the-badge)](#-bidirectional-sync-local--remote)
+[![Sync](https://img.shields.io/badge/Sync-One--way%20%E2%86%92%20%7C%20Two--way%20%E2%87%84-e8b10f?style=for-the-badge)](#-choose-your-direction)
 [![License](https://img.shields.io/badge/License-MIT-amber?style=for-the-badge)](LICENSE)
 
-*Most auto-sync tools only push. Syncalibur syncs **both ways**: it pushes your work the moment you pause typing, **and** pulls what your other machines (laptop, VPS, CI bot, teammate) pushed — fast-forwarding when it can, rebasing when it is provably clean, and aborting safely before touching a single file when it is not. Along the way it validates syntax across 22 languages, quarantines credentials with Shannon entropy, writes AST-aware Conventional Commits, and records a Time Machine checkpoint you can rewind in one keystroke.*
+*Syncalibur pushes your work the moment you pause typing. Pick the direction per repository: **one-way** for an instant push to the remote and nothing else, or **two-way** to also pull what your other machines (laptop, VPS, CI bot, teammate) pushed — fast-forwarding when it can, rebasing when it is provably clean, and aborting safely before touching a single file when it is not. Along the way it validates syntax across 22 languages, quarantines credentials with Shannon entropy, writes AST-aware Conventional Commits, and records a Time Machine checkpoint you can rewind in one keystroke.*
 
 </div>
 
@@ -48,7 +48,30 @@ Once installed, the global `syncalibur` CLI is accessible anywhere in your termi
 
 ---
 
-## ⇄ Bidirectional Sync (Local ⇄ Remote)
+## 🧭 Choose Your Direction
+
+Each repository picks its own direction. Set it globally in `syncalibur.env` or per repository in the repo's `.syncalibur` file.
+
+| | → One-way push | ⇄ Two-way sync |
+| :--- | :--- | :--- |
+| **What it does** | Commits on settle and pushes. Never fetches or rebases in the background. | Commits on settle, pushes, and pulls remote commits every `SYNCALIBUR_PULL_INTERVAL` seconds. |
+| **Setting** | `SYNCALIBUR_BIDIRECTIONAL="false"` (`.syncalibur`: `BIDIRECTIONAL=false`) | `SYNCALIBUR_BIDIRECTIONAL="true"` (default) |
+| **Best for** | One machine per repo, notes, deploy mirrors, backups | Laptop + server on the same repo, home + office |
+
+### → One-way push
+
+The local machine is the source of truth and the remote is a live mirror. Every settled edit goes through the Secret Shield and Syntax Gate, gets an AST-aware commit, and is pushed to every configured remote in parallel — nothing comes back in.
+
+```bash
+# syncalibur.env (all repos) — or BIDIRECTIONAL=false in a repo's .syncalibur
+SYNCALIBUR_BIDIRECTIONAL="false"
+```
+
+Prefer no daemon at all? `syncalibur save [msg]` is a one-shot instant push: secret scan, syntax check, commit and push in one command.
+
+If another machine pushes to the same branch, a one-way repo's next push is rejected instead of being rebased — switch that repo to two-way.
+
+### ⇄ Two-way sync
 
 Push-only tools break the moment you work from **two places**. Edit on your laptop, a VPS agent commits to the same repo, and the next push is rejected with `non-fast-forward` — or worse, a script force-pushes over the other machine's work.
 
@@ -139,7 +162,7 @@ Launch the calm, high-contrast cockpit anytime by running `syncalibur ui` (or `s
 - Runs silently with near-zero CPU usage (`inotifywait` / `fswatch` native hybrid with polling fallback).
 - Detects bursts of coding activity. Once you pause typing for 5 seconds (configurable settle window), it triggers a safe commit cycle.
 - Automatically pushes to multiple configured Git remotes in parallel (e.g. GitHub + GitLab + Private Server).
-- Pulls remote changes back in the same loop — see [Bidirectional Sync](#-bidirectional-sync-local--remote).
+- In two-way repos, pulls remote changes back in the same loop — see [Choose Your Direction](#-choose-your-direction).
 
 ### 2. Time Machine Local Checkpoints (`syncalibur undo`)
 - Every auto-commit and manual save records a zero-cost timeline checkpoint ref (`refs/syncalibur/timeline/<epoch>`).

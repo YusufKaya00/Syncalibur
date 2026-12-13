@@ -90,10 +90,39 @@ function reset() {
     setHead(n, "9e01b7c");
     flag(n, "active", false);
     flag(n, "alert", false);
+    flag(n, "off", false);
   });
 }
 
 const scenarios = {
+  async oneway(id) {
+    flag("vps", "off", true);
+    log("vps", "○ Bidirectional sync off (SYNCALIBUR_BIDIRECTIONAL=false) · pull loop disabled");
+    await sleep(800, id);
+    log("laptop", "✎ 2 file(s) changed · settling 5s after last keystroke");
+    await sleep(1200, id); clock += 6;
+    log("laptop", "✓ Secret Shield clean · Syntax Gate balanced", "ok");
+    addCommit("laptop", "a1f3c09", "feat(api): add rate limiter (+24/-3)");
+    log("laptop", "● commit a1f3c09 feat(api): add rate limiter (+24/-3)", "gold");
+    flag("laptop", "active", true);
+    await send("laptop", "origin", id);
+    addCommit("origin", "a1f3c09", "feat(api): add rate limiter (+24/-3)");
+    log("laptop", "↗ pushed to origin/main", "ok");
+    flag("laptop", "active", false);
+
+    await sleep(1400, id); clock += 92;
+    log("laptop", "✎ 1 file(s) changed · settling 5s after last keystroke");
+    await sleep(1000, id); clock += 6;
+    addCommit("laptop", "4c7b2e1", "test(api): cover limiter burst (+31/-0)");
+    log("laptop", "● commit 4c7b2e1 test(api): cover limiter burst (+31/-0)", "gold");
+    flag("laptop", "active", true);
+    await send("laptop", "origin", id);
+    addCommit("origin", "4c7b2e1", "test(api): cover limiter burst (+31/-0)");
+    log("laptop", "↗ pushed to origin/main", "ok");
+    flag("laptop", "active", false);
+    log("all", "→ origin mirrors laptop · vps untouched, no background pull", "in");
+  },
+
   async clean(id) {
     log("laptop", "✎ 3 file(s) changed · settling 5s after last keystroke");
     await sleep(1400, id); clock += 6;
@@ -200,7 +229,7 @@ async function play(name) {
   try { await scenarios[name](id); } catch { /* cancelled by a newer run */ }
 }
 
-runBtns.forEach((b) => b.addEventListener("click", () => play(b.dataset.run)));
+runBtns.forEach((b) => b.addEventListener("click", () => { autoplay.disconnect(); play(b.dataset.run); }));
 pauseBtn.addEventListener("click", () => {
   paused = !paused;
   pauseBtn.textContent = paused ? "Resume" : "Pause";
@@ -209,6 +238,7 @@ pauseBtn.addEventListener("click", () => {
 
 // Play once when the plate scrolls into view
 reset();
-new IntersectionObserver((entries, obs) => {
-  if (entries.some((e) => e.isIntersecting)) { obs.disconnect(); play("clean"); }
-}, { threshold: 0.35 }).observe(stage);
+const autoplay = new IntersectionObserver((entries) => {
+  if (entries.some((e) => e.isIntersecting)) { autoplay.disconnect(); play("clean"); }
+}, { threshold: 0.35 });
+autoplay.observe(stage);

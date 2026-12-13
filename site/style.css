@@ -143,6 +143,14 @@ h2 { font-size: 44px; line-height: 1.1; letter-spacing: -0.02em; }
 .ch-lede { margin: 16px 0 0; color: var(--text-2); font-size: 17px; }
 h3 { margin: 0 0 8px; font-size: 18px; font-weight: 500; }
 
+/* Directions */
+.directions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+.directions article { display: flex; flex-direction: column; padding: 28px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.directions p { margin: 0 0 12px; color: var(--text-2); font-size: 15px; }
+.directions .dir-mark { margin-bottom: 16px; color: var(--gold-ink); font: 400 32px/1 var(--serif); }
+.directions .dir-mark.sig { color: var(--sync); }
+.dir-cfg { margin-top: auto; padding: 10px 12px; border-radius: 8px; background: #0a1018; color: var(--text); font-size: 13px; overflow-x: auto; white-space: nowrap; }
+
 /* Plate: the one rich moment */
 .plate { border: 1px solid var(--line-2); border-radius: 16px; background: #0a1018; overflow: hidden; }
 .plate-bar { display: flex; align-items: center; gap: 16px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--surface); flex-wrap: wrap; }
@@ -161,6 +169,7 @@ h3 { margin: 0 0 8px; font-size: 18px; font-weight: 500; }
 }
 .node.active { border-color: var(--sync); }
 .node.alert { border-color: var(--err); }
+.node.off { opacity: 0.45; }
 .node-remote { background: var(--surface-2); }
 .node-name { margin: 0; font-weight: 500; }
 .node-head { margin: 4px 0 16px; color: var(--muted); font: 400 12px/1.4 var(--mono); }
@@ -255,6 +264,7 @@ thead th.us { color: var(--gold-ink); }
   .chapter { padding: 64px 20px; }
   .steps { grid-template-columns: repeat(2, 1fr); }
   .shields { grid-template-columns: 1fr; }
+  .directions { grid-template-columns: minmax(0, 1fr); }
   .rules { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {

@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Syncalibur — two-way Git autopilot</title>
-<meta name="description" content="Syncalibur pushes your work when you pause typing and pulls what your other machines pushed. Fast-forward, verified rebase, or a safe abort. No force-push.">
+<title>Syncalibur — Git autopilot, one way or both</title>
+<meta name="description" content="Syncalibur pushes your work when you pause typing. One-way for an instant push, two-way to also pull what your other machines pushed. No force-push.">
 <link rel="icon" href="logo.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -17,6 +17,7 @@
 <header class="nav">
   <a class="brand" href="#top"><img src="logo.png" alt="" width="28" height="28"> Syncalibur</a>
   <nav aria-label="Sections">
+    <a href="#direction">Direction</a>
     <a href="#demo">Demo</a>
     <a href="#cycle">Sync cycle</a>
     <a href="#compare">Compare</a>
@@ -30,8 +31,8 @@
 <section class="hero" id="top">
   <div class="hero-text">
     <p class="kicker"><span class="sig">⇄</span> v2.28.2 · Linux, macOS, Windows</p>
-    <h1>Git sync that works in both directions</h1>
-    <p class="lede">Syncalibur commits and pushes your work the moment you stop typing, and pulls what your laptop, your server or your teammate pushed. It fast-forwards when it can, rebases when the merge is proven clean in memory, and stops before touching a file when it is not.</p>
+    <h1>Git autopilot, one way or both</h1>
+    <p class="lede">Syncalibur commits and pushes your work the moment you stop typing. Keep it one-way for an instant push to the remote, or turn on two-way and it also pulls what your laptop, your server or your teammate pushed, rebasing only when the merge is proven clean in memory.</p>
 
     <div class="install" data-tabs>
       <div class="tabs" role="tablist" aria-label="Install method">
@@ -54,11 +55,35 @@
   </figure>
 </section>
 
+<section class="chapter" id="direction">
+  <header class="ch-head">
+    <p class="ch-num">Chapter I</p>
+    <h2>Choose your direction</h2>
+    <p class="ch-lede">Each repository picks its own. Set it in <code>syncalibur.env</code> for all of them, or in a repository's <code>.syncalibur</code>.</p>
+  </header>
+  <div class="directions">
+    <article>
+      <p class="dir-mark">→</p>
+      <h3>One-way push</h3>
+      <p>Every settled edit is checked, committed and pushed to all your remotes. Nothing is fetched in the background, so the remote is a live mirror of this machine.</p>
+      <p>No daemon wanted? <code>syncalibur save</code> does the same in one command.</p>
+      <code class="dir-cfg">SYNCALIBUR_BIDIRECTIONAL="false"</code>
+    </article>
+    <article>
+      <p class="dir-mark sig">⇄</p>
+      <h3>Two-way sync</h3>
+      <p>Pushes the same way, and every 45 seconds pulls what other machines pushed. Fast-forward when only the remote moved, a rebase proven clean in memory when both did.</p>
+      <p>Built for a laptop and a server working on one repository.</p>
+      <code class="dir-cfg">SYNCALIBUR_BIDIRECTIONAL="true"</code>
+    </article>
+  </div>
+</section>
+
 <section class="chapter" id="demo">
   <header class="ch-head">
     <p class="ch-num">Plate I</p>
     <h2>One repository, two machines</h2>
-    <p class="ch-lede">A laptop and a VPS both run Syncalibur against the same <code>origin/main</code>. Watch what happens when they commit at the same time, and when they edit the same lines.</p>
+    <p class="ch-lede">A laptop and a VPS both run Syncalibur against the same <code>origin/main</code>. Watch a one-way push, a two-way sync where both commit at the same time, and a conflict on the same lines.</p>
   </header>
 
   <div class="plate">
@@ -66,7 +91,8 @@
       <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
       <span class="plate-title">syncalibur logs — laptop · origin · vps</span>
       <div class="plate-ctl">
-        <button type="button" class="btn btn-small" data-run="clean">Replay clean sync</button>
+        <button type="button" class="btn btn-small" data-run="oneway">One-way push</button>
+        <button type="button" class="btn btn-small" data-run="clean">Two-way sync</button>
         <button type="button" class="btn btn-small" data-run="clash">Simulate a conflict</button>
         <button type="button" class="btn btn-small btn-ghost" data-pause aria-pressed="false">Pause</button>
       </div>
@@ -103,7 +129,7 @@
   <header class="ch-head">
     <p class="ch-num">Chapter II</p>
     <h2>Fetch, check, rebase, push</h2>
-    <p class="ch-lede">Every 45 seconds, or right away with <code>syncalibur pull</code>, the pull loop runs beside the push loop.</p>
+    <p class="ch-lede">In two-way repositories, every 45 seconds or right away with <code>syncalibur pull</code>, the pull loop runs beside the push loop.</p>
   </header>
   <ol class="steps">
     <li>
