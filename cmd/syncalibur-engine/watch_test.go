@@ -152,22 +152,37 @@ func TestTailMissingFile(t *testing.T) {
 
 func TestLastLines(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "l")
-	var sb strings.Builder
-	for i := 0; i < 1000; i++ {
-		fmt.Fprintf(&sb, "line-%d ✓ ↗ padding-padding-padding-padding\n", i)
+	// Shifting the end by pad bytes moves the 64 KiB chunk boundaries (counted from the
+	// end) across the 3-byte glyphs, so some pad value cuts a rune in half.
+	for pad := 0; pad < 6; pad++ {
+		var sb strings.Builder
+		for i := 0; i < 4000; i++ {
+			fmt.Fprintf(&sb, "line-%d ✓ ↗ padding-padding-padding\n", i)
+		}
+		sb.WriteString(strings.Repeat("x", pad) + "\n")
+		if sb.Len() <= 2*65536 {
+			t.Fatalf("fixture %d B too small for 3 chunks", sb.Len())
+		}
+		tailWrite(t, p, sb.String(), false)
+		want := strings.Split(strings.TrimSuffix(sb.String(), "\n"), "\n")
+		got, size, err := lastLines(p, 200)
+		if err != nil || !reflect.DeepEqual(got, want[len(want)-200:]) || size != int64(sb.Len()) {
+			t.Fatalf("pad=%d err=%v len=%d size=%d/%d", pad, err, len(got), size, sb.Len())
+		}
+		// n large enough to need >2 chunks and still start at a complete line
+		got, _, _ = lastLines(p, 2500)
+		if !reflect.DeepEqual(got, want[len(want)-2500:]) {
+			t.Fatalf("pad=%d n=2500 mismatch", pad)
+		}
 	}
-	tailWrite(t, p, sb.String(), false)
-	got, size, err := lastLines(p, 200)
-	if err != nil || len(got) != 200 || !strings.HasPrefix(got[0], "line-800 ") || !strings.HasPrefix(got[199], "line-999 ") || size != int64(sb.Len()) {
-		t.Fatalf("err=%v len=%d size=%d/%d", err, len(got), size, sb.Len())
-	}
+	tailWrite(t, p, strings.Repeat("line-0 ✓ ↗ padding\n", 1000), false)
 	all, _, _ := lastLines(p, 5000)
 	if len(all) != 1000 || !strings.HasPrefix(all[0], "line-0 ") {
 		t.Fatalf("all: len=%d", len(all))
 	}
 	// unterminated tail: excluded, size just after last '\n'
 	tailWrite(t, p, "a\nb\nfrag", false)
-	got, size, _ = lastLines(p, 5)
+	got, size, _ := lastLines(p, 5)
 	if !reflect.DeepEqual(got, []string{"a", "b"}) || size != 4 {
 		t.Fatalf("frag: %q size=%d", got, size)
 	}
