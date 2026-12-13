@@ -352,6 +352,32 @@ func main() {
 		}
 		runInteractiveTUI(scriptPath, repoRoot)
 
+	case "watch":
+		scriptPath, repoRoot, plain := "", "", false
+		for _, arg := range os.Args[2:] {
+			if arg == "--plain" {
+				plain = true
+			} else if strings.HasSuffix(arg, ".sh") || (strings.Contains(arg, "syncalibur") && !isGitRepoDir(arg)) {
+				scriptPath = arg
+			} else if fi, err := os.Stat(arg); err == nil && fi.IsDir() {
+				repoRoot = arg
+			}
+		}
+		if repoRoot == "" {
+			repoRoot = "."
+			if top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil && strings.TrimSpace(string(top)) != "" {
+				repoRoot = strings.TrimSpace(string(top))
+			}
+		}
+		if scriptPath == "" {
+			if p, err := exec.LookPath("syncalibur.sh"); err == nil {
+				scriptPath = p
+			} else if p, err := exec.LookPath("syncalibur"); err == nil {
+				scriptPath = p
+			}
+		}
+		runWatch(scriptPath, repoRoot, plain)
+
 	case "smart-stage":
 		repo := "."
 		jsonOut := false

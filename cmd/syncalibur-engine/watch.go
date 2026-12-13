@@ -5,7 +5,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -316,4 +321,251 @@ func renderWatch(st watchState, width, height int) []string {
 	}
 	out[height-1] = paint(cBgBar+cWhite, fmt.Sprintf("daemon %s · ahead %s · behind %s · HEAD %s · last push %s · %s", daemon, ahead, behind, st.Head, push, tail))
 	return out
+}
+
+// applyEvent records e and starts the lane animation / error flash it implies.
+func applyEvent(st *watchState, e Event) {
+	st.Events = appendEvent(st.Events, e, 500)
+	switch e.Kind {
+	case kindPush:
+		st.PacketRow, st.PacketFrame = 0, 0
+	case kindPull, kindRebase:
+		st.PacketRow, st.PacketFrame = 1, 0
+	case kindPushed:
+		st.LastPush = e.Time
+	case kindClash, kindError:
+		st.ErrUntil = st.Now.Add(time.Second)
+	}
+}
+
+func formatPlain(e Event) string {
+	s := e.Time.Format("15:04:05") + " " + e.Kind + " " + e.Text
+	if e.Count > 1 {
+		s += fmt.Sprintf(" ×%d", e.Count)
+	}
+	return s
+}
+
+// refreshRepoState reloads git and daemon state; a git failure marks it Stale and keeps old values.
+func refreshRepoState(st *watchState, repoRoot string) {
+	git := func(args ...string) (string, error) {
+		out, err := exec.Command("git", append([]string{"-C", repoRoot}, args...)...).Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	branch, err1 := git("rev-parse", "--abbrev-ref", "HEAD")
+	remotes, err2 := git("remote")
+	head, err3 := git("rev-parse", "--short", "HEAD")
+	counts, err4 := git("rev-list", "--left-right", "--count", "@{u}...HEAD")
+	f := strings.Fields(counts)
+	behind, ahead := 0, 0
+	var err5, err6 error
+	if len(f) == 2 {
+		behind, err5 = strconv.Atoi(f[0])
+		ahead, err6 = strconv.Atoi(f[1])
+	}
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || len(f) != 2 || err5 != nil || err6 != nil {
+		st.Stale = true
+	} else {
+		st.Branch, st.Remotes, st.Head = branch, strings.Fields(remotes), head
+		st.Behind, st.Ahead, st.Stale = behind, ahead, false
+	}
+	pidData, err := os.ReadFile(filepath.Join(resolveGitDir(repoRoot), "syncalibur.pid"))
+	pid, perr := strconv.Atoi(strings.TrimSpace(string(pidData)))
+	st.DaemonAlive = err == nil && perr == nil && pid > 0 && isProcessAlive(pid)
+}
+
+func runWatch(scriptPath, repoRoot string, plain bool) {
+	out, err := exec.Command("git", "-C", repoRoot, "rev-parse", "--absolute-git-dir").Output()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "syncalibur watch: %s is not a git repository\n", repoRoot)
+		os.Exit(2)
+	}
+	logPath := filepath.Join(strings.TrimSpace(string(out)), "syncalibur.log")
+
+	mode := os.Getenv("SYNCALIBUR_MODE")
+	if mode == "" {
+		mode = "autopilot"
+	}
+	interval, err := strconv.Atoi(os.Getenv("SYNCALIBUR_PULL_INTERVAL"))
+	if err != nil {
+		interval = 45
+	}
+	st := watchState{
+		Repo: filepath.Base(repoRoot), Mode: mode, PullInterval: interval,
+		TwoWay: os.Getenv("SYNCALIBUR_BIDIRECTIONAL") != "false", PacketFrame: -1, Now: time.Now(),
+	}
+
+	tail := &logTail{path: logPath}
+	backlog, size, err := lastLines(logPath, 200)
+	if os.IsNotExist(err) {
+		st.Notice = "waiting for the daemon to write its first event"
+	} else if err != nil {
+		fmt.Fprintf(os.Stderr, "syncalibur watch: %v\n", err)
+		os.Exit(1)
+	}
+	tail.off = size
+	for _, l := range backlog {
+		if e, ok := parseLogLine(l); ok {
+			applyEvent(&st, e)
+		}
+	}
+	st.PacketFrame, st.ErrUntil = -1, time.Time{} // history does not animate
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	if plain || !stdoutIsTerminal() {
+		signal.Ignore(syscall.SIGPIPE) // writes to a closed pipe return EPIPE instead of killing us
+		emit := func(s string) {
+			if _, err := fmt.Println(s); err != nil {
+				os.Exit(0)
+			}
+		}
+		evs := st.Events
+		if len(evs) > 20 {
+			evs = evs[len(evs)-20:]
+		}
+		for _, e := range evs {
+			emit(formatPlain(e))
+		}
+		poll := time.NewTicker(250 * time.Millisecond)
+		for {
+			select {
+			case <-sigCh:
+				return
+			case <-poll.C:
+				lines, _ := tail.readNew()
+				for _, l := range lines {
+					if e, ok := parseLogLine(l); ok {
+						emit(formatPlain(e))
+					}
+				}
+			}
+		}
+	}
+
+	refreshRepoState(&st, repoRoot)
+
+	sttyOrigCmd := exec.Command("stty", "-g")
+	sttyOrigCmd.Stdin = os.Stdin
+	sttyOrigOut, _ := sttyOrigCmd.Output()
+	sttyOrig := strings.TrimSpace(string(sttyOrigOut))
+	rawCmd := exec.Command("stty", "-icanon", "-echo", "min", "1", "time", "0")
+	rawCmd.Stdin = os.Stdin
+	_ = rawCmd.Run()
+	cleanup := func() {
+		c := exec.Command("stty", "sane")
+		if sttyOrig != "" {
+			c = exec.Command("stty", sttyOrig)
+		}
+		c.Stdin = os.Stdin
+		_ = c.Run()
+		fmt.Print("\033[?1049l\033[?25h")
+	}
+	defer cleanup()
+	go func() {
+		<-sigCh
+		cleanup()
+		os.Exit(0)
+	}()
+	fmt.Print("\033[?1049h\033[?25l")
+
+	winchCh := make(chan os.Signal, 1)
+	notifyResize(winchCh)
+	keyCh := make(chan byte, 32)
+	go func() {
+		buf := make([]byte, 16)
+		for {
+			n, err := os.Stdin.Read(buf)
+			if err != nil {
+				return
+			}
+			for _, b := range buf[:n] {
+				keyCh <- b
+			}
+		}
+	}()
+
+	var noticeUntil time.Time // zero → notice stays until replaced
+	notify := func(msg string) { st.Notice, noticeUntil = msg, time.Now().Add(3*time.Second) }
+	runScript := func(verb string) {
+		cmd := exec.Command("bash", scriptPath, verb, repoRoot) // nil Stdout/Stderr → discarded
+		if cmd.Start() == nil {
+			go cmd.Wait()
+		}
+	}
+	paused := false
+	draw := func() {
+		rows, cols := getTerminalSize()
+		fmt.Print("\033[H" + strings.Join(renderWatch(st, cols, rows), "\033[K\r\n") + "\033[K\033[J")
+	}
+	draw()
+
+	frame := time.NewTicker(50 * time.Millisecond)
+	poll := time.NewTicker(250 * time.Millisecond)
+	refresh := time.NewTicker(5 * time.Second)
+	for {
+		dirty := false
+		select {
+		case k := <-keyCh:
+			switch k {
+			case 'q', 3:
+				return
+			case 's':
+				if !st.TwoWay {
+					notify("pull is off for this repo")
+				} else {
+					runScript("pull")
+					notify("sync requested")
+				}
+			case 'p':
+				paused = !paused
+				if paused {
+					runScript("pause")
+					notify("paused")
+				} else {
+					runScript("resume")
+					notify("resumed")
+				}
+			default:
+				continue
+			}
+			dirty = true
+		case <-frame.C:
+			wasErr := st.Now.Before(st.ErrUntil)
+			st.Now = time.Now()
+			if st.PacketFrame >= 0 {
+				if st.PacketFrame++; st.PacketFrame > 11 {
+					st.PacketFrame = -1
+				}
+				dirty = true
+			}
+			if wasErr != st.Now.Before(st.ErrUntil) {
+				dirty = true
+			}
+			if st.Notice != "" && !noticeUntil.IsZero() && st.Now.After(noticeUntil) {
+				st.Notice, noticeUntil = "", time.Time{}
+				dirty = true
+			}
+		case <-poll.C:
+			lines, _ := tail.readNew()
+			for _, l := range lines {
+				if e, ok := parseLogLine(l); ok {
+					if noticeUntil.IsZero() {
+						st.Notice = "" // first event replaces the waiting notice
+					}
+					applyEvent(&st, e)
+					dirty = true
+				}
+			}
+		case <-refresh.C:
+			refreshRepoState(&st, repoRoot)
+			dirty = true
+		case <-winchCh:
+			dirty = true
+		}
+		if dirty {
+			draw()
+		}
+	}
 }

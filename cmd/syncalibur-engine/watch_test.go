@@ -295,3 +295,38 @@ func TestRenderNoticeAndPacket(t *testing.T) {
 		t.Errorf("packet rows: %q %q", ls[2], ls[3])
 	}
 }
+
+func TestApplyEventPacketAndPush(t *testing.T) {
+	at := func(s int) time.Time { return time.Date(2026, 12, 13, 18, 29, s, 0, time.Local) }
+	st := watchState{PacketFrame: -1, Now: at(0)}
+	applyEvent(&st, Event{Time: at(11), Kind: kindPush, Text: "↗ Pushing", Count: 1})
+	if st.PacketRow != 0 || st.PacketFrame != 0 {
+		t.Errorf("push: row %d frame %d", st.PacketRow, st.PacketFrame)
+	}
+	applyEvent(&st, Event{Time: at(12), Kind: kindPushed, Text: "✓ Push succeeded", Count: 1})
+	if !st.LastPush.Equal(at(12)) {
+		t.Errorf("LastPush = %v", st.LastPush)
+	}
+	applyEvent(&st, Event{Time: at(13), Kind: kindPull, Text: "↙ pull", Count: 1})
+	if st.PacketRow != 1 || st.PacketFrame != 0 {
+		t.Errorf("pull: row %d frame %d", st.PacketRow, st.PacketFrame)
+	}
+	applyEvent(&st, Event{Time: at(14), Kind: kindClash, Text: "⛨ clash", Count: 1})
+	if !st.ErrUntil.Equal(st.Now.Add(time.Second)) {
+		t.Errorf("ErrUntil = %v", st.ErrUntil)
+	}
+	if len(st.Events) != 4 {
+		t.Errorf("events = %d", len(st.Events))
+	}
+}
+
+func TestFormatPlain(t *testing.T) {
+	e := Event{Time: time.Date(2026, 12, 13, 18, 29, 10, 0, time.Local), Kind: kindCommit, Text: "✓ Committed 2 file(s): x", Count: 1}
+	if got, want := formatPlain(e), "18:29:10 commit ✓ Committed 2 file(s): x"; got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+	e.Kind, e.Text, e.Count = kindSettle, "✦ settle", 14
+	if got, want := formatPlain(e), "18:29:10 settle ✦ settle ×14"; got != want {
+		t.Errorf("got %q want %q", got, want)
+	}
+}
