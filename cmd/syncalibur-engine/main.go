@@ -65,8 +65,8 @@ const (
 
 // Syncalibur Official Release & Semantic Version
 const (
-	SyncaliburVersion   = "v2.28.0"
-	SyncaliburMilestone = "Titan Sentinel: Fault-Tolerant Concurrency & Speed Upgrade"
+	SyncaliburVersion   = "v2.28.2"
+	SyncaliburMilestone = "Autonomous Conflict Healing & Split-Remote Clash Barrier"
 )
 
 // Lucide / Minimalist Typography Icons
@@ -6116,6 +6116,28 @@ func getLatestSemVerTag(repoRoot string) string {
 	return ""
 }
 
+// newerSemVer returns the higher of two vMAJOR.MINOR.PATCH strings, so an
+// untagged release never reports an older git tag than the pinned constant.
+func newerSemVer(a, b string) string {
+	parse := func(v string) [3]int {
+		var n [3]int
+		for i, p := range strings.SplitN(strings.TrimPrefix(strings.TrimSpace(v), "v"), ".", 3) {
+			n[i], _ = strconv.Atoi(p)
+		}
+		return n
+	}
+	pa, pb := parse(a), parse(b)
+	for i := range pa {
+		if pa[i] != pb[i] {
+			if pa[i] > pb[i] {
+				return a
+			}
+			return b
+		}
+	}
+	return a
+}
+
 func getEngineVersion(scriptPath string) string {
 	candidateDirs := []string{}
 	if scriptPath != "" {
@@ -6130,7 +6152,7 @@ func getEngineVersion(scriptPath string) string {
 
 	for _, dir := range candidateDirs {
 		if t := getLatestSemVerTag(dir); t != "" {
-			return t
+			return newerSemVer(t, SyncaliburVersion)
 		}
 	}
 	return SyncaliburVersion

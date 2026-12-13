@@ -1634,3 +1634,17 @@ func TestGetCommitVelocityFastL1Cache(t *testing.T) {
 
 
 
+
+func TestNewerSemVer(t *testing.T) {
+	cases := []struct{ a, b, want string }{
+		{"v2.27.0", "v2.28.2", "v2.28.2"},
+		{"v2.29.0", "v2.28.2", "v2.29.0"},
+		{"v2.28.10", "v2.28.2", "v2.28.10"},
+		{"v2.28.2", "v2.28.2", "v2.28.2"},
+	}
+	for _, c := range cases {
+		if got := newerSemVer(c.a, c.b); got != c.want {
+			t.Errorf("newerSemVer(%q, %q) = %q; want %q", c.a, c.b, got, c.want)
+		}
+	}
+}

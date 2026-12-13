@@ -21,7 +21,7 @@ set -uo pipefail
 # transient git/network errors rather than exiting unexpectedly.
 
 export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/c/Program Files/Go/bin:/c/Go/bin:${PATH}"
-SYNCALIBUR_PLATFORM_VERSION="v2.28.0"
+SYNCALIBUR_PLATFORM_VERSION="v2.28.2"
 export GIT_TERMINAL_PROMPT=0
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new}"
 
@@ -195,12 +195,13 @@ resolve_syncalibur_platform_version() {
     if [[ -n "${d}" && -d "${d}/.git" ]]; then
       dyn_tag="$(git -C "${d}" tag -l "v*" --sort=-v:refname 2>/dev/null | head -n1)"
       if [[ -n "${dyn_tag}" ]]; then
-        printf '%s\n' "${dyn_tag}"
+        # Untagged releases must not report an older tag than the pinned constant
+        printf '%s\n' "${dyn_tag}" "${SYNCALIBUR_PLATFORM_VERSION:-v0.0.0}" | sort -V | tail -n1
         return 0
       fi
     fi
   done
-  printf '%s\n' "${SYNCALIBUR_PLATFORM_VERSION:-v2.28.0}"
+  printf '%s\n' "${SYNCALIBUR_PLATFORM_VERSION:-v2.28.2}"
 }
 SYNCALIBUR_PLATFORM_VERSION="$(resolve_syncalibur_platform_version)"
 
