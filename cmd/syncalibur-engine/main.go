@@ -66,7 +66,9 @@ func colorDepth(getenv func(string) string, tty bool) int {
 	if _, set := os.LookupEnv("NO_COLOR"); set || getenv("NO_COLOR") != "" || getenv("TERM") == "dumb" || !tty {
 		return 0
 	}
-	if ct := getenv("COLORTERM"); ct == "truecolor" || ct == "24bit" || runtime.GOOS == "windows" {
+	if ct := getenv("COLORTERM"); ct == "truecolor" || ct == "24bit" || runtime.GOOS == "windows" ||
+		getenv("VTE_VERSION") != "" || getenv("KONSOLE_VERSION") != "" || getenv("KITTY_WINDOW_ID") != "" ||
+		getenv("WEZTERM_EXECUTABLE") != "" || getenv("WT_SESSION") != "" {
 		return 24
 	}
 	return 8

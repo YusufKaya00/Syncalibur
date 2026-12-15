@@ -934,16 +934,17 @@ auto_create_or_bind_remote() {
 
 # Colour depth: none for pipes/NO_COLOR/dumb terminals (https://no-color.org),
 # 256 when the terminal does not advertise truecolor, else 24-bit.
+# Set directly (not via $(...)) so `-t 1` tests the real stdout tty, not a capture pipe.
 syncalibur_color_depth() {
   if [[ -n "${NO_COLOR+x}" || "${TERM:-}" == "dumb" || ! -t 1 ]]; then
-    echo 0
-  elif [[ "${COLORTERM:-}" =~ ^(truecolor|24bit)$ || "${OS_KERNEL:-}" =~ ^(MINGW|MSYS|CYGWIN) ]]; then
-    echo 24
+    SYNCALIBUR_COLOR_DEPTH=0
+  elif [[ "${COLORTERM:-}" =~ ^(truecolor|24bit)$ || -n "${VTE_VERSION:-}${KONSOLE_VERSION:-}${KITTY_WINDOW_ID:-}${WEZTERM_EXECUTABLE:-}${WT_SESSION:-}" || "${OS_KERNEL:-}" =~ ^(MINGW|MSYS|CYGWIN) ]]; then
+    SYNCALIBUR_COLOR_DEPTH=24
   else
-    echo 8
+    SYNCALIBUR_COLOR_DEPTH=8
   fi
 }
-SYNCALIBUR_COLOR_DEPTH="$(syncalibur_color_depth)"
+syncalibur_color_depth
 case "${SYNCALIBUR_COLOR_DEPTH}" in
   24)
     C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
@@ -1286,14 +1287,20 @@ print_syncalibur_dashboard() {
   (( ${#info_lines[@]} > total_rows )) && total_rows=${#info_lines[@]}
 
   printf '\n'
-  local i=0
-  local empty_logo="                                            "
-  while (( i < total_rows )); do
-    local l_part="${logo_lines[$i]:-${empty_logo}}"
-    local r_part="${info_lines[$i]:-}"
-    printf '  %s   %s\n' "${l_part}" "${r_part}"
-    i=$(( i + 1 ))
-  done
+  if (( ${#logo_lines[@]} == 0 )); then
+    for line in "${info_lines[@]}"; do
+      printf '  %s\n' "${line}"
+    done
+  else
+    local i=0
+    local empty_logo="                                            "
+    while (( i < total_rows )); do
+      local l_part="${logo_lines[$i]:-${empty_logo}}"
+      local r_part="${info_lines[$i]:-}"
+      printf '  %s   %s\n' "${l_part}" "${r_part}"
+      i=$(( i + 1 ))
+    done
+  fi
   printf '\n'
 }
 

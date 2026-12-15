@@ -1661,6 +1661,8 @@ func TestColorDepth(t *testing.T) {
 		{"no_color", map[string]string{"NO_COLOR": "1", "COLORTERM": "truecolor"}, true, 0},
 		{"dumb", map[string]string{"TERM": "dumb"}, true, 0},
 		{"truecolor", map[string]string{"COLORTERM": "truecolor"}, true, 24},
+		{"vte_terminal", map[string]string{"VTE_VERSION": "7600"}, true, 24},
+		{"fallback_256", map[string]string{"TERM": "xterm-256color"}, true, 8},
 	}
 	for _, c := range cases {
 		if got := colorDepth(env(c.m), c.tty); got != c.want {
