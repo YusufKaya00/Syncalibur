@@ -3206,6 +3206,7 @@ type preflightJSONResult struct {
 	Details         []string     `json:"details"`
 }
 
+// Staged deletions (--diff-filter=d) are skipped: untracking a secret file must not re-trigger the shield.
 func runPreflight(repoRoot string, stagedOnly, jsonOutput bool, noShield ...bool) (int, string) {
 	shieldsDisabled := areShieldsDisabled(repoRoot)
 	if len(noShield) > 0 && noShield[0] {
@@ -3228,12 +3229,12 @@ func runPreflight(repoRoot string, stagedOnly, jsonOutput bool, noShield ...bool
 	}
 
 	if stagedOnly {
-		out, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "--name-only").Output()
+		out, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--diff-filter=d").Output()
 		if err == nil {
 			addFiles(out)
 		}
 	} else {
-		outStaged, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "--name-only").Output()
+		outStaged, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--diff-filter=d").Output()
 		if err == nil {
 			addFiles(outStaged)
 		}

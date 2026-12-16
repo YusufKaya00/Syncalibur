@@ -1674,3 +1674,29 @@ func TestColorDepth(t *testing.T) {
 		t.Errorf("palette not cleared for depth 0")
 	}
 }
+
+func TestPreflightIgnoresStagedDeletionOfSecretFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	git := func(args ...string) {
+		if out, err := exec.Command("git", append([]string{"-C", tmpDir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("config", "user.email", "test@test.com")
+	git("config", "user.name", "Test")
+	_ = os.WriteFile(filepath.Join(tmpDir, "kubeconfig.yaml"), []byte("token: \"sk-live-dummysecretpassword1234567890abcdef\"\n"), 0644)
+	git("add", ".")
+	git("commit", "-q", "-m", "init")
+
+	// Untrack the secret file while keeping it on disk, as `git rm --cached` + .gitignore does.
+	_ = os.WriteFile(filepath.Join(tmpDir, ".gitignore"), []byte("kubeconfig*\n"), 0644)
+	git("rm", "-q", "--cached", "kubeconfig.yaml")
+	git("add", ".gitignore")
+
+	for _, stagedOnly := range []bool{true, false} {
+		if code, out := runPreflight(tmpDir, stagedOnly, true); code != 0 {
+			t.Errorf("stagedOnly=%v: expected 0 for staged deletion, got %d: %s", stagedOnly, code, out)
+		}
+	}
+}
