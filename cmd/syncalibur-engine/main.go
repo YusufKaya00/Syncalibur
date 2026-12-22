@@ -1606,7 +1606,8 @@ func checkLexicalBalance(src []byte, ext string) (bool, string) {
 			continue
 		}
 
-		if ch == '/' && i+1 < n {
+		// In '#'-comment languages, // is an operator (Python floor division), not a comment
+		if ch == '/' && i+1 < n && !isHashComment {
 			if runes[i+1] == '/' {
 				inLineComment = true
 				i++

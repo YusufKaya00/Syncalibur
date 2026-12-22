@@ -1700,3 +1700,21 @@ func TestPreflightIgnoresStagedDeletionOfSecretFile(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckLexicalBalancePythonFloorDivision(t *testing.T) {
+	cases := []struct {
+		name, src, ext string
+		ok             bool
+	}{
+		{"floor division inside parens", "im.paste(x, (j % 4 * 480, j // 4 * 270))\n", ".py", true},
+		{"unclosed paren after floor division", "f(a // b\n", ".py", false},
+		{"bracket in hash comment", "x = 1  # (\n", ".py", true},
+		{"slash comment still skipped in JS", "let a = 1; // (\n", ".js", true},
+		{"block comment still skipped in JS", "/* ( */ let a = 1;\n", ".js", true},
+	}
+	for _, tc := range cases {
+		if ok, reason := checkLexicalBalance([]byte(tc.src), tc.ext); ok != tc.ok {
+			t.Errorf("%s: got ok=%v (%s), want %v", tc.name, ok, reason, tc.ok)
+		}
+	}
+}
