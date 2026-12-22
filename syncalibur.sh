@@ -783,7 +783,7 @@ probe_provider_auth() {
   local gh_user="" gh_via="" gl_user="" gl_via="" out
 
   if command -v gh >/dev/null 2>&1; then
-    out="$(gh auth status 2>&1 || true)"
+    out="$(run_with_timeout 5 gh auth status 2>&1 || true)"
     if [[ "${out}" =~ account[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
       gh_user="${BASH_REMATCH[1]}"
       gh_via="gh+SSH"
@@ -806,7 +806,7 @@ probe_provider_auth() {
   fi
 
   if command -v glab >/dev/null 2>&1; then
-    out="$(glab auth status 2>&1 || true)"
+    out="$(run_with_timeout 5 glab auth status 2>&1 || true)"
     if [[ "${out}" =~ Logged[[:space:]]+in[[:space:]]+to[[:space:]]+[^[:space:]]+[[:space:]]+as[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
       gl_user="${BASH_REMATCH[1]}"
       gl_via="glab"
@@ -1902,15 +1902,15 @@ cmd_pr() {
 LAST_SELF_CHECK_TS=0
 
 sync_and_update_self_repo() {
-  [[ "${SELF_AUTO_UPDATE}" == "true" ]] || return 0
-  [[ -n "${SELF_REPO_ROOT}" && -d "${SELF_REPO_ROOT}/.git" ]] || return 0
-
   local now force_upd=0
-  now="$(date +%s)"
+  # Consume the trigger even when updates are off: a leftover file makes wait_for_fs_change spin
   if [[ -f "${UPD_TRIGGER_FILE}" ]]; then
     rm -f "${UPD_TRIGGER_FILE}" 2>/dev/null || true
     force_upd=1
   fi
+  [[ "${SELF_AUTO_UPDATE}" == "true" ]] || return 0
+  [[ -n "${SELF_REPO_ROOT}" && -d "${SELF_REPO_ROOT}/.git" ]] || return 0
+  now="$(date +%s)"
 
   # External repo daemons never auto-commit Syncalibur's own repo to prevent thundering herd locks.
   # Syncalibur is committed by its own dedicated daemon when watched.
@@ -2083,6 +2083,19 @@ is_lock_held_by_process() {
   return 0
 }
 
+# Removes an index.lock left behind by a dead git process.
+heal_stale_index_lock() {
+  local lock="${GIT_DIR}/index.lock" mtime age
+  mtime="$(file_mtime_epoch "${lock}")"
+  # 0 = the lock is already gone: a live git just finished, and the next lock belongs to someone else
+  (( mtime > 0 )) || return 0
+  age=$(( $(date +%s) - mtime ))
+  if (( age > 60 )) && ! is_lock_held_by_process "${lock}"; then
+    log "▲ Auto-healed stale '${lock}' (${age}s old; no process holding fd)."
+    rm -f "${lock}" 2>/dev/null || true
+  fi
+}
+
 run_git_with_backoff() {
   local max_attempts=5 delay=1 attempt=1
   while (( attempt <= max_attempts )); do
@@ -2097,13 +2110,7 @@ run_git_with_backoff() {
     rm -f "${err_file}"
 
     if [[ "${err_msg}" =~ "index.lock" || "${err_msg}" =~ "Another git process is running" ]]; then
-      if [[ -f "${GIT_DIR}/index.lock" ]]; then
-        local l_age=$(( $(date +%s) - $(file_mtime_epoch "${GIT_DIR}/index.lock" 2>/dev/null || echo 0) ))
-        if (( l_age > 60 )) && ! is_lock_held_by_process "${GIT_DIR}/index.lock"; then
-          log "▲ Auto-healed stale '${GIT_DIR}/index.lock' (${l_age}s old; no process holding fd)."
-          rm -f "${GIT_DIR}/index.lock" 2>/dev/null || true
-        fi
-      fi
+      heal_stale_index_lock
       sleep "${delay}"
       delay=$(( delay * 2 ))
       (( attempt++ ))
@@ -2223,15 +2230,9 @@ assert_git_operable() {
 }
 
 repo_busy() {
-  local marker lock_age
+  local marker
   # 1. Stale index.lock recovery: if index.lock is >60s old and no active process holds fd, auto-heal
-  if [[ -e "${GIT_DIR}/index.lock" ]]; then
-    lock_age=$(( $(date +%s) - $(file_mtime_epoch "${GIT_DIR}/index.lock" 2>/dev/null || echo 0) ))
-    if (( lock_age > 60 )) && ! is_lock_held_by_process "${GIT_DIR}/index.lock"; then
-      log "▲ Auto-healed stale '${GIT_DIR}/index.lock' (${lock_age}s old; no process holding fd)."
-      rm -f "${GIT_DIR}/index.lock" 2>/dev/null || true
-    fi
-  fi
+  heal_stale_index_lock
 
   # Auto-heal orphaned AUTO_MERGE left behind by git pull/rebase when no active merge/rebase exists
   if [[ -f "${GIT_DIR}/AUTO_MERGE" ]]; then

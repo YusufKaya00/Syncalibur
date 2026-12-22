@@ -4271,7 +4271,7 @@ func inspectRepoStatus(repoPath, inlineMode string) fleetRepoStatus {
 			st.State = fmt.Sprintf("%s PID %d", iconDot, pid)
 		}
 	}
-	if sOut, err := exec.CommandContext(ctx, "git", "-C", repoPath, "status", "--porcelain", "-uall").Output(); err == nil {
+	if sOut, err := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", repoPath, "status", "--porcelain", "-uall").Output(); err == nil {
 		lines := strings.Split(strings.TrimSpace(string(sOut)), "\n")
 		if len(lines) > 0 && lines[0] != "" {
 			st.Dirty = len(lines)
@@ -4668,7 +4668,7 @@ func getRepoTelemetry(repoRoot string) RepoTelemetry {
 	}
 
 	// Working Tree State (staged, unstaged, untracked)
-	if out, err := exec.Command("git", "-C", repoRoot, "status", "--porcelain").Output(); err == nil {
+	if out, err := exec.Command("git", "--no-optional-locks", "-C", repoRoot, "status", "--porcelain").Output(); err == nil {
 		staged, unstaged, untracked := 0, 0, 0
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 		for _, l := range lines {

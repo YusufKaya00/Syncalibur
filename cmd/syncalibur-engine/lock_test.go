@@ -62,8 +62,13 @@ func TestAlertWindowDoesNotHoldDaemonLock(t *testing.T) {
 	windows := filepath.Join(dir, "windows")
 	write(filepath.Join(stubs, "gnome-terminal"), "#!/bin/bash\necho $$ >> '"+windows+"'\nshift 2\nmkfifo '"+windows+".in'\nexec \"$@\" 0<>'"+windows+".in'\n", 0o755)
 	write(filepath.Join(stubs, "notify-send"), "#!/bin/sh\necho x >> '"+filepath.Join(dir, "notified")+"'\n", 0o755)
+	// Identity probes must not reach the network: a slow or rate-limiting host would stall startup
+	for _, name := range []string{"gh", "glab", "ssh", "curl"} {
+		write(filepath.Join(stubs, name), "#!/bin/sh\nexit 1\n", 0o755)
+	}
 	cfg := filepath.Join(dir, "cfg.env")
-	write(cfg, "SYNCALIBUR_REPO_PATH=\""+repo+"\"\nSYNCALIBUR_ALERT_COOLDOWN=0\nSYNCALIBUR_ALERT_TERMINAL=\"true\"\n"+
+	// The cooldown gives the first window time to claim its lock before the next alert
+	write(cfg, "SYNCALIBUR_REPO_PATH=\""+repo+"\"\nSYNCALIBUR_ALERT_COOLDOWN=3\nSYNCALIBUR_ALERT_TERMINAL=\"true\"\n"+
 		"SYNCALIBUR_SELF_AUTO_UPDATE=\"false\"\nSYNCALIBUR_AUTO_CREATE_REMOTE=\"false\"\n"+
 		"SYNCALIBUR_POLL_INTERVAL=1\nSYNCALIBUR_DEBOUNCE_WAIT=1\n", 0o644)
 
