@@ -457,6 +457,7 @@ AUTH_CACHE_FILE="${GIT_DIR}/syncalibur.auth"
 FAIL_REPORT_FILE="${GIT_DIR}/syncalibur.failure"
 OFFLINE_FLAG_FILE="${GIT_DIR}/syncalibur.offline"
 ALERT_STATE_FILE="${GIT_DIR}/syncalibur.alert_ts"
+ALERT_LOCK_FILE="${GIT_DIR}/syncalibur.alert.lock"
 PAUSE_FILE="${GIT_DIR}/syncalibur.pause"
 SHIELD_DISABLE_FILE="${GIT_DIR}/syncalibur.noshield"
 SYNC_TRIGGER_FILE="${GIT_DIR}/syncalibur.sync"
@@ -1337,11 +1338,10 @@ send_webhook_notification() {
         "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}"
       return $?
     else
-      (
-        SYNCALIBUR_TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" \
-        SYNCALIBUR_TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
-          "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}" >/dev/null 2>&1
-      ) &
+      # No ( ) wrapper: a waiting subshell would keep the daemon lock open
+      SYNCALIBUR_TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" \
+      SYNCALIBUR_TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
+        "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}" >/dev/null 2>&1 &
       return 0
     fi
   fi
@@ -1494,6 +1494,11 @@ trigger_failure_alert() {
     return 0
   fi
 
+  # shortcut: without flock (stock macOS, Git Bash) only the cooldown limits windows; add a PID check if they pile up there
+  if command -v flock >/dev/null 2>&1 && ! flock -n "${ALERT_LOCK_FILE}" true; then
+    return 0
+  fi
+
   local alert_cmd="SYNCALIBUR_CONFIG=\"${CONFIG_FILE}\" \"${SCRIPT_PATH}\" alert --wait"
 
   case "${OS_KERNEL}" in
@@ -1621,7 +1626,11 @@ cmd_alert() {
   if [[ "${mode}" == "--wait" ]]; then
     printf '  %sOptions: [Enter] Close  •  [X] Disable Shield & Allow Test Passwords  •  [R] Retry/Restart  •  [L] Live Logs: %s' "${C_GOLD}${C_BOLD}" "${C_RESET}"
     local reply=""
+    # Held while the window waits, so the daemon does not stack another one on top
+    exec 8> "${ALERT_LOCK_FILE}"
+    command -v flock >/dev/null 2>&1 && flock -n 8
     read -r reply || true
+    exec 8>&-
     if [[ "${reply}" =~ ^[Xx]$ ]]; then
       cmd_shield off "${REPO_ROOT}"
       clear_sync_failure
@@ -4094,6 +4103,8 @@ daemon_pid() {
 
 acquire_single_instance_lock() {
   if command -v flock >/dev/null 2>&1; then
+    # Older versions hand their lock down through self-update; drop it or we would wait on ourselves
+    flock -u 9 2>/dev/null || true
     exec 9> "${LOCK_FILE}"
     flock -w 5 9 || return 1
     return 0
@@ -4342,7 +4353,9 @@ run_daemon() {
     else
       fs_changed=0
     fi
-  done
+  # Hides the lock from every child (alert windows, webhooks, git gc) and from the self-update exec;
+  # bash itself keeps holding it on a private close-on-exec copy.
+  done 9>&-
 }
 
 # ==============================================================================

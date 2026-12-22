@@ -220,8 +220,9 @@ Syncalibur provides an automated infrastructure policy engine for Kubernetes, He
 
 #### Daemon Lifecycle & Single-Instance Lock
 - File descriptor advisory lock via `flock -w 5` on `${GIT_DIR}/syncalibur.lock`. Fallback to PID probing via `kill -0` if flock is unavailable.
+- The daemon loop runs with `9>&-`, so child processes and the self-update `exec` never inherit the lock; do not start long-lived processes from a waiting `( ... ) &` subshell inside it.
 - Stored PID in `${GIT_DIR}/syncalibur.pid`.
-- **File-System IPC Marker Files:** `${GIT_DIR}/syncalibur.lock` (single-instance advisory lock), `syncalibur.pid` (daemon PID), `syncalibur.pause` (pause sentinel), `syncalibur.sync` (force-sync trigger), `syncalibur.upd` (self-update check trigger), `syncalibur.offline` (offline state sentinel), `syncalibur.noshield` (shield bypass / dummy credentials test marker).
+- **File-System IPC Marker Files:** `${GIT_DIR}/syncalibur.lock` (single-instance advisory lock), `syncalibur.alert.lock` (held while an alert window waits for input; the daemon opens no second window), `syncalibur.pid` (daemon PID), `syncalibur.pause` (pause sentinel), `syncalibur.sync` (force-sync trigger), `syncalibur.upd` (self-update check trigger), `syncalibur.offline` (offline state sentinel), `syncalibur.noshield` (shield bypass / dummy credentials test marker).
 - Traps: `trap on_exit EXIT`, `trap 'exit 0' INT TERM`.
 
 #### Filesystem Event Watching & Debounce Quiescence
