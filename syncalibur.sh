@@ -1394,7 +1394,7 @@ cmd_notify() {
 diagnose_failure_hint() {
   local raw="$1"
   if grep -qiE 'SECRET.*SHIELD|High-entropy credential|quarantined|detected credential' <<< "${raw}"; then
-    echo "High-entropy credential or secret detected! Push held to protect repository. Move secrets to .env, or press [X] to disable shield & allow test passwords."
+    echo "High-entropy credential or secret detected! It was kept out of Git. Move secrets to .env, or press [X] to disable shield & allow test passwords."
   elif grep -qiE 'SYNTAX.*HOLD|Incomplete syntax|syntax error' <<< "${raw}"; then
     echo "Incomplete syntax or unclosed bracket detected. Complete the syntax, or press [X] to bypass shields."
   elif grep -qiE 'Permission denied \(publickey\)|Authentication failed|Could not read from remote repository' <<< "${raw}"; then
@@ -1435,6 +1435,8 @@ record_sync_failure() {
 }
 
 clear_sync_failure() {
+  # Pushing the other files does not resolve a quarantine: keep its report and the alert cooldown
+  (( ${#QUARANTINED[@]} > 0 )) && grep -qs '^SECRET SHIELD' "${FAIL_REPORT_FILE}" && return 0
   if [[ -f "${FAIL_REPORT_FILE}" ]]; then
     send_webhook_notification "recovery" "✓ Syncalibur Recovered ($(basename "${REPO_ROOT}"))" "Synchronization restored after previous error." "All remotes in sync."
   fi
@@ -1584,7 +1586,7 @@ cmd_alert() {
   local box_title="✕  S Y N C   F A I L E D   —   D I A G N O S T I C   R E P O R T"
   if [[ "${stage}" =~ SECRET.*SHIELD ]]; then
     box_color="${C_RED}"
-    box_title="⛨  S E C R E T   S H I E L D   —   P U S H   B L O C K E D"
+    box_title="⛨  S E C R E T   S H I E L D   —   C R E D E N T I A L   H E L D   B A C K"
   elif [[ "${stage}" =~ SYNTAX.*HOLD ]]; then
     box_color="${C_AMBER}"
     box_title="▲  S Y N T A X   H O L D   —   P U S H   B L O C K E D"
@@ -1724,6 +1726,21 @@ safe_bidirectional_sync() {
     ahead="$(git rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)"
   fi
 
+  # Held-back files (quarantined, blocked) are still dirty here; Git cannot pull over one the remote changed too
+  local held_overlap
+  held_overlap="$(comm -12 \
+    <(git diff --no-renames --name-only "HEAD...${upstream}" 2>/dev/null | sort) \
+    <({ git diff --no-renames --name-only HEAD; git ls-files --others --exclude-standard; } 2>/dev/null | sort) | tr '\n' ' ')"
+  if [[ -n "${held_overlap}" ]]; then
+    local held_msg="Held-back file(s) also changed on '${fetch_remote}/${branch}': ${held_overlap% }"
+    if ! grep -qsF -- "${held_msg}" "${FAIL_REPORT_FILE}"; then
+      log "▲ ${held_msg}; pull paused until they are committed, moved or ignored."
+      record_push_state "BLOCKED_CONFLICT" "${held_msg}" "${REPO_ROOT}"
+      trigger_failure_alert "BIDIRECTIONAL SYNC (HELD FILE)" "${held_msg}" "Merge conflict: commit, move or ignore these files, then sync again." "${remote}" "${branch}"
+    fi
+    return 1
+  fi
+
   if (( behind > 0 && ahead == 0 )); then
     log "↙ Bidirectional Sync: Remote '${fetch_remote}/${branch}' has ${behind} new commit(s). Fast-forwarding..."
     local ff_out
@@ -1750,7 +1767,7 @@ safe_bidirectional_sync() {
 
     log "⇄ Bidirectional Sync: Divergent history (${ahead} local, ${behind} remote). In-memory conflict check passed. Rebasing cleanly..."
     local rb_out
-    if rb_out="$(git rebase "${upstream}" 2>&1)"; then
+    if rb_out="$(git rebase --autostash "${upstream}" 2>&1)"; then
       printf '%s\n' "${rb_out}" >> "${LOG_FILE}"
       log "✓ Rebase succeeded! Replayed ${ahead} local commit(s) onto '${fetch_remote}/${branch}'."
       clear_sync_failure
@@ -2298,8 +2315,16 @@ has_changes_in_scope() {
 }
 
 snapshot() {
-  git -c core.quotePath=false status --porcelain -uall -- "${SCOPE}" 2>/dev/null \
-    | git hash-object --stdin
+  local q
+  {
+    git -c core.quotePath=false status --porcelain -uall -- "${SCOPE}" 2>/dev/null
+    # The status line does not change when the secret is removed, so hash the content as well
+    if (( ${#QUARANTINED[@]} > 0 )); then
+      for q in "${QUARANTINED[@]}"; do
+        [[ -f "${q}" ]] && git hash-object -- "${q}" 2>/dev/null
+      done
+    fi
+  } | git hash-object --stdin
 }
 
 
@@ -2405,9 +2430,23 @@ record_timeline_checkpoint() {
   fi
 }
 
+# Files the Secret Shield held back in the last commit_changes run
+QUARANTINED=()
+
+# Fails if a quarantined file is still staged (lost lock race, or staged again meanwhile): the next commit would leak it.
+unstage_quarantined() {
+  (( ${#QUARANTINED[@]} == 0 )) && return 0
+  run_git_with_backoff git --literal-pathspecs reset -q -- "${QUARANTINED[@]}" 2>/dev/null
+  git --literal-pathspecs diff --cached --quiet -- "${QUARANTINED[@]}" && return 0
+  log "⛨ [SECRET SHIELD] Could not unstage a quarantined file; holding commit."
+  return 1
+}
+
 commit_changes() {
   local path reason msg count line err_out
-  local -a excludes=() files=() quarantined_set=()
+  local -a excludes=() files=()
+  local quarantined_before="${QUARANTINED[*]-}"
+  QUARANTINED=()
 
   # 1. Pre-flight Syntax Gate, Secret Shield & DevOps Lint Gate (Go Engine)
   if ensure_go_engine; then
@@ -2415,7 +2454,7 @@ commit_changes() {
     if are_shields_disabled; then
       pf_shield_args=("--no-shield")
     fi
-    local pf_out pf_code=0
+    local pf_out pf_code=0 syn_err=""
     pf_out="$("${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" --json "${pf_shield_args[@]}" 2>/dev/null || true)"
     if [[ -n "${pf_out}" ]] && command -v jq >/dev/null 2>&1; then
       pf_code="$(jq -r '.exit_code // 0' <<< "${pf_out}")"
@@ -2423,27 +2462,33 @@ commit_changes() {
         while IFS= read -r q_file; do
           [[ -z "${q_file}" ]] && continue
           excludes+=(":(exclude,literal)${q_file}")
-          quarantined_set+=("${q_file}")
-          git reset -q -- "${q_file}" 2>/dev/null || true
-          log "⛨ [SECRET SHIELD] Quarantined '${q_file}' (high-entropy credential detected; excluded from commit)"
+          QUARANTINED+=("${q_file}")
         done < <(jq -r '.quarantined_files[]?' <<< "${pf_out}")
-        if (( ${#quarantined_set[@]} > 0 )); then
-          record_push_state "BLOCKED_SHIELD" "${#quarantined_set[@]} file(s) quarantined" "${REPO_ROOT}"
-          trigger_failure_alert "SECRET SHIELD (PUSH BLOCKED)" "Detected credentials in ${#quarantined_set[@]} file(s): ${quarantined_set[*]}" "${pf_out}"
+        # Alert once per set of files, not on every commit made while they stay quarantined
+        if [[ "${QUARANTINED[*]-}" != "${quarantined_before}" ]]; then
+          for q_file in "${QUARANTINED[@]}"; do
+            log "⛨ [SECRET SHIELD] Quarantined '${q_file}' (credential detected; excluded from commit, other files keep syncing)"
+          done
+          record_push_state "BLOCKED_SHIELD" "${#QUARANTINED[@]} file(s) quarantined" "${REPO_ROOT}"
+          trigger_failure_alert "SECRET SHIELD (FILE QUARANTINED)" "Detected credentials in ${#QUARANTINED[@]} file(s): ${QUARANTINED[*]}" "${pf_out}"
+        fi
+        if (( ${#QUARANTINED[@]} == 0 )) || ! unstage_quarantined; then
           return 1
         fi
+        # Exit code 3 hides syntax errors in the files that would still be committed
+        syn_err="$(jq -r '((.syntax_errors // []) - .quarantined_files)[0] // empty' <<< "${pf_out}")"
       elif ! are_shields_disabled && (( pf_code == 2 )); then
-
-        local syn_err
         syn_err="$(jq -r '.details[0] // .syntax_errors[0] // "syntax error"' <<< "${pf_out}")"
-        log "▲ [SYNTAX HOLD] Incomplete syntax in ${syn_err}; holding commit until write settles."
-        record_push_state "BLOCKED_SYNTAX" "${syn_err}" "${REPO_ROOT}"
-        trigger_failure_alert "SYNTAX HOLD (PUSH BLOCKED)" "Incomplete syntax in ${syn_err}" "${pf_out}"
-        return 1
       elif (( pf_code == 4 )); then
         local devops_err
         devops_err="$(jq -r '.details[0] // .devops_errors[0] // "infrastructure lint failure"' <<< "${pf_out}")"
         log "☸ [DEVOPS ADVISORY] Infrastructure lint warning: ${devops_err} (non-blocking)."
+      fi
+      if [[ -n "${syn_err}" ]]; then
+        log "▲ [SYNTAX HOLD] Incomplete syntax in ${syn_err}; holding commit until write settles."
+        record_push_state "BLOCKED_SYNTAX" "${syn_err}" "${REPO_ROOT}"
+        trigger_failure_alert "SYNTAX HOLD (PUSH BLOCKED)" "Incomplete syntax in ${syn_err}" "${pf_out}"
+        return 1
       fi
     elif ensure_go_engine; then
       local pf_raw pf_rc=0
@@ -2485,7 +2530,7 @@ commit_changes() {
       local g_valid_files=()
       for f in "${g_files[@]}"; do
         local is_quarantined=0
-        for q in "${quarantined_set[@]}"; do
+        for q in "${QUARANTINED[@]}"; do
           if [[ "${f}" == "${q}" ]]; then
             is_quarantined=1
             break
@@ -2503,6 +2548,7 @@ commit_changes() {
       (( ${#g_valid_files[@]} == 0 )) && continue
 
       run_git_with_backoff git add -- "${g_valid_files[@]}" 2>/dev/null || true
+      unstage_quarantined || return 1
       if git diff --cached --quiet; then
         continue
       fi
@@ -2553,6 +2599,8 @@ commit_changes() {
       warn_blocked "${path}" "${reason}"
     fi
   done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+  unstage_quarantined || return 1
 
   # 2 = nothing committable (only blocked files / dirty submodules): not a hold, not a failure
   git diff --cached --quiet && return 2

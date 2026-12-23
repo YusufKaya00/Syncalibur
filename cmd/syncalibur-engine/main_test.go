@@ -86,6 +86,50 @@ func TestDetectSecretsInFile(t *testing.T) {
 	if hasSecret, _ := detectSecretsInFile(testEnvFile); !hasSecret {
 		t.Errorf("expected .env.test to match sensitive blacklist")
 	}
+
+	// 9. YouTube channel IDs are public; only that exact shape skips the entropy heuristic.
+	// 10. In docs only the value of a credential assignment is a suspect, known signatures always are.
+	for _, tc := range []struct {
+		name, file, line string
+		want             bool
+	}{
+		{"channel ID in config", "c.yaml", "channel: UC_x5XG1OV2P6uZZ5FSM9Ttw", false},
+		{"other prefix in config", "c.yaml", "channel: UD_x5XG1OV2P6uZZ5FSM9Ttw", true},
+		{"one character longer in config", "c.yaml", "channel: UC_x5XG1OV2P6uZZ5FSM9TtwQ", true},
+
+		{"channel ID in a table row", "n.md", "| Channel | `UC_x5XG1OV2P6uZZ5FSM9Ttw` | `secrets/youtube_token.json` |", false},
+		{"Drive folder ID", "n.md", "OAuth token files live in the Drive folder `1aZ9kL2vM8xP4qR7wT1yU5bN3cD6eF0gH`.", false},
+		{"Drive file ID in a table row", "n.md", "| youtube_token.json | `1aZ9kL2vM8xP4qR7wT1yU5bN3cD6eF0gH` |", false},
+		{"commit hash", "n.md", "The auth key rotation landed in 2828c5b1f0a94d7e8c6b5a49382716f5e4d3c2b1.", false},
+		{"link with a signed URL", "n.md", "[Drive](https://drive.google.com/file/d/1aZ9kL2vM8xP4qR7wT1yU5bN3cD6eF0gH/view?resourcekey=0-aZ9kL2vM8xP4qR7wT1yU5b)", false},
+		{"note path", "n.md", "Token renewal: see `concepts/YouTube-Channel-OAuth-Setup_2026.v3`", false},
+
+		{"token beside a channel ID", "n.md", "OAuth `UC_x5XG1OV2P6uZZ5FSM9Ttw` uses token `aZ9kL2vM8xP4qR7wT1yU5bN3`.", true},
+		{"assignment", "n.md", "api_key = aZ9kL2vM8xP4qR7wT1yU5bN3", true},
+		{"environment variable", "n.md", "export SECRET_KEY_BASE=aZ9kL2vM8xP4qR7wT1yU5bN3", true},
+		{"typed constant", "n.md", `const apiKey: string = "aZ9kL2vM8xP4qR7wT1yU5bN3";`, true},
+		{"JSON field", "n.md", `  "client_secret": "aZ9kL2vM8xP4qR7wT1yU5bN3",`, true},
+		{"bold label", "n.md", "- **Token:** `aZ9kL2vM8xP4qR7wT1yU5bN3`", true},
+		{"label with a dash", "n.md", "- **Token** — `aZ9kL2vM8xP4qR7wT1yU5bN3`", true},
+		{"label with a qualifier", "n.md", "API key (staging): aZ9kL2vM8xP4qR7wT1yU5bN3", true},
+		{"label with for", "n.md", "API key for staging: aZ9kL2vM8xP4qR7wT1yU5bN3", true},
+		{"Turkish suffix", "n.md", "Token'ı `aZ9kL2vM8xP4qR7wT1yU5bN3`", true},
+		{"prose", "n.md", "The password is aZ9kL2vM8xP4qR7wT1yU5bN3", true},
+		{"credential table row", "n.md", "| API key | `aZ9kL2vM8xP4qR7wT1yU5bN3` |", true},
+		{"auth header", "n.md", `curl -H "Authorization: Bearer aZ9kL2vM8xP4qR7wT1yU5bN3" https://example.com`, true},
+		{"basic auth header", "n.md", "Authorization: Basic aZ9kL2vM8xP4qR7wT1yU5bN3", true},
+		{"registry auth field", "n.md", `{"auths": {"ghcr.io": {"auth": "aZ9kL2vM8xP4qR7wT1yU5bN3"}}}`, true},
+		{"bare URL with a token", "n.md", "curl https://example.com/v1?access_token=aZ9kL2vM8xP4qR7wT1yU5bN3", true},
+		{"CLI flag", "n.md", "tool login --token aZ9kL2vM8xP4qR7wT1yU5bN3", true},
+		{"known signature without a label", "n.md", "See ghp_123456789012345678901234567890123456 in the log", true},
+		{"known signature with a channel ID", "n.md", "auth_token: UC_x5XG1OV2P6uZZ5FSM9Ttw", true},
+	} {
+		path := filepath.Join(tmpDir, tc.file)
+		_ = os.WriteFile(path, []byte(tc.line+"\n"), 0644)
+		if hasSecret, reason := detectSecretsInFile(path); hasSecret != tc.want {
+			t.Errorf("%s: detected=%v, want %v (%s)", tc.name, hasSecret, tc.want, reason)
+		}
+	}
 }
 
 func TestValidateFileSyntax(t *testing.T) {

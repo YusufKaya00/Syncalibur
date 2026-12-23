@@ -73,7 +73,7 @@ The compiled binary resides in `bin/syncalibur` (symlinked as `bin/syncalibur-en
 - `preflight [repoRoot] [--staged-only] [--json]`: Scans modified files for secrets (Shannon entropy), syntax errors, and DevOps policies.
   - **Exit Code 0:** Clean (pass).
   - **Exit Code 2:** Syntax Hold (code contains unclosed brackets/syntax errors or conflict markers; commit is held until fixed).
-  - **Exit Code 3:** Secret Shield (high-entropy credential detected; specific files are quarantined from git add).
+  - **Exit Code 3:** Secret Shield (high-entropy credential detected; specific files are quarantined from git add). The daemon commits and pushes the remaining files and alerts once per set of quarantined files; `syncalibur push` / `commit` stop instead. Without `jq` the whole commit is held.
   - **Exit Code 4:** DevOps Policy Hold (Kubernetes port mismatch, ConfigMap secret, Dockerfile :latest / root USER, or Terraform hygiene failure; commit is held until fixed).
 - `status / ui [scriptPath] [repoRoot]`: Launches fullscreen interactive two-pane cockpit with live telemetry, active operating mode, and log viewport.
 - `watch <scriptPath> <repoRoot> [--plain]`: Live monitor of pushes, pulls and conflicts as they happen (animated TUI in a TTY, plain lines when piped or with `--plain`); reads `SYNCALIBUR_MODE`, `SYNCALIBUR_BIDIRECTIONAL`, `SYNCALIBUR_PULL_INTERVAL` from the bash supervisor.
@@ -90,6 +90,7 @@ The compiled binary resides in `bin/syncalibur` (symlinked as `bin/syncalibur-en
 - Implements Shannon entropy formula:
   $$H(X) = -\sum_{i=1}^{n} P(x_i) \log_2 P(x_i)$$
 - Words $\ge 24$ chars with entropy $\ge 4.4\text{ bits/char}$ trigger credential quarantine.
+- In documentation files (`.md`, `.markdown`, `.rst`, `.txt`), only the value of a credential assignment is a candidate (`docCredentialRegex`: name, separator, value). A random string elsewhere on the line, or in a Markdown link target, is ignored; the signatures below still run on every line that reaches them.
 - Hardcoded & regex signatures:
   - AWS Access Key IDs (`AKIA[0-9A-Z]{16}`) and Secret Access Keys (`(?i)aws_secret_access_key\s*=\s*[A-Za-z0-9/+=]{40}`)
   - GitHub Classic PATs (`ghp_[A-Za-z0-9]{36}`) and Fine-Grained PATs (`github_pat_[A-Za-z0-9_]{82}`)
@@ -100,7 +101,7 @@ The compiled binary resides in `bin/syncalibur` (symlinked as `bin/syncalibur-en
   - RSA/EC/OpenSSH private keys (`-----BEGIN (RSA|EC|DSA|OPENSSH) PRIVATE KEY-----`)
   - Generic token/password assignment statements with high-entropy values.
 - Expanded file blacklists in `DEFAULT_SENSITIVE_PATTERNS`: `.env`, `.env.*`, `*.tfstate*`, `*.tfvars`, `*.tfvars.json`, `credentials.json`, `client_secret*.json`, `service-account*.json`, `azureProfile.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.pkcs12`, `*.jks`, `*.keystore`, `*.kdbx`, `*.ovpn`, `*.tblk`, `auth.json`, `.netrc`, `.npmrc`, `.pypirc`, `*.dump`, `*.rdb`, `*.bak`, `*.backup`.
-- **Precision Filter & Template Whitelist:** Automatically whitelists benign template files (`*.example`, `*.sample`, `*.template`, `*.dist`, `*.default`, `*.skel`), UUIDs, SVG paths, Subresource Integrity hashes (`sha512-`), base64 data URIs (`data:image/...`), pure hex hashes, URLs, file paths, and shell expansions (`${...}`).
+- **Precision Filter & Template Whitelist:** Automatically whitelists benign template files (`*.example`, `*.sample`, `*.template`, `*.dist`, `*.default`, `*.skel`), UUIDs, SVG paths, Subresource Integrity hashes (`sha512-`), base64 data URIs (`data:image/...`), pure hex hashes, YouTube channel IDs (`UC` + 22 characters), URLs, file paths, and shell expansions (`${...}`).
 - **Bypass & Test Mode (`syncalibur shield on|off|toggle|status` / `--no-shield`):** For testing or dummy credentials, shields can be disarmed per-repository via `.git/syncalibur.noshield`, CLI flag `--no-shield`, cockpit hotkey `[x]`, or environment variables (`SYNCALIBUR_SECRET_SHIELD="false"`, `SYNCALIBUR_SHIELD="false"`, `SYNCALIBUR_DISABLE_SHIELDS="true"`). When disabled, preflight gate permits dummy secrets and syntax errors with clear visual notice `⚠ Shields DISABLED (Test Mode)`.
 
 #### Single-Pass Commit Velocity Engine (`getCommitVelocity`)
@@ -264,6 +265,7 @@ Syncalibur provides four specialized automation personas configured per-reposito
 - **In-Memory `git merge-tree` Clash Shield:** Before attempting `git rebase` against divergent upstream (`ahead > 0 && behind > 0`), executes:
   `git merge-tree --write-tree HEAD "${upstream}"`
   If a merge conflict is detected in memory, the rebase is aborted *before touching a single file on disk or in the index*. Syncalibur marks the repository `BLOCKED_CONFLICT`, halts all background pushes, and prevents partial/split multi-remote desynchronization.
+- **Held-Back Files During Pull:** Quarantined or blocked files stay dirty in the working tree, so the rebase runs with `--autostash`. If the remote changed one of those same files, the pull is paused with an alert that names it, and local content is left untouched.
 - **Config Conflict Auto-Healing (`auto_resolve_config_conflicts`):** When a merge conflict solely involves Syncalibur configuration files (`.syncalibur`, `.syncalibur.env`), Syncalibur automatically parses both sides, reconciles key-value pairs (preserving explicit user changes), stages the file, and commits the merge without human intervention.
 - **Conflict Abort & Recovery Commands (`syncalibur abort` & `syncalibur resolve`):**
   - `syncalibur abort`: Safely rolls back in-progress `MERGE_HEAD`, `rebase-merge`, or `rebase-apply` operations and clears locks.

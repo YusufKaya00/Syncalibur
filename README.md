@@ -189,7 +189,8 @@ Pre-flight security gate that intercepts secrets before `git add`:
 - **Mathematical Entropy Analysis:** Computes Shannon entropy per string token:
   $$H(X) = -\sum_{i=1}^{n} P(x_i) \log_2 P(x_i)$$
   High-randomness strings ($H \ge 4.4\text{ bit/char}$) like private keys, hex tokens, and base64 hashes are quarantined immediately.
-- **Pattern Signatures:** Detects AWS keys (`AKIA...`), GitHub PATs (`ghp_...`), OpenAI keys (`sk-...`), Slack tokens, private keys (`-----BEGIN PRIVATE KEY-----`), and `.env` files.
+- **Quiet in Documentation:** In `.md`, `.rst` and `.txt` files, only the value of a credential assignment (`token: ...`, `API_KEY=...`, `| Password | ... |`, `Bearer ...`) is checked for entropy, so channel IDs, Drive IDs, and note paths do not raise false alarms. Pattern signatures still apply to these files.
+- **Pattern Signatures:** Detects AWS keys (`AKIA...`), GitHub PATs (`ghp_...`), OpenAI keys (`sk-...`), Slack tokens, private keys (`-----BEGIN ... PRIVATE KEY-----`), and `.env` files.
 - **Per-Repo Override:** Test repositories with dummy passwords can disable the shield with `syncalibur shield off` (stored in `.git/syncalibur.noshield`) and restore it with `syncalibur shield on`.
 - **Selective Quarantine:** Quarantines sensitive files from staging using path exclusion rules while allowing clean source files to be committed.
 

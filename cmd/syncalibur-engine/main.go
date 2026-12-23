@@ -1081,6 +1081,8 @@ func tryAICommitMessage(repoRoot string) string {
 var (
 	uuidRegex    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	pureHexRegex = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
+	// Public YouTube channel ID, random enough to pass for a token
+	youtubeChannelRegex = regexp.MustCompile(`^UC[A-Za-z0-9_-]{22}$`)
 )
 
 func hasLetterAndDigit(s string) bool {
@@ -1150,6 +1152,17 @@ var knownSecretRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(?:api[_-]?key|secret|password|auth[_-]?token|bearer)\s*[:=]\s*["']?([A-Za-z0-9_\-+/=]{20,})["']?`), // Generic Secret assignments
 }
 
+
+// Value of a credential assignment in prose, tables or code: `token: X`, `API key (prod) = X`, `| Password | X |`, `Bearer X`.
+// \x60 is a backtick.
+var docCredentialRegex = regexp.MustCompile(`(?i)(?:` +
+	`(?:key|token|secret|passw(?:or)?d|credential|bearer|basic)[\pL\w'’-]*["'\x60*]*` + // name
+	`(?:\s*(?:\(|for\s|:)[^=|,.;\x60]{0,30}[:=|]|(?:\s+is)?[\s:=|])` + // qualifier or type, then the separator
+	`|auth[\w-]*["'\x60*]*\s*[:=])` +
+	`["'\x60*\s:=|>→–—-]*([^\s"'\x60|]{24,})`)
+
+// Link targets often carry harmless signed query strings
+var docLinkTargetRegex = regexp.MustCompile(`\]\([^)]*\)`)
 
 var defaultSensitiveGlobs = []string{
 	".env*", "*.tfstate*", "*.tfvars*", "credentials.json", "*serviceaccount*.json",
@@ -1389,24 +1402,6 @@ func detectSecretsInFile(filePath string) (bool, string) {
 			continue
 		}
 
-		// In documentation files, only run entropy if line has credential context (or code fence)
-		if isDocFile {
-			hasCredContext := strings.Contains(lower, "key") || strings.Contains(lower, "secret") ||
-				strings.Contains(lower, "token") || strings.Contains(lower, "password") ||
-				strings.Contains(lower, "auth") || strings.Contains(lower, "credential") ||
-				strings.Contains(lower, "private") || strings.Contains(lower, "bearer") ||
-				strings.HasPrefix(trimmed, "```")
-			if !hasCredContext {
-				// Still check explicit known regex signatures
-				for _, re := range knownSecretRegexes {
-					if m := re.FindString(trimmed); m != "" {
-						return true, fmt.Sprintf("%s:%d (matches known credential signature)", filepath.Base(filePath), lineNum)
-					}
-				}
-				continue
-			}
-		}
-
 		for _, re := range knownSecretRegexes {
 			if m := re.FindString(trimmed); m != "" {
 				return true, fmt.Sprintf("%s:%d (matches known credential signature)", filepath.Base(filePath), lineNum)
@@ -1418,6 +1413,13 @@ func detectSecretsInFile(filePath string) (bool, string) {
 			continue
 		}
 		words := strings.Fields(trimmed)
+		if isDocFile {
+			// Notes are full of harmless IDs, so only the value of a credential assignment is a suspect
+			words = nil
+			for _, m := range docCredentialRegex.FindAllStringSubmatch(docLinkTargetRegex.ReplaceAllString(trimmed, "]"), -1) {
+				words = append(words, m[1])
+			}
+		}
 		for _, w := range words {
 			if idx := strings.Index(w, "="); idx != -1 {
 				w = w[idx+1:]
@@ -1428,9 +1430,9 @@ func detectSecretsInFile(filePath string) (bool, string) {
 				continue
 			}
 			if len(w) >= 24 {
-				// Exclude benign high-entropy structures: data URIs, base64 data, UUIDs, pure hex hashes
+				// Exclude benign high-entropy structures: data URIs, base64 data, UUIDs, pure hex hashes, YouTube channel IDs
 				if strings.HasPrefix(w, "data:") || strings.Contains(w, "base64,") ||
-					uuidRegex.MatchString(w) || pureHexRegex.MatchString(w) {
+					uuidRegex.MatchString(w) || pureHexRegex.MatchString(w) || youtubeChannelRegex.MatchString(w) {
 					continue
 				}
 
