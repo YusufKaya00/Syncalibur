@@ -2237,6 +2237,85 @@ git_process_in_repo() {
   return 1
 }
 
+# printable <name>: a file name as one harmless line
+printable() { printf '%s' "$1" | LC_ALL=C tr '\000-\037\177' '?'; }
+
+# git_subcommand <argv...>: which git command a process runs ("" if unclear)
+git_subcommand() {
+  local word seen=0 skip=0
+  for word in "$@"; do
+    if (( ! seen )); then
+      case "${word##*/}" in
+        git) seen=1 ;;
+        git-*) printf '%s\n' "${word##*/git-}"; return 0 ;;
+      esac
+      continue
+    fi
+    if (( skip )); then skip=0; continue; fi
+    case "${word}" in
+      -C | -c | --git-dir | --work-tree | --namespace | --config-env) skip=1 ;;
+      -*) ;;
+      *) printf '%s\n' "${word}"; return 0 ;;
+    esac
+  done
+}
+
+# git_process_matters <cwd> <subcommand> <roots...>: could this git process hold a lock in one of the roots?
+git_process_matters() {
+  local cwd="$1" root
+  case "$2" in
+    # Readers, often left open for hours in a pager or by an editor plugin
+    log | show | diff | blame | annotate | grep | shortlog | whatchanged | cat-file | ls-files | ls-tree | rev-list | help \
+      | daemon | fsmonitor--daemon | credential-cache--daemon | upload-pack | http-backend | instaweb) return 1 ;;
+  esac
+  shift 2
+  for root in "$@"; do
+    [[ "${cwd}" == "${root}" || "${cwd}" == "${root}/"* ]] && return 0
+  done
+  return 1
+}
+
+# Is a git command that may hold a lock working in this repository? 'git commit -a' closes index.lock while the editor
+# is open, so looking for a process that has the file open is not enough.
+git_process_in_repo() {
+  local dir pid="" comm cwd word
+  local -a roots=("${REPO_ROOT}" "${GIT_DIR}" "${GIT_COMMON_DIR:-${GIT_DIR}}") argv=()
+
+  case "${OS_KERNEL:-}" in
+    MINGW* | MSYS* | CYGWIN*)
+      # No way to ask for its directory: any running git counts
+      ps -W 2>/dev/null | grep -qiE '[\\/]git\.exe'
+      return $?
+      ;;
+  esac
+
+  while IFS= read -r dir; do
+    [[ "${dir}" == "worktree "* ]] && roots+=("${dir#worktree }")
+  done < <(git -C "${REPO_ROOT}" worktree list --porcelain 2>/dev/null)
+
+  if [[ -r /proc/self/comm ]]; then
+    for dir in /proc/[0-9]*; do
+      { IFS= read -r comm < "${dir}/comm"; } 2>/dev/null || continue
+      [[ "${comm}" == git || "${comm}" == git-* ]] || continue
+      cwd="$(readlink "${dir}/cwd" 2>/dev/null)" || continue
+      argv=()
+      { while IFS= read -r -d '' word; do argv+=("${word}"); done < "${dir}/cmdline"; } 2>/dev/null
+      git_process_matters "${cwd}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" "${roots[@]}" && return 0
+    done
+  elif command -v lsof >/dev/null 2>&1; then
+    while IFS= read -r word; do
+      case "${word}" in
+        p*) pid="${word#p}" ;;
+        n*)
+          read -r -a argv <<< "$(ps -o args= -p "${pid}" 2>/dev/null)"
+          git_process_matters "${word#n}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" "${roots[@]}" && return 0
+          ;;
+      esac
+    done < <(lsof -a -c git -d cwd -Fpn 2>/dev/null)
+  fi
+  return 1
+}
+
 is_lock_held_by_process() {
   local lock_file="$1" fd real_lock
   [[ -e "${lock_file}" ]] || return 1
@@ -2323,87 +2402,104 @@ run_git_with_backoff() {
   done
 }
 
+# merge_config <base> <ours> <theirs>: prints a three-way merge of Syncalibur config files, key by key. Comments, order
+# and every key survive. If both sides changed the same key, theirs wins, except that MODE=manual beats any other mode.
+merge_config() {
+  local union
+  # All lines of both sides in one text; duplicate keys in it are settled below
+  union="$(git merge-file -p --union "$2" "$1" "$3" 2>/dev/null)" || return 1
+  printf '%s\n' "${union}" | CFG_BASE="$1" CFG_OURS="$2" CFG_THEIRS="$3" awk '
+    function key_of(line) {
+      sub(/\r$/, "", line)
+      if (line !~ /^[ \t]*(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*=/) return ""
+      sub(/^[ \t]*(export[ \t]+)?/, "", line)
+      sub(/[ \t]*=.*/, "", line)
+      sub(/^SYNCALIBUR_/, "", line)
+      return line
+    }
+    function value_of(line) {
+      sub(/\r$/, "", line)
+      sub(/^[^=]*=[ \t]*/, "", line)
+      sub(/[ \t]+$/, "", line)
+      return "=" line
+    }
+    function load(file, lines,    line, k) {
+      while ((getline line < file) > 0) {
+        k = key_of(line)
+        if (k != "") lines[k] = line
+      }
+      close(file)
+    }
+    function settle(k,    b, o, t) {
+      b = (k in base) ? value_of(base[k]) : ""
+      o = (k in ours) ? value_of(ours[k]) : ""
+      t = (k in theirs) ? value_of(theirs[k]) : ""
+      if (o == t || t == b) return o == "" ? "" : ours[k]
+      if (o == b) return t == "" ? "" : theirs[k]
+      if (t == "" || (k == "MODE" && o ~ /^=["\047]?manual/)) return ours[k]
+      return theirs[k]
+    }
+    BEGIN { load(ENVIRON["CFG_BASE"], base); load(ENVIRON["CFG_OURS"], ours); load(ENVIRON["CFG_THEIRS"], theirs) }
+    {
+      k = key_of($0)
+      if (k == "") { print; next }
+      if (k in settled) next
+      settled[k] = 1
+      line = settle(k)
+      if (line != "") print line
+    }
+  '
+}
+
+# auto_resolve_config_conflicts [repo] [force]: finishes a merge or rebase that conflicts only in Syncalibur's own config
+# files. Without 'force' only one that Syncalibur itself started: a merge the user is working on is theirs to finish.
+# Returns 0 only when the merge or rebase is really over.
 auto_resolve_config_conflicts() {
-  local target_repo="${1:-${REPO_ROOT}}"
+  local target_repo="${1:-${REPO_ROOT}}" force="${2:-}" g_dir work file stage round ok
+  local -a files=()
   [[ -d "${target_repo}" ]] || return 1
-  local unmerged
-  unmerged="$(git -C "${target_repo}" diff --name-only --diff-filter=U 2>/dev/null || true)"
-  [[ -z "${unmerged}" ]] && return 1
+  g_dir="$(git_dir_of "${target_repo}")"
+  [[ -n "${force}" || -e "${g_dir}/syncalibur.merging" ]] || return 1
 
-  # Check if all unmerged files are Syncalibur config files
-  local file
-  for file in ${unmerged}; do
-    case "${file}" in
-      .syncalibur | .syncalibur.env | syncalibur.env) ;;
-      *) return 1 ;; # Contains code/docs conflict, cannot auto-resolve
-    esac
+  # A rebase can stop once per replayed commit
+  for (( round = 0; round < 100; round++ )); do
+    files=()
+    while IFS= read -r -d '' file; do
+      case "${file}" in
+        .syncalibur | .syncalibur.env | syncalibur.env) files+=("${file}") ;;
+        *) return 1 ;; # Contains code/docs conflict, cannot auto-resolve
+      esac
+    done < <(git -C "${target_repo}" diff --name-only -z --diff-filter=U 2>/dev/null)
+    (( ${#files[@]} > 0 )) || return 1
+
+    work="$(mktemp -d "${TMPDIR:-/tmp}/syncalibur-cfg.XXXXXX")" || return 1
+    ok=1
+    for file in "${files[@]}"; do
+      for stage in 1 2 3; do
+        git -C "${target_repo}" show ":${stage}:${file}" > "${work}/${stage}" 2>/dev/null || : > "${work}/${stage}"
+      done
+      # Deleted on one side, changed on the other: keep the settings
+      git -C "${target_repo}" cat-file -e ":2:${file}" 2>/dev/null || cp "${work}/3" "${work}/2"
+      git -C "${target_repo}" cat-file -e ":3:${file}" 2>/dev/null || cp "${work}/2" "${work}/3"
+      merge_config "${work}/1" "${work}/2" "${work}/3" > "${work}/merged" &&
+        cat "${work}/merged" > "${target_repo}/${file}" &&
+        git -C "${target_repo}" add -f -- "${file}" 2>/dev/null || ok=0
+    done
+    rm -rf "${work:?}"
+    (( ok )) || return 1
+
+    if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
+      git -C "${target_repo}" commit -m "chore(sync): auto-resolve configuration conflict" >/dev/null 2>&1 < /dev/null || return 1
+    elif [[ -d "${g_dir}/rebase-merge" || -d "${g_dir}/rebase-apply" ]]; then
+      GIT_EDITOR=true git -C "${target_repo}" rebase --continue >/dev/null 2>&1 < /dev/null || true
+    fi
+    if [[ ! -f "${g_dir}/MERGE_HEAD" && ! -d "${g_dir}/rebase-merge" && ! -d "${g_dir}/rebase-apply" ]]; then
+      rm -f "${g_dir:?}/syncalibur.push_state" "${g_dir:?}/syncalibur.failure" 2>/dev/null || true
+      log "✓ Merged both sides' settings in ${files[*]}."
+      return 0
+    fi
   done
-
-  # All unmerged files are syncalibur config files! Reconcile them.
-  for file in ${unmerged}; do
-    local ours theirs
-    ours="$(git -C "${target_repo}" show ":2:${file}" 2>/dev/null || true)"
-    theirs="$(git -C "${target_repo}" show ":3:${file}" 2>/dev/null || true)"
-
-    local res_mode="autopilot"
-    local res_cooldown="10"
-
-    # Extract MODE from ours and theirs
-    local m_ours="" m_theirs=""
-    if [[ "${ours}" =~ (MODE|SYNCALIBUR_MODE)=[\"']?([a-zA-Z0-9_-]+)[\"']? ]]; then
-      m_ours="${BASH_REMATCH[2]}"
-    fi
-    if [[ "${theirs}" =~ (MODE|SYNCALIBUR_MODE)=[\"']?([a-zA-Z0-9_-]+)[\"']? ]]; then
-      m_theirs="${BASH_REMATCH[2]}"
-    fi
-
-    # Safety preference: if either selected manual, keep manual
-    if [[ "${m_ours}" == "manual" || "${m_theirs}" == "manual" ]]; then
-      res_mode="manual"
-    elif [[ -n "${m_theirs}" ]]; then
-      res_mode="${m_theirs}"
-    elif [[ -n "${m_ours}" ]]; then
-      res_mode="${m_ours}"
-    fi
-
-    # Extract BURST_COOLDOWN
-    local c_ours="" c_theirs=""
-    if [[ "${ours}" =~ BURST_COOLDOWN=[\"']?([0-9]+)[\"']? ]]; then
-      c_ours="${BASH_REMATCH[1]}"
-    fi
-    if [[ "${theirs}" =~ BURST_COOLDOWN=[\"']?([0-9]+)[\"']? ]]; then
-      c_theirs="${BASH_REMATCH[1]}"
-    fi
-
-    # Prefer explicit incoming setting if present, else ours
-    if [[ -n "${c_theirs}" ]]; then
-      res_cooldown="${c_theirs}"
-    elif [[ -n "${c_ours}" ]]; then
-      res_cooldown="${c_ours}"
-    fi
-
-    cat <<CFG_EOF > "${target_repo}/${file}"
-# Syncalibur per-repository configuration
-MODE="${res_mode}"
-BURST_COOLDOWN=${res_cooldown}
-CFG_EOF
-
-    git -C "${target_repo}" add "${file}"
-  done
-
-  # Finish the merge or rebase
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || echo "${target_repo}/.git")"
-  if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-    git -C "${target_repo}" commit --no-edit -m "chore(sync): auto-resolve configuration conflict" >/dev/null 2>&1 || \
-      git -C "${target_repo}" commit -m "chore(sync): auto-resolve configuration conflict" >/dev/null 2>&1 || true
-  elif [[ -d "${g_dir}/rebase-merge" || -d "${g_dir}/rebase-apply" ]]; then
-    GIT_EDITOR=true git -C "${target_repo}" rebase --continue >/dev/null 2>&1 || true
-  fi
-
-  rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-  log "✓ Auto-resolved configuration conflict in ${unmerged} cleanly."
-  return 0
+  return 1
 }
 
 assert_git_operable() {
