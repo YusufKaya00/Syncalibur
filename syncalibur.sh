@@ -120,34 +120,100 @@ mask_sensitive_text() {
   echo "${text}"
 }
 
+# The network command or watcher the shell is waiting for. An exit trap must stop it (stop_running_child).
+RUNNING_CHILD_PID=""
+
+kill_process_tree() {
+  local sig="$1" pid="$2" child
+  for child in $(ps -A -o pid=,ppid= 2>/dev/null | awk -v parent="${pid}" '$2 == parent { print $1 }'); do
+    kill_process_tree "${sig}" "${child}"
+  done
+  kill "-${sig}" "${pid}" 2>/dev/null || true
+}
+
+stop_running_child() {
+  local pid="${RUNNING_CHILD_PID}"
+  RUNNING_CHILD_PID=""
+  [[ -z "${pid}" ]] || kill_process_tree TERM "${pid}"
+}
+
+# run_with_timeout <seconds, 0 = no limit> <command...>: 124 when the time ran out.
+# The command runs in the background: bash only runs traps between commands or during `wait`, so a daemon that
+# waits for a foreground push cannot be stopped.
 run_with_timeout() {
-  local secs="$1"
+  local secs="$1" rc=0 watchdog_pid="" own_int_trap=0
   shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "${secs}" "$@"
-    return $?
+  if [[ -z "${TIMEOUT_CMD+x}" ]]; then
+    TIMEOUT_CMD=""
+    if timeout -k 1 5 true 2>/dev/null; then
+      TIMEOUT_CMD="timeout -k 5"
+    elif timeout 5 true 2>/dev/null; then
+      TIMEOUT_CMD="timeout"
+    fi
+  fi
+  # Background jobs ignore Ctrl+C, so pass it on
+  if [[ -z "${DAEMON_RUNNING:-}" && -z "$(trap -p INT)" ]]; then
+    own_int_trap=1
+    trap 'stop_running_child; trap - INT; kill -INT "$$"' INT
   fi
 
-  "$@" &
-  local cmd_pid=$!
-  local sleeper_pid=""
-  (
-    sleep "${secs}" &
-    sleeper_pid=$!
-    wait "${sleeper_pid}" 2>/dev/null || true
-    kill -TERM "${cmd_pid}" 2>/dev/null || true
-  ) &
-  local watchdog_pid=$!
+  # shellcheck disable=SC2086
+  if { : <&0; } 2>/dev/null; then
+    ${TIMEOUT_CMD:+${TIMEOUT_CMD} "${secs}"} "$@" <&0 &
+  else
+    ${TIMEOUT_CMD:+${TIMEOUT_CMD} "${secs}"} "$@" < /dev/null &
+  fi
+  RUNNING_CHILD_PID=$!
+  local cmd_pid="${RUNNING_CHILD_PID}"
 
-  wait "${cmd_pid}" 2>/dev/null
-  local rc=$?
+  if [[ -z "${TIMEOUT_CMD}" ]] && (( secs > 0 )); then
+    # Output to /dev/null: a sleep that outlives us must not keep the pipe of a $(...) open
+    (
+      sleeper=""
+      trap '[[ -z "${sleeper}" ]] || kill "${sleeper}" 2>/dev/null; exit 0' TERM
+      sleep "${secs}" &
+      sleeper=$!
+      wait "${sleeper}"
+      kill_process_tree TERM "${cmd_pid}"
+      sleep 5 &
+      sleeper=$!
+      wait "${sleeper}"
+      kill_process_tree KILL "${cmd_pid}"
+    ) < /dev/null > /dev/null 2>&1 &
+    watchdog_pid=$!
+  fi
 
-  kill -TERM "${watchdog_pid}" 2>/dev/null || true
-  pkill -P "${watchdog_pid}" 2>/dev/null || true
-  wait "${watchdog_pid}" 2>/dev/null || true
+  wait "${cmd_pid}" 2>/dev/null || rc=$?
+  RUNNING_CHILD_PID=""
+  if [[ -n "${watchdog_pid}" ]]; then
+    kill -TERM "${watchdog_pid}" 2>/dev/null || true
+    wait "${watchdog_pid}" 2>/dev/null || true
+  fi
+  (( own_int_trap )) && trap - INT
 
-  (( rc > 128 )) && return 124
+  (( rc > 128 )) && [[ -z "${TIMEOUT_CMD}" ]] && return 124
+  (( rc == 137 )) && return 124
   return "${rc}"
+}
+
+# Like run_with_timeout, with the output (credentials masked) in RUN_OUTPUT. Unlike out="$(run_with_timeout ...)"
+# it can be interrupted by a signal.
+RUN_OUTPUT=""
+RUN_ID=""
+run_captured() {
+  local out="${GIT_DIR}/syncalibur.out.$$${RUN_ID}" rc=0
+  run_with_timeout "$@" > "${out}" 2>&1 || rc=$?
+  RUN_OUTPUT="$(mask_sensitive_text "$(cat "${out}" 2>/dev/null)")"
+  rm -f "${out}" 2>/dev/null || true
+  return "${rc}"
+}
+
+# git for commands that talk to a remote. LANGUAGE: the callers read the messages; unlike LC_ALL it leaves the
+# character set that hooks see alone.
+net_git() {
+  local limit="$1"
+  shift
+  run_captured "${limit}" env LANGUAGE=en git "$@"
 }
 
 detect_service_backend() {
