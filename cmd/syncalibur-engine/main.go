@@ -26,7 +26,6 @@ import (
 	_ "image/png"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -263,7 +262,7 @@ func main() {
 		return
 
 	case "probe-network":
-		rawURL := "github.com"
+		rawURL := "https://github.com"
 		timeoutMs := 1000
 		if len(os.Args) >= 3 {
 			rawURL = os.Args[2]
@@ -4088,55 +4087,6 @@ func padRightVisible(s string, width int) string {
 		return s
 	}
 	return s + strings.Repeat(" ", width-vl)
-}
-
-func probeRemoteLiveness(rawURL string, timeoutMs int) bool {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return true
-	}
-	host, port := extractHostPort(rawURL)
-	if host == "" {
-		host = "github.com"
-		port = "22"
-	}
-	timeout := time.Duration(timeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 1000 * time.Millisecond
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
-func extractHostPort(rawURL string) (string, string) {
-	if strings.Contains(rawURL, "@") && strings.Contains(rawURL, ":") && !strings.Contains(rawURL, "://") {
-		parts := strings.Split(rawURL, "@")
-		hostPart := strings.Split(parts[len(parts)-1], ":")[0]
-		return hostPart, "22"
-	}
-	if strings.Contains(rawURL, "://") {
-		if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
-			host := u.Hostname()
-			port := u.Port()
-			if port == "" {
-				if u.Scheme == "ssh" || u.Scheme == "git" {
-					port = "22"
-				} else {
-					port = "443"
-				}
-			}
-			return host, port
-		}
-	}
-	if strings.Contains(rawURL, ":") {
-		parts := strings.Split(rawURL, ":")
-		return parts[0], parts[1]
-	}
-	return rawURL, "22"
 }
 
 type fleetRepoStatus struct {

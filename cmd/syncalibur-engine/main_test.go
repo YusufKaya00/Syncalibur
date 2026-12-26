@@ -653,27 +653,6 @@ func TestParseFleetEntry(t *testing.T) {
 	}
 }
 
-func TestExtractHostPort(t *testing.T) {
-	cases := []struct {
-		url          string
-		expectedHost string
-		expectedPort string
-	}{
-		{"git@github.com:org/repo.git", "github.com", "22"},
-		{"git@gitlab.corp.internal:group/project.git", "gitlab.corp.internal", "22"},
-		{"https://github.com/org/repo.git", "github.com", "443"},
-		{"https://mygit.local:8443/repo.git", "mygit.local", "8443"},
-		{"ssh://git@custom.host:2222/repo.git", "custom.host", "2222"},
-	}
-
-	for _, c := range cases {
-		host, port := extractHostPort(c.url)
-		if host != c.expectedHost || port != c.expectedPort {
-			t.Errorf("extractHostPort(%s) = (%s, %s); want (%s, %s)", c.url, host, port, c.expectedHost, c.expectedPort)
-		}
-	}
-}
-
 func TestResolveEffectiveRepoMode(t *testing.T) {
 	tmpDir := t.TempDir()
 
