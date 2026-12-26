@@ -23,7 +23,6 @@ set -uo pipefail
 export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/c/Program Files/Go/bin:/c/Go/bin:${PATH}"
 SYNCALIBUR_PLATFORM_VERSION="v2.28.2"
 export GIT_TERMINAL_PROMPT=0
-export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new}"
 
 # ==============================================================================
 # Cross-platform portability helpers (Linux, macOS Bash 3.2+, Windows Git Bash)
@@ -120,34 +119,100 @@ mask_sensitive_text() {
   echo "${text}"
 }
 
+# The network command or watcher the shell is waiting for. An exit trap must stop it (stop_running_child).
+RUNNING_CHILD_PID=""
+
+kill_process_tree() {
+  local sig="$1" pid="$2" child
+  for child in $(ps -A -o pid=,ppid= 2>/dev/null | awk -v parent="${pid}" '$2 == parent { print $1 }'); do
+    kill_process_tree "${sig}" "${child}"
+  done
+  kill "-${sig}" "${pid}" 2>/dev/null || true
+}
+
+stop_running_child() {
+  local pid="${RUNNING_CHILD_PID}"
+  RUNNING_CHILD_PID=""
+  [[ -z "${pid}" ]] || kill_process_tree TERM "${pid}"
+}
+
+# run_with_timeout <seconds, 0 = no limit> <command...>: 124 when the time ran out.
+# The command runs in the background: bash only runs traps between commands or during `wait`, so a daemon that
+# waits for a foreground push cannot be stopped.
 run_with_timeout() {
-  local secs="$1"
+  local secs="$1" rc=0 watchdog_pid="" own_int_trap=0
   shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "${secs}" "$@"
-    return $?
+  if [[ -z "${TIMEOUT_CMD+x}" ]]; then
+    TIMEOUT_CMD=""
+    if timeout -k 1 5 true 2>/dev/null; then
+      TIMEOUT_CMD="timeout -k 5"
+    elif timeout 5 true 2>/dev/null; then
+      TIMEOUT_CMD="timeout"
+    fi
+  fi
+  # Background jobs ignore Ctrl+C, so pass it on
+  if [[ -z "${DAEMON_RUNNING:-}" && -z "$(trap -p INT)" ]]; then
+    own_int_trap=1
+    trap 'stop_running_child; trap - INT; kill -INT "$$"' INT
   fi
 
-  "$@" &
-  local cmd_pid=$!
-  local sleeper_pid=""
-  (
-    sleep "${secs}" &
-    sleeper_pid=$!
-    wait "${sleeper_pid}" 2>/dev/null || true
-    kill -TERM "${cmd_pid}" 2>/dev/null || true
-  ) &
-  local watchdog_pid=$!
+  # shellcheck disable=SC2086
+  if { : <&0; } 2>/dev/null; then
+    ${TIMEOUT_CMD:+${TIMEOUT_CMD} "${secs}"} "$@" <&0 &
+  else
+    ${TIMEOUT_CMD:+${TIMEOUT_CMD} "${secs}"} "$@" < /dev/null &
+  fi
+  RUNNING_CHILD_PID=$!
+  local cmd_pid="${RUNNING_CHILD_PID}"
 
-  wait "${cmd_pid}" 2>/dev/null
-  local rc=$?
+  if [[ -z "${TIMEOUT_CMD}" ]] && (( secs > 0 )); then
+    # Output to /dev/null: a sleep that outlives us must not keep the pipe of a $(...) open
+    (
+      sleeper=""
+      trap '[[ -z "${sleeper}" ]] || kill "${sleeper}" 2>/dev/null; exit 0' TERM
+      sleep "${secs}" &
+      sleeper=$!
+      wait "${sleeper}"
+      kill_process_tree TERM "${cmd_pid}"
+      sleep 5 &
+      sleeper=$!
+      wait "${sleeper}"
+      kill_process_tree KILL "${cmd_pid}"
+    ) < /dev/null > /dev/null 2>&1 &
+    watchdog_pid=$!
+  fi
 
-  kill -TERM "${watchdog_pid}" 2>/dev/null || true
-  pkill -P "${watchdog_pid}" 2>/dev/null || true
-  wait "${watchdog_pid}" 2>/dev/null || true
+  wait "${cmd_pid}" 2>/dev/null || rc=$?
+  RUNNING_CHILD_PID=""
+  if [[ -n "${watchdog_pid}" ]]; then
+    kill -TERM "${watchdog_pid}" 2>/dev/null || true
+    wait "${watchdog_pid}" 2>/dev/null || true
+  fi
+  (( own_int_trap )) && trap - INT
 
-  (( rc > 128 )) && return 124
+  (( rc > 128 )) && [[ -z "${TIMEOUT_CMD}" ]] && return 124
+  (( rc == 137 )) && return 124
   return "${rc}"
+}
+
+# Like run_with_timeout, with the output (credentials masked) in RUN_OUTPUT. Unlike out="$(run_with_timeout ...)"
+# it can be interrupted by a signal.
+RUN_OUTPUT=""
+RUN_ID=""
+run_captured() {
+  local out="${GIT_DIR}/syncalibur.out.$$${RUN_ID}" rc=0
+  run_with_timeout "$@" > "${out}" 2>&1 || rc=$?
+  RUN_OUTPUT="$(mask_sensitive_text "$(cat "${out}" 2>/dev/null)")"
+  rm -f "${out}" 2>/dev/null || true
+  return "${rc}"
+}
+
+# git for commands that talk to a remote. LANGUAGE: the callers read the messages; unlike LC_ALL it leaves the
+# character set that hooks see alone.
+net_git() {
+  local limit="$1"
+  shift
+  run_captured "${limit}" env LANGUAGE=en git "$@"
 }
 
 detect_service_backend() {
@@ -754,6 +819,33 @@ MAX_FILE_BYTES=$(( MAX_FILE_SIZE_MB * 1024 * 1024 ))
 export GIT_TERMINAL_PROMPT=0
 export GCM_INTERACTIVE=never
 
+# GIT_SSH_COMMAND wins over core.sshCommand, so build it from the repository's own setting (often another key).
+# Prints nothing when git should be left alone: a wrapper or plink may not know these options.
+ssh_command_for() {
+  local base first
+  base="$(git -C "$1" config --get core.sshCommand 2>/dev/null || true)"
+  [[ -n "${base}" || -n "${GIT_SSH:-}" ]] || base="ssh"
+  first="${base%% *}"
+  first="${first//[\"\']/}"
+  case "${first##*[/\\]}" in
+    ssh | ssh.exe)
+      printf '%s\n' "${base} -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new"
+      ;;
+  esac
+}
+
+# A value we exported ourselves (fleet start, reload) belongs to another repository or an older config
+if [[ -n "${SYNCALIBUR_SSH_COMMAND:-}" && "${GIT_SSH_COMMAND:-}" == "${SYNCALIBUR_SSH_COMMAND}" ]]; then
+  unset GIT_SSH_COMMAND
+fi
+unset SYNCALIBUR_SSH_COMMAND
+if [[ -z "${GIT_SSH_COMMAND:-}" ]]; then
+  SYNCALIBUR_SSH_COMMAND="$(ssh_command_for "${REPO_ROOT}")"
+  if [[ -n "${SYNCALIBUR_SSH_COMMAND}" ]]; then
+    export SYNCALIBUR_SSH_COMMAND GIT_SSH_COMMAND="${SYNCALIBUR_SSH_COMMAND}"
+  fi
+fi
+
 detect_fs_watcher() {
   if [[ "${USE_FS_EVENTS}" == "false" ]]; then
     echo "polling"
@@ -773,16 +865,23 @@ FS_WATCHER="$(detect_fs_watcher)"
 # ==============================================================================
 
 get_remote() {
-  local target_repo="${1:-${REPO_ROOT}}"
-  if [[ -n "${REMOTE_OVERRIDE}" ]]; then
-    echo "${REMOTE_OVERRIDE}"
-  elif git -C "${target_repo}" remote 2>/dev/null | grep -qx "all"; then
-    echo "all"
-  elif git -C "${target_repo}" remote 2>/dev/null | grep -qx "origin"; then
-    echo "origin"
-  else
-    git -C "${target_repo}" remote 2>/dev/null | head -n 1
+  local target_repo="${1:-${REPO_ROOT}}" remotes
+  remotes=$'\n'"$(git -C "${target_repo}" remote 2>/dev/null)"$'\n'
+  # The name becomes a git argument: never one that git would read as an option, and a URL is not a remote either
+  if [[ -n "${REMOTE_OVERRIDE}" && "${REMOTE_OVERRIDE}" != -* ]]; then
+    if [[ "${remotes}" == *$'\n'"${REMOTE_OVERRIDE}"$'\n'* || "${REMOTE_OVERRIDE}" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]]; then
+      echo "${REMOTE_OVERRIDE}"
+      return 0
+    fi
   fi
+  case "${remotes}" in
+    *$'\nall\n'*)    echo "all" ;;
+    *$'\norigin\n'*) echo "origin" ;;
+    *)
+      remotes="${remotes#$'\n'}"
+      echo "${remotes%%$'\n'*}"
+      ;;
+  esac
 }
 
 get_branch() {
@@ -837,7 +936,8 @@ parse_remote_url() {
 
 get_push_urls() {
   local remote="$1"
-  git -C "${REPO_ROOT}" remote get-url --push --all "${remote}" 2>/dev/null \
+  [[ -n "${remote}" ]] || return 1
+  git -C "${REPO_ROOT}" remote get-url --push --all -- "${remote}" 2>/dev/null \
     || git -C "${REPO_ROOT}" config --get-all "remote.${remote}.pushurl" 2>/dev/null \
     || git -C "${REPO_ROOT}" config --get-all "remote.${remote}.url" 2>/dev/null
 }
@@ -1760,137 +1860,682 @@ cmd_alert() {
 # ==============================================================================
 
 LAST_BI_SYNC_TS=0
+# 1 while a pull is stopped by something a person has to decide; nothing is pushed meanwhile
+PULL_BLOCKED=0
+LAST_BLOCKED=""
+FETCH_LIMIT=""
+FETCH_FAILS=0
+LAST_FETCH_ERROR=""
+MERGE_MARKER_FILE="${GIT_DIR}/syncalibur.merging"
+NET_LIMIT_CAP=1800
 
+# check_network_liveness <remote or url>: 1 = don't bother trying now.
+# The probe saves time, it does not decide: when it says "offline" for 5 minutes the real thing is tried anyway, and
+# once that works although the probe failed, this URL is not probed again.
 check_network_liveness() {
-  local remote="${1:-$(get_remote)}"
-  local url
-  url="$(git remote get-url "${remote}" 2>/dev/null || echo "")"
-  [[ -z "${url}" ]] && return 0 # Local repo, no network required
-
-  # 1. Native Go engine fast TCP dial probe (non-blocking, timeout <= 1000ms)
-  if ensure_go_engine; then
-    if "${GO_ENGINE_BIN}" probe-network "${url}" 1000 >/dev/null 2>&1; then
+  local target="${1:-$(get_remote)}" url host="" port="" state="" state_file now
+  url="$(git remote get-url -- "${target}" 2>/dev/null || printf '%s' "${target}")"
+  case "${url}" in
+    "" | /* | ./* | ../* | "~"* | file://* | [A-Za-z]:[\\/]*) return 0 ;;
+  esac
+  if [[ "${url}" =~ ^([a-z+]+)://([^/@]*@)?(\[[^]]*\]|[^/:]+)(:([0-9]+))? ]]; then
+    host="${BASH_REMATCH[3]}"
+    port="${BASH_REMATCH[5]}"
+    case "${BASH_REMATCH[1]}" in
+      http) port="${port:-80}" ;;
+      https) port="${port:-443}" ;;
+      git) port="${port:-9418}" ;;
+      ssh | git+ssh | ssh+git) port="${port:-22}" ;;
+      *) return 0 ;;
+    esac
+    if [[ "${url}" == http* && -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]]; then
       return 0
     fi
+  elif [[ "${url}" =~ ^([^@/]*@)?([^:/]+): ]]; then
+    host="${BASH_REMATCH[2]}"
+    port="22"
+    # Without a dot it is most likely a Host alias from ~/.ssh/config
+    [[ "${host}" == *.* ]] || return 0
+  else
+    return 0
+  fi
+
+  state_file="$(probe_state_file "${url}")"
+  [[ -f "${state_file}" ]] && IFS= read -r state < "${state_file}"
+  [[ "${state}" == "skip" ]] && return 0
+
+  if ensure_go_engine; then
+    "${GO_ENGINE_BIN}" probe-network "${url}" 2000 > /dev/null 2>&1 && state="alive"
+  elif [[ "${host}" =~ ^[a-zA-Z0-9.-]+$ ]]; then
+    # shellcheck disable=SC2016
+    run_with_timeout 2 bash -c 'exec 3<> "/dev/tcp/$1/$2"' _ "${host}" "${port}" 2>/dev/null && state="alive"
+  else
+    return 0
+  fi
+  if [[ "${state}" == "alive" ]]; then
+    rm -f "${state_file}" 2>/dev/null
+    return 0
+  fi
+
+  now="$(date +%s)"
+  if [[ ! "${state}" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "${now}" 2>/dev/null > "${state_file}"
     return 1
   fi
-
-  # 2. Bash /dev/tcp subshell probe fallback
-  local host="github.com" port="22"
-  if [[ "${url}" =~ @([^:]+): ]]; then
-    host="${BASH_REMATCH[1]}"
-    port="22"
-  elif [[ "${url}" =~ https://([^/:]+) ]]; then
-    host="${BASH_REMATCH[1]}"
-    port="443"
-  fi
-  # Strictly validate host and port characters to prevent command injection
-  [[ "${host}" =~ ^[a-zA-Z0-9.-]+$ ]] || return 1
-  [[ "${port}" =~ ^[0-9]+$ ]] || return 1
-  timeout 1 bash -c 'cat < /dev/null > "/dev/tcp/$1/$2"' _ "${host}" "${port}" 2>/dev/null
+  (( now - state >= ${SYNCALIBUR_PROBE_VETO_SECONDS:-300} )) || return 1
+  printf '%s\n' "${now}" 2>/dev/null > "${state_file}"
+  return 0
 }
 
+probe_state_file() {
+  local name="${1##*@}"
+  name="${name//[^A-Za-z0-9]/_}"
+  printf '%s/syncalibur.probe.%s\n' "${GIT_DIR}" "${name:0:100}"
+}
 
+# network_result <remote or url> <ok|offline>: what the real command found out about a probe that had failed
+network_result() {
+  local url state_file
+  url="$(git remote get-url -- "$1" 2>/dev/null || printf '%s' "$1")"
+  state_file="$(probe_state_file "${url}")"
+  [[ -f "${state_file}" ]] || return 0
+  if [[ "$2" == "ok" ]]; then
+    echo skip 2>/dev/null > "${state_file}"
+  elif grep -qx skip "${state_file}" 2>/dev/null; then
+    rm -f "${state_file}"
+  fi
+}
+
+# Does this git output mean "no connection"? A server that answers with an error (401, 403, 404, 5xx) is not offline.
+is_offline_error() {
+  grep -qiE 'returned error: [1-5][0-9][0-9]|Authentication failed|Permission denied|Host key verification failed' <<< "$1" && return 1
+  grep -qiE 'Could not resolve|Temporary failure in name resolution|Name or service not known|nodename nor servname|No address associated|Network is (unreachable|down)|No route to host|Host is (unreachable|down)|Connection (refused|timed out|reset)|Operation timed out|Failed to connect|Could(n.t| not) connect|unable to connect to|ssh: connect to host' <<< "$1"
+}
+
+record_push_state_once() {
+  local state="" details="" want="${2//$'\n'/ }"
+  [[ -f "${PUSH_STATE_FILE}" ]] && IFS='|' read -r state _ _ details < "${PUSH_STATE_FILE}"
+  [[ "${state}" == "$1" && "${details}" == "${want}" ]] || record_push_state "$1" "${want}" "${REPO_ROOT}"
+}
+
+went_offline() {
+  local remote="$1" branch="$2" waiting
+  waiting="$(unpushed_count "${remote}" "${branch}")"
+  if [[ ! -f "${OFFLINE_FLAG_FILE}" ]]; then
+    touch "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
+    log "☁ Offline Shield: Connection to '${remote}' unavailable. ${waiting} commit(s) queued locally (will auto-flush on reconnect)."
+  fi
+  if (( waiting > 0 && ! PULL_BLOCKED )); then
+    record_push_state_once "OFFLINE" "${waiting} commit(s) waiting for a connection"
+  fi
+}
+
+back_online() {
+  [[ -f "${OFFLINE_FLAG_FILE}" ]] || return 0
+  rm -f "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
+  log "🌐 Network connectivity restored."
+}
+
+# raise_limit <seconds>: the time limit after a timeout, so that a big transfer on a slow line gets through one day
+raise_limit() {
+  local limit=$(( $1 * 2 ))
+  (( limit > NET_LIMIT_CAP )) && limit="${NET_LIMIT_CAP}"
+  (( limit < $1 )) && limit="$1"
+  echo "${limit}"
+}
+
+# Where to pull from. A remote called 'all' is a list of push URLs; 'origin' is its read side.
+get_fetch_remote() {
+  if [[ "$1" == "all" ]] && git remote get-url -- origin > /dev/null 2>&1; then
+    echo "origin"
+  else
+    echo "$1"
+  fi
+}
+
+on_branch() { [[ "$(git symbolic-ref -q HEAD 2>/dev/null)" == "refs/heads/$1" ]]; }
+
+# block_pull <push state> <stage> <reason> <details> <remote> <branch>
+block_pull() {
+  PULL_BLOCKED=1
+  record_push_state_once "$1" "$3"
+  [[ "${LAST_BLOCKED}" == "$3" ]] && return 0
+  LAST_BLOCKED="$3"
+  log "⛨ $3. Nothing was changed; local edits are still committed here, but not pushed."
+  grep -qsF -- "$3" "${FAIL_REPORT_FILE}" || trigger_failure_alert "$2" "$3" "$4" "$5" "$6"
+}
+
+pull_is_clear() {
+  PULL_BLOCKED=0
+  LAST_BLOCKED=""
+}
+
+# fetch_branch <remote> <branch>: 0 = refs/remotes/<remote>/<branch> is fresh, 2 = the remote has no such branch, 3 = failed
+fetch_branch() {
+  local remote="$1" branch="$2" rc=0 reason details limit
+  if ! check_network_liveness "${remote}"; then
+    went_offline "${remote}" "${branch}"
+    return 3
+  fi
+  limit="${FETCH_LIMIT:-${PUSH_TIMEOUT}}"
+  net_git "${limit}" fetch -q -- "${remote}" "+refs/heads/${branch}:refs/remotes/${remote}/${branch}" || rc=$?
+  if (( rc == 0 )) || grep -q "couldn't find remote ref" <<< "${RUN_OUTPUT}"; then
+    network_result "${remote}" ok
+    back_online
+    if [[ -n "${LAST_FETCH_ERROR}" ]]; then
+      log "✓ '${remote}' can be read again."
+      LAST_FETCH_ERROR=""
+    fi
+    FETCH_FAILS=0
+    [[ "$(sed -n '2p' "${FAIL_REPORT_FILE}" 2>/dev/null)" == "GIT FETCH"* ]] && clear_sync_failure
+    (( rc == 0 )) && return 0
+    return 2
+  fi
+
+  if (( rc != 124 )) && is_offline_error "${RUN_OUTPUT}"; then
+    network_result "${remote}" offline
+    went_offline "${remote}" "${branch}"
+    return 3
+  fi
+  details="${RUN_OUTPUT}"
+  if (( rc == 124 )); then
+    FETCH_LIMIT="$(raise_limit "${limit}")"
+    reason="Pulling from '${remote}' takes too long"
+    details="No result after ${limit}s; the next try gets ${FETCH_LIMIT}s. ${details}"
+  else
+    reason="Cannot pull from '${remote}': $(push_error_summary "${details}")"
+  fi
+  FETCH_FAILS=$(( FETCH_FAILS + 1 ))
+  if [[ "${reason}" != "${LAST_FETCH_ERROR}" ]]; then
+    LAST_FETCH_ERROR="${reason}"
+    log "▲ ${reason}. Will keep trying."
+    printf '%s\n' "${details}" 2>/dev/null >> "${LOG_FILE}"
+  fi
+  if (( FETCH_FAILS == 3 )) && ! grep -qsF -- "${reason}" "${FAIL_REPORT_FILE}"; then
+    trigger_failure_alert "GIT FETCH (${remote}/${branch})" "${reason}" "${details}" "${remote}" "${branch}"
+  fi
+  return 3
+}
+
+add_path_in_the_way() {
+  case ", ${PATHS_IN_THE_WAY}, " in *", $1, "*) return 0 ;; esac
+  PATHS_IN_THE_WAY="${PATHS_IN_THE_WAY:+${PATHS_IN_THE_WAY}, }$1"
+}
+
+# paths_in_the_way <tree> [range]: fills PATHS_IN_THE_WAY with local files that moving the working tree from HEAD to
+# <tree> would overwrite: edited ones, and ones git does not track. Git itself protects neither ignored files nor, in a
+# rebase, files that only a commit in between touches; <range> adds the paths of such commits.
+paths_in_the_way() {
+  local target="$1" range="${2:-}" dirty path parent ignorecase
+  PATHS_IN_THE_WAY=""
+  ignorecase="$(git config --bool core.ignorecase 2>/dev/null || true)"
+  dirty=$'\n'"$(git -c core.quotePath=false diff --no-renames --ignore-submodules=dirty --name-only HEAD -- 2>/dev/null)"$'\n'
+  if [[ "${dirty}" != $'\n\n' ]]; then
+    while IFS= read -r path; do
+      [[ -n "${path}" && "${dirty}" == *$'\n'"${path}"$'\n'* ]] && add_path_in_the_way "${path}"
+    done < <(git -c core.quotePath=false diff --no-renames --name-only HEAD "${target}" --)
+  fi
+
+  while IFS= read -r -d '' path; do
+    if [[ -d "${path}" && ! -L "${path}" ]]; then
+      [[ -n "$(git --literal-pathspecs ls-files --others -- "${path}" | head -n 1)" ]] && add_path_in_the_way "${path}/"
+    elif [[ -e "${path}" || -L "${path}" ]]; then
+      # README.md and readme.md are one file here, and git tracks it
+      [[ "${ignorecase}" == "true" && -n "$(git ls-files -- ":(icase,literal)${path}")" ]] && continue
+      # The same content on both sides: nothing to lose
+      [[ ! -L "${path}" && "$(git hash-object -- "${path}" 2>/dev/null)" == "$(git rev-parse -q --verify "${target}:${path}" 2>/dev/null)" ]] && continue
+      add_path_in_the_way "${path}"
+    else
+      # A local file where a folder has to go
+      parent="${path}"
+      while [[ "${parent}" == */* ]]; do
+        parent="${parent%/*}"
+        if [[ -L "${parent}" || ( -e "${parent}" && ! -d "${parent}" ) ]]; then
+          git cat-file -e "HEAD:${parent}" 2>/dev/null || add_path_in_the_way "${parent}"
+          break
+        fi
+      done
+    fi
+  done < <(
+    git diff --no-renames --name-only --diff-filter=A -z HEAD "${target}" --
+    [[ -n "${range}" ]] && git log --no-show-signature -m --no-renames --format= --name-only -z "${range}" -- \
+      | while IFS= read -r -d '' path; do
+        path="${path#$'\n'}"
+        [[ -n "${path}" && ( -e "${path}" || -L "${path}" ) ]] || continue
+        git cat-file -e "HEAD:${path}" 2>/dev/null || printf '%s\0' "${path}"
+      done
+  )
+  [[ -n "${PATHS_IN_THE_WAY}" ]]
+}
+
+# Is a commit in <base>..HEAD already on some remote (another remote, a PR branch, a second push URL)? Such commits must
+# keep their ids, or that remote rejects every later push.
+range_is_published() {
+  local all new
+  all="$(git rev-list --count HEAD "^$1" 2>/dev/null)" || return 0
+  new="$(git rev-list --count HEAD "^$1" --not --remotes '--glob=refs/syncalibur/pushed/*' 2>/dev/null)" || return 0
+  [[ "${all}" != "${new}" ]]
+}
+
+has_merges() { [[ -n "$(git rev-list --merges --max-count=1 HEAD "$@")" ]]; }
+
+tracked_files_clean() { git diff --quiet --ignore-submodules=dirty HEAD -- 2>/dev/null; }
+
+# Marks a merge, rebase or reset as ours, so that recover_interrupted_sync can clean up after a crash or power cut
+begin_history_change() {
+  git update-ref refs/syncalibur/pre-pull HEAD 2>/dev/null || true
+  atomic_write_file "${MERGE_MARKER_FILE}" "$1|$(date +%s)|$(git rev-parse HEAD)|$2|$$"
+}
+
+end_history_change() { rm -f "${MERGE_MARKER_FILE}" 2>/dev/null || true; }
+
+merge_or_rebase_open() {
+  [[ -e "${GIT_DIR}/MERGE_HEAD" || -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" ]]
+}
+
+# Saves edited tracked files in a commit that only a ref points to, and prints that ref: an --abort resets them.
+rescue_worktree() {
+  local index="${GIT_DIR}/syncalibur.rescue-index.$$" tree ref
+  tree="$(GIT_INDEX_FILE="${index}" git read-tree HEAD 2>/dev/null \
+    && GIT_INDEX_FILE="${index}" git add -u . 2>/dev/null \
+    && GIT_INDEX_FILE="${index}" git write-tree 2>/dev/null)"
+  rm -f "${index}"
+  [[ -n "${tree}" && "${tree}" != "$(git rev-parse 'HEAD^{tree}')" ]] || return 1
+  ref="refs/syncalibur/rescue/$(date +%s)"
+  git update-ref "${ref}" "$(git commit-tree "${tree}" -p HEAD -m "Files as they were when Syncalibur undid a merge or rebase")" || return 1
+  printf '%s\n' "${ref}"
+}
+
+commit_tree() {
+  local -a sign=()
+  [[ "$(git config --bool commit.gpgSign 2>/dev/null)" == "true" ]] && sign=(-S)
+  git commit-tree ${sign[@]+"${sign[@]}"} "$@"
+}
+
+# replay_commits <onto> <base>: rebases <base>..HEAD onto <onto> without touching the working tree, so there is nothing
+# to clean up after a crash and nothing to lose when a file is saved meanwhile. The new tip is in REPLAY_TIP.
+# 1 = conflict, 2 = can't be done this way (git < 2.40, signing failed)
+replay_commits() {
+  local tip="$1" commit tree rc name email date message
+  REPLAY_TIP=""
+  while IFS= read -r commit; do
+    rc=0
+    tree="$(git merge-tree --write-tree --no-messages --merge-base="${commit}^" "${tip}" "${commit}" 2>/dev/null)" || rc=$?
+    (( rc == 1 )) && return 1
+    [[ "${rc}" == 0 && "${tree}" =~ ^[0-9a-f]+$ ]] || return 2
+    # The other side already has this change
+    if [[ "${tree}" == "$(git rev-parse "${tip}^{tree}")" ]] && ! git diff --quiet "${commit}^" "${commit}" --; then
+      continue
+    fi
+    IFS=$'\x1f' read -r name email date <<< "$(git log -1 --no-show-signature --date=raw --format='%an%x1f%ae%x1f%ad' "${commit}")"
+    message="$(git log -1 --no-show-signature --format=%B "${commit}")"
+    tip="$(printf '%s\n' "${message}" \
+      | GIT_AUTHOR_NAME="${name}" GIT_AUTHOR_EMAIL="${email}" GIT_AUTHOR_DATE="${date}" commit_tree "${tree}" -p "${tip}" -F - 2>/dev/null)"
+    [[ -n "${tip}" ]] || return 2
+  done < <(git rev-list --reverse --topo-order HEAD "^$2" "^$1")
+  REPLAY_TIP="${tip}"
+}
+
+# move_branch_to <commit> <branch>: moves the branch, index and files to a commit that already contains our work. Files
+# edited since stop it. RUN_OUTPUT has git's message.
+move_branch_to() {
+  local target="$1" branch="$2" before rc=0
+  before="$(git rev-parse HEAD)"
+  begin_history_change merge "${branch}"
+  if git merge-base --is-ancestor HEAD "${target}"; then
+    RUN_OUTPUT="$(LANGUAGE=en git merge --ff-only --no-overwrite-ignore "${target}" 2>&1)" || rc=1
+  else
+    RUN_OUTPUT="$(LANGUAGE=en GIT_REFLOG_ACTION="syncalibur pull" git reset -q --keep "${target}" 2>&1)" || rc=1
+    # Somebody committed between our last look and the reset: put that commit back, the next round takes it along
+    if (( rc == 0 )) && [[ "$(git rev-parse -q --verify ORIG_HEAD)" != "${before}" ]]; then
+      git reset -q --keep ORIG_HEAD
+      RUN_OUTPUT="error: a new commit appeared meanwhile"
+      rc=1
+    fi
+  fi
+  end_history_change
+  (( rc == 0 )) && update_submodules "${before}"
+  return "${rc}"
+}
+
+# Follow new submodule commits, or the old ones look like a local change and get committed again
+update_submodules() {
+  local meta path old_sha
+  [[ -f .gitmodules ]] || return 0
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    [[ "${meta}" == :160000\ 160000\ * ]] || continue
+    old_sha="$(git rev-parse -q --verify "$1:${path}")"
+    # Only where the submodule was just what the old commit said
+    [[ -e "${path}/.git" && "$(git -C "${path}" rev-parse HEAD 2>/dev/null)" == "${old_sha}" ]] || continue
+    net_git "${PUSH_TIMEOUT}" submodule update --recursive -- "${path}" \
+      || log "▲ Submodule '${path}' could not be updated: $(push_error_summary "${RUN_OUTPUT}")"
+  done < <(git diff --raw --no-renames --ignore-submodules=none -z "$1" HEAD --)
+}
+
+# git_operation <rebase|merge> <branch> <git arguments...>: the ordinary command, for git versions that can't do it in
+# memory. Undone completely when it fails.
+git_operation() {
+  local kind="$1" branch="$2" rc=0 rescued
+  shift 2
+  CONFLICT_FILES=""
+  begin_history_change "${kind}" "${branch}"
+  RUN_OUTPUT="$(LANGUAGE=en git "$@" 2>&1)" || rc=1
+  if (( rc )) && merge_or_rebase_open; then
+    CONFLICT_FILES="$(git -c core.quotePath=false diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ')"
+    # Changed but not in conflict: saved by an editor meanwhile
+    if [[ -n "$(comm -13 <(git diff --name-only --diff-filter=U 2>/dev/null | sort -u) <(git diff --name-only 2>/dev/null | sort -u))" ]] \
+      && rescued="$(rescue_worktree)"; then
+      log "▲ Files were saved during a ${kind} that had to be undone; a copy is in ${rescued} (see: git show --stat ${rescued})."
+    fi
+    git "${kind}" --abort > /dev/null 2>&1 || true
+  fi
+  # Still in progress: leave the marker for recover_interrupted_sync
+  merge_or_rebase_open || end_history_change
+  return "${rc}"
+}
+
+# 0 = a git process works in this repository, or we can't tell
+git_is_running_here() {
+  local dir exe
+  if [[ -e /proc/self/cwd ]]; then
+    for dir in /proc/[0-9]*; do
+      exe="$(readlink "${dir}/exe" 2>/dev/null)" || continue
+      [[ "${exe##*/}" == git || "${exe##*/}" == git-* ]] || continue
+      [[ "$(readlink "${dir}/cwd" 2>/dev/null)/" == "${REPO_ROOT}/"* ]] && return 0
+    done
+    return 1
+  fi
+  ps -A -o args= 2>/dev/null | grep -qE '^([^ ]*/)?git .*(rebase|merge|reset|checkout|commit)'
+}
+
+# A daemon killed in the middle of its own merge or rebase leaves the repository on a detached HEAD. Undo exactly that
+# operation (which also brings back a rebase's autostash). 1 = it is still running, or can't be undone.
+recover_interrupted_sync() {
+  local kind epoch head branch pid in_progress="" rescued lock out dir
+  [[ -f "${MERGE_MARKER_FILE}" ]] || return 0
+  IFS='|' read -r kind epoch head branch pid < "${MERGE_MARKER_FILE}"
+  [[ "${epoch}" =~ ^[0-9]+$ ]] || epoch=0
+  if [[ -n "${pid}" && "${pid}" != "$$" ]] && kill -0 "${pid}" 2>/dev/null && (( $(date +%s) - epoch < 3600 )); then
+    return 1
+  fi
+  git_is_running_here && return 1
+
+  # Locks our dead git left behind
+  for lock in index.lock HEAD.lock "refs/heads/${branch:-HEAD}.lock"; do
+    if [[ -e "${GIT_DIR}/${lock}" ]] && (( $(file_mtime_epoch "${GIT_DIR}/${lock}") + 1 >= epoch )); then
+      rm -f "${GIT_DIR:?}/${lock:?}"
+    fi
+  done
+  # Is it that same operation? A person may have started one of their own since.
+  for dir in rebase-merge rebase-apply; do
+    [[ -d "${GIT_DIR}/${dir}" && "$(cat "${GIT_DIR}/${dir}/orig-head" 2>/dev/null)" == "${head}" ]] && in_progress="rebase"
+  done
+  if [[ "${kind}" == "merge" && -e "${GIT_DIR}/MERGE_HEAD" && "$(git rev-parse HEAD 2>/dev/null)" == "${head}" ]]; then
+    in_progress="merge"
+  fi
+  if [[ -z "${in_progress}" ]]; then
+    end_history_change
+    return 0
+  fi
+
+  if rescued="$(rescue_worktree)"; then
+    log "▲ Edited files were copied to ${rescued} before cleaning up (see: git show --stat ${rescued})."
+  fi
+  if out="$(git "${in_progress}" --abort 2>&1)" && on_branch "${branch}"; then
+    log "✓ Undid a ${in_progress} that was interrupted (crash or power cut); back on '${branch}'."
+    end_history_change
+    return 0
+  fi
+  if [[ "${LAST_BLOCKED}" != "recover" ]]; then
+    LAST_BLOCKED="recover"
+    log "✕ Could not undo an interrupted ${in_progress}: ${out}"
+    trigger_failure_alert "INTERRUPTED SYNC" "An interrupted ${in_progress} could not be undone. Run: git ${in_progress} --abort" "${out}"
+  fi
+  return 1
+}
+
+# safe_bidirectional_sync <remote> <branch> [force]: brings in what the remote has. Never loses local work, never
+# leaves an operation half done, never changes a commit that is on any remote.
+#   0 = up to date, pulled, or not due yet
+#   1 = blocked: a person has to act (conflict, a local file in the way, ...). PULL_BLOCKED is 1; nothing may be pushed.
+#   3 = could not check: offline, fetch failed, git busy, branch switched meanwhile
 safe_bidirectional_sync() {
-  [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] || return 0
-  local remote="$1" branch="$2" force_now="${3:-0}"
-  local now
+  if [[ "${BIDIRECTIONAL_SYNC}" != "true" ]]; then
+    pull_is_clear
+    return 0
+  fi
+  local remote="$1" branch="${2#heads/}" force_now="${3:-0}" now
   now="$(date +%s)"
   if (( ! force_now )) && (( now - LAST_BI_SYNC_TS < PULL_INTERVAL )); then
-    return 0
+    return "${PULL_BLOCKED}"
   fi
   LAST_BI_SYNC_TS="${now}"
 
-  repo_busy >/dev/null && return 0
-  git rev-parse --verify HEAD >/dev/null 2>&1 || return 0
+  recover_interrupted_sync || return 3
+  repo_busy > /dev/null && return 3
+  git rev-parse -q --verify HEAD > /dev/null 2>&1 || return 0
+  on_branch "${branch}" || return 3
 
-  # Fetch from origin (or primary remote if single-URL)
-  local fetch_remote="origin"
-  if ! git remote | grep -qx "origin"; then
-    fetch_remote="${remote}"
+  local fetch_remote tracking seen_ref old seen rc=0
+  fetch_remote="$(get_fetch_remote "${remote}")"
+  if [[ -z "${fetch_remote}" ]] || ! git remote get-url -- "${fetch_remote}" > /dev/null 2>&1; then
+    pull_is_clear
+    return 0
   fi
-  git remote get-url "${fetch_remote}" >/dev/null 2>&1 || return 0
+  tracking="refs/remotes/${fetch_remote}/${branch}"
+  # The last remote state we took in. Our own note, because anybody's 'git fetch' moves the tracking ref.
+  seen_ref="refs/syncalibur/upstream/${fetch_remote}/${branch}"
+  old="$(git rev-parse -q --verify "${tracking}" 2>/dev/null || true)"
+  seen="$(git rev-parse -q --verify "${seen_ref}" 2>/dev/null || true)"
 
-  # Network Offline Shield: probe before blocking fetch
-  check_network_liveness "${fetch_remote}" || return 0
+  fetch_branch "${fetch_remote}" "${branch}" || rc=$?
+  if (( rc == 2 )); then
+    pull_is_clear
+    return 0
+  elif (( rc )); then
+    # Come back soon after an outage instead of waiting a whole interval
+    (( PULL_INTERVAL > 20 )) && LAST_BI_SYNC_TS=$(( now - PULL_INTERVAL + 20 ))
+    return 3
+  fi
 
-  run_with_timeout 25 git fetch -q "${fetch_remote}" "${branch}" 2>/dev/null || return 0
-  local upstream="refs/remotes/${fetch_remote}/${branch}"
-  git rev-parse --verify "${upstream}" >/dev/null 2>&1 || return 0
+  local upstream name="${fetch_remote}/${branch}" rewritten=0 behind url
+  upstream="$(git rev-parse -q --verify "${tracking}")" || return 3
+  # Another URL is another repository: that it lacks commits does not mean somebody removed them
+  url="$(probe_state_file "$(git remote get-url -- "${fetch_remote}")")"
+  if [[ "$(git config --get "syncalibur.${fetch_remote}.seenurl")" != "${url##*/}" ]]; then
+    old="" seen=""
+    git update-ref -d "${seen_ref}" 2>/dev/null
+    git config "syncalibur.${fetch_remote}.seenurl" "${url##*/}" 2>/dev/null
+  fi
+  if [[ -n "${old}" ]] && ! git merge-base --is-ancestor "${old}" "${upstream}"; then
+    rewritten=1
+  elif [[ -n "${seen}" ]] && ! git merge-base --is-ancestor "${seen}" "${upstream}"; then
+    old="${seen}"
+    rewritten=1
+  fi
+  if (( rewritten )); then
+    if [[ "$(git merge-base "${old}" HEAD)" == "$(git merge-base "${old}" "${upstream}")" ]]; then
+      # We don't have the removed commits (or it was rewritten from here)
+      rewritten=0
+    elif git merge-base --is-ancestor "${upstream}" HEAD && ! git merge-base --is-ancestor "${upstream}" "${old}"; then
+      # Somebody merged the old and the new history here on purpose
+      rewritten=0
+    fi
+  fi
 
-  local behind ahead
   behind="$(git rev-list --count "HEAD..${upstream}" 2>/dev/null || echo 0)"
-  ahead="$(git rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)"
+  if (( behind == 0 && ! rewritten )); then
+    git update-ref "${seen_ref}" "${upstream}" 2>/dev/null
+    pull_is_clear
+    return 0
+  fi
 
-  (( behind == 0 )) && return 0
-
-  # Ensure any local uncommitted changes are committed cleanly before fast-forward or rebase
+  # Commit local edits first. What stays uncommitted (held back files, a failing hook) is protected below.
   if has_changes_in_scope; then
     wait_for_quiet
-    local commit_rc=0
-    commit_changes || commit_rc=$?
-    (( commit_rc == 1 )) && return 1
-    ahead="$(git rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)"
+    if ! on_branch "${branch}" || repo_busy > /dev/null; then return 3; fi
+    commit_changes || true
   fi
+  if ! on_branch "${branch}" || repo_busy > /dev/null; then return 3; fi
 
-  # Held-back files (quarantined, blocked) are still dirty here; Git cannot pull over one the remote changed too
-  local held_overlap
-  held_overlap="$(comm -12 \
-    <(git diff --no-renames --name-only "HEAD...${upstream}" 2>/dev/null | sort) \
-    <({ git diff --no-renames --name-only HEAD; git ls-files --others --exclude-standard; } 2>/dev/null | sort) | tr '\n' ' ')"
-  if [[ -n "${held_overlap}" ]]; then
-    local held_msg="Held-back file(s) also changed on '${fetch_remote}/${branch}': ${held_overlap% }"
-    if ! grep -qsF -- "${held_msg}" "${FAIL_REPORT_FILE}"; then
-      log "▲ ${held_msg}; pull paused until they are committed, moved or ignored."
-      record_push_state "BLOCKED_CONFLICT" "${held_msg}" "${REPO_ROOT}"
-      trigger_failure_alert "BIDIRECTIONAL SYNC (HELD FILE)" "${held_msg}" "Merge conflict: commit, move or ignore these files, then sync again." "${remote}" "${branch}"
+  if ! git merge-base HEAD "${upstream}" > /dev/null 2>&1; then
+    block_pull "FAILED" "GIT PULL (${name})" "'${name}' and the local branch have no common history" \
+      "Is this the right remote? Was its history rewritten from the start? Nothing is pulled or pushed until this is settled by hand." "${remote}" "${branch}"
+    rc=1
+  elif (( rewritten )); then
+    take_rewritten_upstream "${old}" "${upstream}" "${name}" "${remote}" "${branch}" || rc=$?
+  else
+    take_upstream "${upstream}" "${name}" "${remote}" "${branch}" || rc=$?
+  fi
+  (( rc )) && return "${rc}"
+  git update-ref "${seen_ref}" "${upstream}" 2>/dev/null
+  pull_is_clear
+  # With commits left to push, the push decides whether an earlier problem is over
+  if (( $(unpushed_count "${remote}" "${branch}") == 0 )); then clear_sync_failure; fi
+  return 0
+}
+
+block_paths_in_the_way() {
+  block_pull "BLOCKED_CONFLICT" "BIDIRECTIONAL SYNC (LOCAL FILE)" \
+    "Pull from '$1' would overwrite local file(s): ${PATHS_IN_THE_WAY}" \
+    "These files are edited but not committed, or not tracked by git, and '$1' has its own version. Commit, move or rename them; the next sync then continues." "$2" "$3"
+}
+
+block_conflict() {
+  local files="${1% }"
+  block_pull "BLOCKED_CONFLICT" "BIDIRECTIONAL SYNC (CONFLICT)" "Merge conflict with '$2' in: ${files// /, }" "$5" "$3" "$4"
+}
+
+# take_upstream <commit> <name> <remote> <branch>
+take_upstream() {
+  local upstream="$1" name="$2" remote="$3" branch="$4" ahead behind rc=0 merged="" details="" target="" how="" keep_ids=0
+  behind="$(git rev-list --count "HEAD..${upstream}")"
+  ahead="$(git rev-list --count "${upstream}..HEAD")"
+
+  if (( ahead == 0 )); then
+    if paths_in_the_way "${upstream}"; then
+      block_paths_in_the_way "${name}" "${remote}" "${branch}"
+      return 1
     fi
+    log "↙ Bidirectional Sync: Remote '${name}' has ${behind} new commit(s). Fast-forwarding..."
+    if move_branch_to "${upstream}" "${branch}"; then
+      log "✓ Fast-forward pull succeeded (HEAD @ $(git rev-parse --short HEAD))."
+      return 0
+    fi
+    block_pull "FAILED" "GIT PULL (${name})" "Cannot pull '${name}': $(push_error_summary "${RUN_OUTPUT}")" "${RUN_OUTPUT}" "${remote}" "${branch}"
     return 1
   fi
 
-  if (( behind > 0 && ahead == 0 )); then
-    log "↙ Bidirectional Sync: Remote '${fetch_remote}/${branch}' has ${behind} new commit(s). Fast-forwarding..."
-    local ff_out
-    if ff_out="$(git merge --ff-only "${upstream}" 2>&1)"; then
-      printf '%s\n' "${ff_out}" >> "${LOG_FILE}"
-      log "✓ Fast-forward pull succeeded (HEAD @ $(git rev-parse --short HEAD))."
-      clear_sync_failure
-      return 0
-    fi
-  fi
-
-  if (( behind > 0 && ahead > 0 )); then
-    # In-Memory Merge Clash Shield: evaluate rebase feasibility in-memory before touching disk/index
-    local merge_tree_err=""
-    if merge_tree_err="$(git merge-tree --write-tree HEAD "${upstream}" 2>&1)"; then
-      : # In-memory rebase is mathematically clean! Proceed with confidence
-    else
-      local clash_summary="Merge conflict detected in-memory with '${fetch_remote}/${branch}'"
-      log "⛨ [CLASH SHIELD] ${clash_summary}; aborting rebase before disk or working tree touch."
-      record_push_state "BLOCKED_CONFLICT" "${clash_summary}" "${REPO_ROOT}"
-      trigger_failure_alert "BIDIRECTIONAL SYNC (CONFLICT)" "${clash_summary}" "${merge_tree_err}" "${remote}" "${branch}"
-      return 1
-    fi
-
-    log "⇄ Bidirectional Sync: Divergent history (${ahead} local, ${behind} remote). In-memory conflict check passed. Rebasing cleanly..."
-    local rb_out
-    if rb_out="$(git rebase --autostash "${upstream}" 2>&1)"; then
-      printf '%s\n' "${rb_out}" >> "${LOG_FILE}"
-      log "✓ Rebase succeeded! Replayed ${ahead} local commit(s) onto '${fetch_remote}/${branch}'."
-      clear_sync_failure
-      return 0
-    else
-      printf '%s\n' "${rb_out}" >> "${LOG_FILE}"
-      local conflict_files
-      conflict_files="$(git diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ' || true)"
-      git rebase --abort >/dev/null 2>&1 || true
-      local err_msg="Merge conflict during auto-rebase (${conflict_files:-conflicting changes}); cleanly aborted rebase to protect working tree"
-      log "✕ ${err_msg}."
-      trigger_failure_alert "BIDIRECTIONAL SYNC (CONFLICT)" "${err_msg}" "${rb_out}" "${remote}" "${branch}"
+  # Do the end results merge? Computed without touching a file. Only 1 means conflict; git before 2.38 can't do this.
+  merged="$(git -c core.quotePath=false merge-tree --write-tree --name-only HEAD "${upstream}" 2>&1)" || rc=$?
+  if (( rc == 1 )); then
+    block_conflict "$(sed -n '2,/^$/p' <<< "${merged}" | sed '/^$/d' | tr '\n' ' ')" "${name}" "${remote}" "${branch}" "${merged#*$'\n'}"
+    return 1
+  elif (( rc )); then
+    merged=""
+  else
+    merged="${merged%%$'\n'*}"
+    if paths_in_the_way "${merged}"; then
+      block_paths_in_the_way "${name}" "${remote}" "${branch}"
       return 1
     fi
   fi
-  return 0
+
+  log "⇄ Bidirectional Sync: Divergent history (${ahead} local, ${behind} remote)."
+  # A rebase drops what a local merge commit resolved, and published commits must keep their ids
+  if has_merges "^${upstream}" || range_is_published "${upstream}"; then keep_ids=1; fi
+  if (( ! keep_ids )); then
+    rc=0
+    replay_commits "${upstream}" "${upstream}" || rc=$?
+    if (( rc == 0 )); then
+      target="${REPLAY_TIP}"
+      how="✓ Rebase succeeded! Replayed ${ahead} local commit(s) onto '${name}'."
+    elif (( rc == 2 )) && tracked_files_clean && ! paths_in_the_way "${upstream}" "${upstream}..HEAD"; then
+      if git_operation rebase "${branch}" rebase --no-autostash "${upstream}"; then
+        log "✓ Rebase succeeded! Replayed ${ahead} local commit(s) onto '${name}'."
+        return 0
+      fi
+      details="${RUN_OUTPUT}"
+    fi
+  fi
+
+  if [[ -z "${target}" && -n "${merged}" ]]; then
+    details="$(commit_tree "${merged}" -p HEAD -p "${upstream}" -m "Merge remote-tracking branch '${name}'" 2>&1)"
+    target="${details##*$'\n'}"
+    if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
+      block_pull "FAILED" "GIT PULL (${name})" "Cannot merge '${name}': $(push_error_summary "${details}")" "${details}" "${remote}" "${branch}"
+      return 1
+    fi
+    how="✓ Merged '${name}' (${ahead} local, ${behind} remote commit(s))."
+  fi
+  if [[ -n "${target}" ]]; then
+    on_branch "${branch}" || return 3
+    if paths_in_the_way "${target}"; then
+      block_paths_in_the_way "${name}" "${remote}" "${branch}"
+      return 1
+    fi
+    if move_branch_to "${target}" "${branch}"; then
+      log "${how}"
+      return 0
+    fi
+    # Usually a file that was saved just now; the next round commits it
+    log "▲ Could not take in '${name}' this time: $(push_error_summary "${RUN_OUTPUT}")"
+    return 3
+  fi
+
+  # Old git
+  if paths_in_the_way "${upstream}"; then
+    block_paths_in_the_way "${name}" "${remote}" "${branch}"
+    return 1
+  fi
+  if git_operation merge "${branch}" merge --no-edit --no-ff "${upstream}"; then
+    log "✓ Merged '${name}' (${ahead} local, ${behind} remote commit(s))."
+    return 0
+  fi
+  if [[ -n "${CONFLICT_FILES}" ]]; then
+    block_conflict "${CONFLICT_FILES}" "${name}" "${remote}" "${branch}" "${RUN_OUTPUT}"
+  else
+    block_pull "FAILED" "GIT PULL (${name})" "Cannot merge '${name}': $(push_error_summary "${RUN_OUTPUT}")" "${RUN_OUTPUT}"$'\n'"${details}" "${remote}" "${branch}"
+  fi
+  return 1
+}
+
+# take_rewritten_upstream <old tip> <new tip> <name> <remote> <branch>
+# Commits were removed or replaced on the remote (force-push). Follow it: pushing the old ones back would undo what may
+# be the removal of a leaked secret.
+take_rewritten_upstream() {
+  local old="$1" new="$2" name="$3" remote="$4" branch="$5" own target rc=0 backup
+  own="$(git rev-list --count HEAD "^${old}" "^${new}")"
+  target="${new}"
+  backup="refs/syncalibur/before-rewrite/$(date +%s)"
+  if (( own > 0 )); then
+    if has_merges "^${old}" "^${new}"; then rc=1; else replay_commits "${new}" "${old}" || rc=$?; fi
+    target="${REPLAY_TIP:-}"
+    if (( rc == 2 )) && tracked_files_clean && ! paths_in_the_way "${new}" "${old}..HEAD"; then
+      git update-ref "${backup}" HEAD
+      git_operation rebase "${branch}" rebase --no-autostash --onto "${new}" "${old}" && rc=0
+      target=""
+    fi
+    if (( rc )); then
+      block_pull "BLOCKED_CONFLICT" "HISTORY REWRITTEN (${name})" \
+        "History of '${name}' was rewritten and ${own} local commit(s) don't fit on the new one" \
+        "To move them by hand: git rebase --onto ${name} $(git rev-parse --short "${old}")" "${remote}" "${branch}"
+      return 1
+    fi
+  fi
+  if [[ -n "${target}" ]]; then
+    if paths_in_the_way "${target}"; then
+      block_paths_in_the_way "${name}" "${remote}" "${branch}"
+      return 1
+    fi
+    on_branch "${branch}" || return 3
+    git update-ref "${backup}" HEAD
+    if ! move_branch_to "${target}" "${branch}"; then
+      log "▲ Could not follow the rewritten '${name}' this time: $(push_error_summary "${RUN_OUTPUT}")"
+      return 3
+    fi
+  fi
+  log "⇄ History of '${name}' was rewritten on the remote; followed it and kept ${own} local commit(s). The state before is in ${backup}."
 }
 
 # ==============================================================================
@@ -2025,6 +2670,92 @@ cmd_pr() {
 
 LAST_SELF_CHECK_TS=0
 
+# What this daemon runs: script and engine file. Another daemon's self-update, install.sh or a manual pull changes it.
+installed_version_id() {
+  printf '%s|%s\n' "$(file_signature "${SCRIPT_PATH}")" "$(file_signature "${GO_ENGINE_BIN}")"
+}
+
+# Starts the daemon again with the script that is on disk now, in the same process (the supervisor stays the same)
+reload_daemon() {
+  stop_self_update
+  trap - EXIT INT TERM
+  cd / || true
+  exec -a syncalibur bash "${SCRIPT_PATH}" run
+}
+
+RUNNING_VERSION_ID=""
+LAST_VERSION_CHECK_TS=0
+reload_if_version_changed() {
+  local now id
+  now="$(date +%s)"
+  (( now - LAST_VERSION_CHECK_TS >= 10 )) || return 0
+  LAST_VERSION_CHECK_TS="${now}"
+  id="$(installed_version_id)"
+  [[ -n "${RUNNING_VERSION_ID}" ]] || RUNNING_VERSION_ID="${id}"
+  [[ "${id}" != "${RUNNING_VERSION_ID}" ]] || return 0
+  # Half an update (another daemon is at it) or somebody's unfinished edit: look again later
+  [[ ! -d "${SELF_REPO_ROOT:-/nonexistent}/.git/syncalibur.updating" ]] || return 0
+  bash -n "${SCRIPT_PATH}" 2>/dev/null || return 0
+  if [[ -n "${SELF_REPO_ROOT}" ]] && ! git -C "${SELF_REPO_ROOT}" diff --quiet HEAD -- "${SCRIPT_PATH}" 2>/dev/null; then
+    return 0
+  fi
+  log "⟳ Syncalibur was updated on this computer; hot-reloading daemon..."
+  reload_daemon
+}
+
+# build_engine <git tree-ish of the Syncalibur clone> <output file>: builds that version aside and tries it out
+build_engine() {
+  local src rc=0
+  src="$(mktemp -d "${TMPDIR:-/tmp}/syncalibur-build.XXXXXX")" || return 1
+  RUN_OUTPUT="could not unpack the new version"
+  if git -C "${SELF_REPO_ROOT}" archive "$1" 2>/dev/null | tar -x -C "${src}" 2>/dev/null && [[ -f "${src}/go.mod" ]]; then
+    # shellcheck disable=SC2016
+    run_captured 600 bash -c 'cd "$1" && exec go build -ldflags="-s -w" -o "$2" ./cmd/syncalibur-engine' _ "${src}" "$2" || rc=1
+    if (( rc == 0 )); then
+      run_captured 20 "$2" version || rc=1
+    fi
+  else
+    rc=1
+  fi
+  rm -rf "${src:?}"
+  (( rc == 0 )) || rm -f "$2"
+  return "${rc}"
+}
+
+install_engine() {
+  chmod +x "$1" 2>/dev/null || true
+  if ! mv -f "$1" "${GO_ENGINE_BIN}" 2>/dev/null; then
+    # Windows can't replace a running program, but it can rename it
+    mv -f "${GO_ENGINE_BIN}" "${GO_ENGINE_BIN}.old" 2>/dev/null
+    mv -f "$1" "${GO_ENGINE_BIN}" 2>/dev/null || { mv -f "${GO_ENGINE_BIN}.old" "${GO_ENGINE_BIN}" 2>/dev/null; return 1; }
+  fi
+  # ensure_go_engine compares it with the source file, which the update has just written
+  touch "${GO_ENGINE_BIN}" 2>/dev/null || true
+  ln -sf "$(basename "${GO_ENGINE_BIN}")" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null \
+    || cp -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || true
+}
+
+SELF_UPDATE_LOCK=""
+SELF_UPDATE_PID=""
+SELF_UPDATE_NOTE_FILE="${GIT_DIR}/syncalibur.update-problem"
+
+# self_update_problem <new version> <text> [details, raises an alert]: once per problem, restarts included
+self_update_problem() {
+  [[ "$(cat "${SELF_UPDATE_NOTE_FILE}" 2>/dev/null)" != "$1 $2" ]] || return 0
+  printf '%s\n' "$1 $2" 2>/dev/null > "${SELF_UPDATE_NOTE_FILE}"
+  log "▲ Self-Update: $2"
+  [[ -z "${3:-}" ]] || trigger_failure_alert "SELF-UPDATE (${SELF_REPO_ROOT})" "$2" "$3"
+}
+
+stop_self_update() {
+  [[ -n "${SELF_UPDATE_PID}" ]] || return 0
+  if kill -0 "${SELF_UPDATE_PID}" 2>/dev/null; then
+    kill_process_tree TERM "${SELF_UPDATE_PID}"
+    rmdir "${SELF_UPDATE_LOCK}" 2>/dev/null
+  fi
+  SELF_UPDATE_PID=""
+}
+
 sync_and_update_self_repo() {
   local now force_upd=0
   # Consume the trigger even when updates are off: a leftover file makes wait_for_fs_change spin
@@ -2032,56 +2763,92 @@ sync_and_update_self_repo() {
     rm -f "${UPD_TRIGGER_FILE}" 2>/dev/null || true
     force_upd=1
   fi
+  reload_if_version_changed
   [[ "${SELF_AUTO_UPDATE}" == "true" ]] || return 0
   [[ -n "${SELF_REPO_ROOT}" && -d "${SELF_REPO_ROOT}/.git" ]] || return 0
+  # Its own daemon pulls it like any other repository; the reload above does the rest
+  [[ "${SELF_REPO_ROOT}" != "${REPO_ROOT}" ]] || return 0
   now="$(date +%s)"
-
-  # External repo daemons never auto-commit Syncalibur's own repo to prevent thundering herd locks.
-  # Syncalibur is committed by its own dedicated daemon when watched.
   if (( ! force_upd )) && (( now - LAST_SELF_CHECK_TS < SELF_CHECK_INTERVAL )); then
     return 0
   fi
   LAST_SELF_CHECK_TS="${now}"
 
   local self_branch self_remote="origin"
-  self_branch="$(git -C "${SELF_REPO_ROOT}" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")"
+  self_branch="$(git -C "${SELF_REPO_ROOT}" symbolic-ref --quiet HEAD 2>/dev/null || echo "")"
+  self_branch="${self_branch#refs/heads/}"
   [[ -n "${self_branch}" ]] || return 0
-
   git -C "${SELF_REPO_ROOT}" remote get-url "${self_remote}" >/dev/null 2>&1 || return 0
-  run_with_timeout 30 git -C "${SELF_REPO_ROOT}" fetch -q "${self_remote}" "${self_branch}" 2>/dev/null || return 0
 
-
-  local local_sha remote_sha behind_cnt
-  local_sha="$(git -C "${SELF_REPO_ROOT}" rev-parse -q --verify HEAD 2>/dev/null || echo "")"
-  remote_sha="$(git -C "${SELF_REPO_ROOT}" rev-parse -q --verify "refs/remotes/${self_remote}/${self_branch}" 2>/dev/null || echo "")"
-  [[ -n "${local_sha}" && -n "${remote_sha}" && "${local_sha}" != "${remote_sha}" ]] || return 0
-
-  behind_cnt="$(git -C "${SELF_REPO_ROOT}" rev-list --count "HEAD..refs/remotes/${self_remote}/${self_branch}" 2>/dev/null || echo 0)"
-  (( behind_cnt > 0 )) || return 0
-
-  log "⇄ Self-Update: Detected ${behind_cnt} new upstream commit(s) in Syncalibur (${local_sha:0:7} -> ${remote_sha:0:7}). Pulling & rebuilding..."
-  local pull_out
-  if pull_out="$(run_with_timeout 60 git -C "${SELF_REPO_ROOT}" pull --rebase --autostash "${self_remote}" "${self_branch}" 2>&1)"; then
-    printf '%s\n' "${pull_out}" >> "${LOG_FILE}"
-    chmod +x "${SCRIPT_PATH}" 2>/dev/null || true
-    rm -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" "${LOGO_ANSI_FILE}" 2>/dev/null || true
-    ensure_go_engine || true
-    ensure_logo_ansi || true
-    clear_sync_failure
-    send_webhook_notification "summary" "⟳ Syncalibur Self-Updated (${local_sha:0:7} → ${remote_sha:0:7})" "Pulled ${behind_cnt} upstream commit(s), rebuilt Go engine, and hot-reloaded daemon." "${pull_out}"
-    log "✓ Self-Update: Syncalibur updated to ${remote_sha:0:7}; hot-reloading daemon in the background..."
-    trap - EXIT
-    if [[ -x "${GO_ENGINE_BIN}" ]]; then
-      exec "${GO_ENGINE_BIN}" daemon-exec "${SCRIPT_PATH}" run
-    else
-      exec /usr/bin/env bash "${SCRIPT_PATH}" run
-    fi
-  else
-    printf '%s\n' "${pull_out}" >> "${LOG_FILE}"
-    git -C "${SELF_REPO_ROOT}" rebase --abort >/dev/null 2>&1 || true
-    log "▲  Self-Update failed: $(push_error_summary "${pull_out}")"
-    trigger_failure_alert "SELF-UPDATE (${SELF_REPO_ROOT})" "Failed to pull latest Syncalibur update from ${self_remote}/${self_branch}" "${pull_out}"
+  # One daemon of a fleet does the work, the others reload when it is done
+  SELF_UPDATE_LOCK="${SELF_REPO_ROOT}/.git/syncalibur.updating"
+  if ! mkdir "${SELF_UPDATE_LOCK}" 2>/dev/null; then
+    (( now - $(file_mtime_epoch "${SELF_UPDATE_LOCK}") > 1800 )) || return 0
+    touch "${SELF_UPDATE_LOCK}" 2>/dev/null || return 0
   fi
+  # In the background: a build can take minutes. reload_if_version_changed notices the result.
+  (
+    RUN_ID="-update"
+    RUNNING_CHILD_PID=""
+    update_self_repo "${self_remote}" "${self_branch}" "${force_upd}"
+    rmdir "${SELF_UPDATE_LOCK}" 2>/dev/null
+  ) < /dev/null > /dev/null 2>&1 &
+  SELF_UPDATE_PID=$!
+}
+
+# update_self_repo <remote> <branch> <try again>: 0 = updated. The new engine is built and tried out before anything is replaced; when
+# that fails, the old script and the old engine stay.
+update_self_repo() {
+  local upstream="refs/remotes/$1/$2" name="$1/$2" local_sha remote_sha behind new_engine="" self_ssh out
+  self_ssh="$(ssh_command_for "${SELF_REPO_ROOT}")"
+  run_captured 60 env LANGUAGE=en ${self_ssh:+GIT_SSH_COMMAND="${self_ssh}"} \
+    git -C "${SELF_REPO_ROOT}" fetch -q -- "$1" "+refs/heads/$2:${upstream}" || return 1
+
+  local_sha="$(git -C "${SELF_REPO_ROOT}" rev-parse -q --verify HEAD 2>/dev/null || echo "")"
+  remote_sha="$(git -C "${SELF_REPO_ROOT}" rev-parse -q --verify "${upstream}" 2>/dev/null || echo "")"
+  [[ -n "${local_sha}" && -n "${remote_sha}" && "${local_sha}" != "${remote_sha}" ]] || return 1
+  behind="$(git -C "${SELF_REPO_ROOT}" rev-list --count "HEAD..${upstream}" 2>/dev/null || echo 0)"
+  (( behind > 0 )) || return 1
+  if ! git -C "${SELF_REPO_ROOT}" merge-base --is-ancestor HEAD "${upstream}"; then
+    self_update_problem "${remote_sha}" "'${SELF_REPO_ROOT}' has commits of its own, so it is not updated automatically. Merge '${name}' there yourself."
+    return 1
+  fi
+
+  if ! git -C "${SELF_REPO_ROOT}" diff --quiet HEAD "${upstream}" -- cmd go.mod go.sum 2>/dev/null; then
+    if command -v go >/dev/null 2>&1; then
+      # Don't build a version again that failed already
+      (( $3 )) || ! grep -qs "^${remote_sha} .*does not build" "${SELF_UPDATE_NOTE_FILE}" || return 1
+      new_engine="${GO_ENGINE_BIN}.new.$$"
+      mkdir -p "$(dirname "${GO_ENGINE_BIN}")" 2>/dev/null || true
+      log "⇄ Self-Update: ${behind} new commit(s) (${local_sha:0:7} -> ${remote_sha:0:7}). Building the new engine..."
+      if ! build_engine "${upstream}" "${new_engine}"; then
+        self_update_problem "${remote_sha}" "The engine of version ${remote_sha:0:7} does not build here; staying on ${local_sha:0:7}." "${RUN_OUTPUT}"
+        return 1
+      fi
+    elif [[ -x "${GO_ENGINE_BIN}" ]]; then
+      self_update_problem "${remote_sha}" "Version ${remote_sha:0:7} needs a new engine, and Go is not installed; staying on ${local_sha:0:7}." \
+        "Install Go (https://go.dev/dl), then the update runs by itself."
+      return 1
+    fi
+  fi
+
+  # Fast-forward only: it either happens completely or not at all
+  if ! out="$(LANGUAGE=en git -C "${SELF_REPO_ROOT}" merge --ff-only "${upstream}" 2>&1)"; then
+    [[ -z "${new_engine}" ]] || rm -f "${new_engine}"
+    self_update_problem "${remote_sha}" "Cannot update '${SELF_REPO_ROOT}' to ${remote_sha:0:7}: $(push_error_summary "${out}")" "${out}"
+    return 1
+  fi
+  chmod +x "${SCRIPT_PATH}" 2>/dev/null || true
+  if [[ -n "${new_engine}" ]] && ! install_engine "${new_engine}"; then
+    log "▲ Self-Update: could not replace '${GO_ENGINE_BIN}'; it is rebuilt on the next start."
+    rm -f "${new_engine}"
+  fi
+  rm -f "${LOGO_ANSI_FILE}" "${SELF_UPDATE_NOTE_FILE}" 2>/dev/null || true
+  ensure_logo_ansi || true
+  log "✓ Self-Update: Syncalibur updated to ${remote_sha:0:7}."
+  [[ "$(sed -n '2p' "${FAIL_REPORT_FILE}" 2>/dev/null)" == "SELF-UPDATE"* ]] && clear_sync_failure
+  send_webhook_notification "summary" "⟳ Syncalibur Self-Updated (${local_sha:0:7} → ${remote_sha:0:7})" "Pulled ${behind} upstream commit(s) and reloaded the daemon." "${out}"
+  return 0
 }
 
 # ==============================================================================
@@ -2096,41 +2863,57 @@ nap() {
   NAP_PID=""
 }
 
+WATCHER_ERRORS=0
+# watcher_failed <exit code> <error output>: a watcher that can't watch must not look like "nothing changed"
+watcher_failed() {
+  WATCHER_ERRORS=$(( WATCHER_ERRORS + 1 ))
+  if grep -qiE 'max_user_watches|upper limit|No space left|too many open files' <<< "$2"; then
+    WATCHER_ERRORS=3
+    log "▲ Too many folders to watch; checking every ${POLL_INTERVAL}s instead. To fix: sudo sysctl fs.inotify.max_user_watches=524288"
+  elif (( WATCHER_ERRORS >= 3 )); then
+    log "▲ ${FS_WATCHER} does not work here (exit code $1: $(head -n 1 <<< "$2")); checking every ${POLL_INTERVAL}s instead."
+  fi
+  if (( WATCHER_ERRORS >= 3 )); then
+    FS_WATCHER="polling"
+  fi
+  nap "${POLL_INTERVAL}"
+}
+
+# wait_for_fs_change [seconds]: 0 = look at the files, 1 = the time passed without an event. Events only make things
+# faster: what the watcher misses is found by the daemon's own regular check.
 wait_for_fs_change() {
-  local timeout="${1:-${POLL_INTERVAL}}"
+  local timeout="${1:-${POLL_INTERVAL}}" rc=0 err_file="${GIT_DIR}/syncalibur.watch.$$" err ignored root
   [[ -f "${SYNC_TRIGGER_FILE}" || -f "${UPD_TRIGGER_FILE}" ]] && return 0
+  # Below the watched folder only: the repository itself may live in a folder with one of these names
+  ignored='/(.*/)?((\.git|node_modules)(/|$)|\.#|4913$|\.DS_Store$|[^/]*(~|\.sw[a-z])$)'
 
   case "${FS_WATCHER}" in
     inotifywait)
-      local rc=0
-      run_with_timeout "$(( timeout + 2 ))" inotifywait \
-        -r -q -t "${timeout}" \
-        -e modify,close_write,move,create,delete \
-        --exclude '(/\.git(/|$)|/\.git/.*|/node_modules(/|$)|/vendor(/|$)|/target(/|$)|/\.venv(/|$)|/\.terraform(/|$)|/dist(/|$)|/build(/|$)|\.swp$|\.tmp$|4913$|~|\.DS_Store$)' \
-        "${WATCH_PATH}" >/dev/null 2>&1 || rc=$?
-      if (( rc == 0 )); then
-        return 0
-      elif (( rc != 1 && rc != 2 && rc != 124 )); then
-        # System error (e.g. ENOSPC / too many watches); back off to prevent 100% CPU busy-spin
-        nap 2
-      fi
-      return 1
+      # Relative to the repository, the current folder: the exclude pattern sees the path as given
+      root="."
+      [[ "${SCOPE}" == "." ]] || root="./${SCOPE}"
+      run_with_timeout "$(( timeout + 10 ))" inotifywait -r -q -t "${timeout}" \
+        -e modify,close_write,move,create,delete,attrib --exclude "^\.${ignored}" -- "${root}" > /dev/null 2> "${err_file}" || rc=$?
+      # 2 = no event in time, 1 = error
+      (( rc == 2 )) && rc=124
       ;;
     fswatch)
-      if run_with_timeout "${timeout}" fswatch \
-        -1 -t "${timeout}" \
-        -e '/\.git(/|$)' -e '/node_modules(/|$)' -e '/vendor(/|$)' -e '/target(/|$)' -e '/\.venv(/|$)' -e '/\.terraform(/|$)' -e '\.swp$' -e '\.tmp$' -e '\.DS_Store$' \
-        "${WATCH_PATH}" >/dev/null 2>&1; then
-        return 0
-      fi
-      return 1
+      root="$(printf '%s' "${WATCH_PATH}" | sed 's/[][\.*^$()+?{}|]/\\&/g')"
+      run_with_timeout "${timeout}" fswatch -1 -r -E -e "^${root}${ignored}" "${WATCH_PATH}" > /dev/null 2> "${err_file}" || rc=$?
       ;;
-
     *)
       nap "${timeout}"
       return 0
       ;;
   esac
+  err="$(cat "${err_file}" 2>/dev/null)"
+  rm -f "${err_file}" 2>/dev/null || true
+  case "${rc}" in
+    0) WATCHER_ERRORS=0; return 0 ;;
+    124) WATCHER_ERRORS=0; return 1 ;;
+  esac
+  watcher_failed "${rc}" "${err}"
+  return 0
 }
 
 # ==============================================================================
@@ -2140,7 +2923,8 @@ wait_for_fs_change() {
 log() {
   local line
   line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
-  printf '%s\n' "${line}" >> "${LOG_FILE}"
+  # stderr first: the folder may be gone
+  printf '%s\n' "${line}" 2>/dev/null >> "${LOG_FILE}"
   if [[ "${SYNCALIBUR_BACKGROUND:-0}" != "1" ]]; then
     if [[ -t 1 ]]; then
       format_log_line "${line}"
@@ -3344,8 +4128,15 @@ commit_index() {
   return 1
 }
 
+
 push_error_summary() {
-  local line summary="" count=0
+  local line summary="" count=0 submodule
+  submodule="$(sed -n '/not be found on any remote/,/^$/{/^  /{s/^  *//;p;q;};}' <<< "$1")"
+  [[ -n "${submodule}" ]] || submodule="$(sed -n "s/.*[Uu]nable to push submodule '\(.*\)'.*/\1/p" <<< "$1" | head -n 1)"
+  if [[ -n "${submodule}" ]]; then
+    echo "submodule '${submodule}' has commits that are not on its own remote; check out a branch there and push it first"
+    return 0
+  fi
   while IFS= read -r line; do
     line="${line#remote:}"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -3358,132 +4149,267 @@ push_error_summary() {
     fi
     count=$(( count + 1 ))
     (( count >= 3 )) && break
-  done < <(grep -iE 'rejected|error|fatal|denied|exceed|too large|LFS|could not|not found' <<< "$1")
+  done < <(grep -iE 'rejected|error|fatal|denied|exceed|too large|LFS|could not|cannot|not found' <<< "$1")
+  if [[ -z "${summary}" ]]; then
+    summary="$(sed '/^[[:space:]]*$/d' <<< "$1" | tail -n 1)"
+  fi
   echo "${summary:-unknown error, see ${LOG_FILE}}"
 }
 
-push_changes() {
-  local remote="$1" branch="$2" output rc targets_desc err_summary last_commit_msg
-  if [[ -z "$(get_push_urls "${remote}")" ]]; then
-    auto_create_or_bind_remote "" "" || true
-    remote="$(get_remote)"
-  fi
+PUSH_LIMIT=""
+NO_REMOTE_TOLD=0
 
-  # Check network connectivity before push attempt (Offline Shield)
-  if ! check_network_liveness "${remote}"; then
-    touch "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-    local unp_cnt=0
-    unp_cnt="$(unpushed_count "${remote}" "${branch}")"
-    log "☁ Offline Shield: Connection to '${remote}' unavailable. ${unp_cnt} commit(s) queued locally (will auto-flush on reconnect)."
+describe_url() {
+  local parsed slug
+  parsed="$(parse_remote_url "$1")"
+  slug="${parsed#*|}"
+  echo "${parsed%%|*}: ${slug%%|*}"
+}
+
+# Remembers per push URL what it has (only used when a remote has several)
+pushed_ref() {
+  local id
+  id="$(printf '%s' "$1" | git hash-object --stdin)"
+  echo "refs/syncalibur/pushed/${id:0:16}/$2"
+}
+
+# The push state after everything went out; files held back by a shield stay visible
+record_synced() {
+  record_push_state "IN_SYNC" "$1" "${REPO_ROOT}"
+  record_held_files || true
+}
+
+record_held_files() {
+  if [[ -n "${QUARANTINED[*]-}" ]]; then
+    record_push_state "BLOCKED_SHIELD" "${#QUARANTINED[@]} file(s) held back, the rest syncs" "${REPO_ROOT}"
+  elif [[ -n "${HELD[*]-}" ]]; then
+    record_push_state "BLOCKED_SYNTAX" "${#HELD[@]} file(s) held back, the rest syncs" "${REPO_ROOT}"
+  else
     return 1
   fi
+}
 
-  targets_desc="$(describe_push_targets_inline "${remote}")"
-  last_commit_msg="$(git log -1 --pretty=%s 2>/dev/null || echo "auto-sync")"
-  log "↗ Pushing '${branch}' -> ${targets_desc}..."
-  output="$(run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -u "${remote}" "${branch}" 2>&1)"
-  rc=$?
-  printf '%s\n' "${output}" >> "${LOG_FILE}"
+# push_to <remote or url> <branch>: one git push
+push_to() {
+  local limit="${PUSH_LIMIT:-${PUSH_TIMEOUT}}" rc=0
+  net_git "${limit}" push --recurse-submodules=on-demand -- "$1" "refs/heads/$2:refs/heads/$2" || rc=$?
+  printf '%s\n' "${RUN_OUTPUT}" 2>/dev/null >> "${LOG_FILE}"
   if (( rc == 0 )); then
-    if [[ -f "${OFFLINE_FLAG_FILE}" ]]; then
-      rm -f "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-      log "🌐 Network connectivity restored. Successfully flushed queued commits (${targets_desc})."
-    fi
-    clear_sync_failure
-    log "✓ Push succeeded (${targets_desc})."
-    send_webhook_notification "success" "✓ Syncalibur Push Succeeded ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Target: ${targets_desc} (${branch})"
+    network_result "$1" ok
+  elif (( rc == 124 )); then
+    PUSH_LIMIT="$(raise_limit "${limit}")"
+    log "▲ Push took longer than ${limit}s; the next try gets ${PUSH_LIMIT}s."
+  fi
+  return "${rc}"
+}
+
+# The branch is protected: push it under another name and open a pull request. The branch keeps its own upstream.
+push_as_pull_request() {
+  local remote="$1" branch="$2" pr_title="$3" pr_branch pr_body
+  pr_branch="sync/auto-$(date '+%Y%m%d-%H%M%S')"
+  pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${branch}" "${pr_branch}" "${pr_title}" "Protected Branch Auto-PR (\`GH006\`)")"
+  log "⇄ Branch '${branch}' is protected; pushing to '${pr_branch}' and opening templated Pull Request..."
+  net_git "${PUSH_LIMIT:-${PUSH_TIMEOUT}}" push --recurse-submodules=on-demand -- "${remote}" "refs/heads/${branch}:refs/heads/${pr_branch}" || return 1
+  if command -v gh > /dev/null 2>&1; then
+    run_captured 60 gh pr create --base "${branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" || true
+  elif command -v glab > /dev/null 2>&1; then
+    run_captured 60 glab mr create --target-branch "${branch}" --source-branch "${pr_branch}" --title "${pr_title}" --description "${pr_body}" --yes || true
+  fi
+  printf '%s\n' "${RUN_OUTPUT}" 2>/dev/null >> "${LOG_FILE}"
+  git update-ref "refs/syncalibur/pr/${branch}" "refs/heads/${branch}" 2>/dev/null || true
+  clear_sync_failure
+  log "✓ Opened templated Pull Request '${pr_branch}' -> '${branch}'."
+  send_webhook_notification "summary" "⇄ Auto-Opened Pull Request ($(basename "${REPO_ROOT}"))" "${pr_title} (${pr_branch} -> ${branch})" "${pr_body}"
+}
+
+# push_changes <remote> <branch>: pushes to every push URL of the remote and records the push state.
+#   0 = every target has the branch (or a pull request was opened)
+#   1 = failed or blocked, alert raised
+#   3 = offline, commits stay queued
+#   4 = there is no remote: commits stay local, which is not an error
+push_changes() {
+  local remote="$1" branch="${2#heads/}" url urls targets_desc last_commit_msg fetch_url="" sha rc
+  urls="$(get_push_urls "${remote}")"
+  if [[ -z "${urls}" ]]; then
+    auto_create_or_bind_remote "" "" || true
+    remote="$(get_remote)"
+    urls="$(get_push_urls "${remote}")"
+  fi
+  if [[ -z "${urls}" ]]; then
+    (( NO_REMOTE_TOLD )) || log "ℹ No remote to push to; commits stay on this computer. To add one: git remote add origin <url>"
+    NO_REMOTE_TOLD=1
+    rm -f "${PUSH_STATE_FILE}" 2>/dev/null || true
+    return 4
+  fi
+  NO_REMOTE_TOLD=0
+
+  if [[ "$(git rev-parse -q --verify "refs/syncalibur/pr/${branch}")" == "$(git rev-parse -q --verify "refs/heads/${branch}")" ]]; then
+    record_synced "waiting in a pull request"
     return 0
   fi
 
-  # If push failed due to protected branch rules (GH006 / required PR review), auto-push a branch and open a templated PR!
-  if grep -qiE 'GH006|protected branch|Required status check|At least 1 approving review' <<< "${output}"; then
-    local pr_branch="sync/auto-$(date '+%Y%m%d-%H%M%S')" pr_title pr_body
-    pr_title="${last_commit_msg}"
-    pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${branch}" "${pr_branch}" "${pr_title}" "Protected Branch Auto-PR (\`GH006\`)")"
-    log "⇄ Branch '${branch}' is protected; pushing to '${pr_branch}' and opening templated Pull Request..."
-    if run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -u origin "HEAD:refs/heads/${pr_branch}" >> "${LOG_FILE}" 2>&1; then
-      if command -v gh >/dev/null 2>&1; then
-        gh pr create --base "${branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" >> "${LOG_FILE}" 2>&1 || true
-      elif command -v glab >/dev/null 2>&1; then
-        glab mr create --target-branch "${branch}" --source-branch "${pr_branch}" --title "${pr_title}" --description "${pr_body}" --yes >> "${LOG_FILE}" 2>&1 || true
-      fi
-      clear_sync_failure
-      log "✓ Opened templated Pull Request '${pr_branch}' -> '${branch}'."
-      send_webhook_notification "summary" "⇄ Auto-Opened Pull Request ($(basename "${REPO_ROOT}"))" "${pr_title} (${pr_branch} -> ${branch})" "${pr_body}"
-      return 0
-    fi
+  # Look at the remote first: it decides who has to rebase, and it may have dropped commits that must not come back
+  if (( $(date +%s) - LAST_BI_SYNC_TS > 5 )); then
+    safe_bidirectional_sync "${remote}" "${branch}" 1 || true
   fi
-
-  # If push failed due to non-fast-forward and bidirectional sync is enabled, try safe rebase & retry push!
-  if [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] && grep -qiE 'fetch first|non-fast-forward' <<< "${output}"; then
-    if safe_bidirectional_sync "${remote}" "${branch}" 1; then
-      output="$(run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -u "${remote}" "${branch}" 2>&1)"
-      rc=$?
-      printf '%s\n' "${output}" >> "${LOG_FILE}"
-      if (( rc == 0 )); then
-        if [[ -f "${OFFLINE_FLAG_FILE}" ]]; then
-          rm -f "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-          log "🌐 Network connectivity restored. Successfully flushed queued commits (${targets_desc})."
-        fi
-        clear_sync_failure
-        log "✓ Push succeeded after automatic rebase (${targets_desc})."
-        send_webhook_notification "success" "✓ Syncalibur Push Succeeded ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Rebased & pushed to ${targets_desc} (${branch})"
-        return 0
-      fi
-    else
-      return 1
-    fi
-  fi
-
-  if [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && grep -qiE 'Repository not found|project you were looking for could not be found|does not appear to be a git repository' <<< "${output}"; then
-    local url parsed provider slug created_any=0
-    while IFS= read -r url; do
-      [[ -z "${url}" ]] && continue
-      parsed="$(parse_remote_url "${url}")"
-      provider="${parsed%%|*}"
-      slug="${parsed#*|}"
-      slug="${slug%%|*}"
-      if auto_create_or_bind_remote "${slug}" "${provider}"; then
-        created_any=1
-      fi
-    done < <(get_push_urls "${remote}")
-
-    if (( created_any )); then
-      output="$(run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -u "${remote}" "${branch}" 2>&1)"
-      rc=$?
-      printf '%s\n' "${output}" >> "${LOG_FILE}"
-      if (( rc == 0 )); then
-        if [[ -f "${OFFLINE_FLAG_FILE}" ]]; then
-          rm -f "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-          log "🌐 Network connectivity restored. Successfully flushed queued commits (${targets_desc})."
-        fi
-        clear_sync_failure
-        log "✓ Push succeeded after auto-creating remote repository (${targets_desc})."
-        send_webhook_notification "success" "✓ Syncalibur Created Remote & Pushed ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Target: ${targets_desc} (${branch})"
-        return 0
-      fi
-    fi
-  fi
-
-  if (( rc == 124 )); then
-    err_summary="Push timed out after ${PUSH_TIMEOUT}s (${targets_desc})"
-    log "▲  ${err_summary}."
-  else
-    err_summary="$(push_error_summary "${output}")"
-    log "▲  Push failed: ${err_summary}"
-  fi
-
-  # Offline Network Disconnection Check: do not spam alert popup windows if offline
-  if grep -qiE 'Could not resolve host|Connection refused|Operation timed out|Failed to connect|Network is unreachable|Connection reset by peer|Connection timed out|fatal: unable to access|ssh: connect to host' <<< "${output}"; then
-    touch "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-    local unp_cnt=0
-    unp_cnt="$(unpushed_count "${remote}" "${branch}")"
-    log "☁ Offline Shield: Network disconnection detected (${err_summary}). ${unp_cnt} commit(s) safely queued locally."
+  if (( PULL_BLOCKED )); then
+    log "▲ Not pushing: ${LAST_BLOCKED}."
     return 1
   fi
 
-  trigger_failure_alert "GIT PUSH (${remote}/${branch})" "${err_summary}" "${output}" "${remote}" "${branch}"
-  return 1
+  # The URL we pull from goes first. If it refuses because somebody was faster, no other one may get our version.
+  local -a dests=() rest=()
+  local by_url=0
+  fetch_url="$(git remote get-url -- "$(get_fetch_remote "${remote}")" 2>/dev/null || true)"
+  while IFS= read -r url; do
+    [[ -n "${url}" ]] || continue
+    if [[ "${url}" == "${fetch_url}" ]]; then dests+=("${url}"); else rest+=("${url}"); fi
+  done <<< "${urls}"
+  dests=(${dests[@]+"${dests[@]}"} ${rest[@]+"${rest[@]}"})
+  if (( ${#dests[@]} > 1 )); then by_url=1; else dests=("${remote}"); fi
+
+  targets_desc="$(describe_push_targets_inline "${remote}")"
+  last_commit_msg="$(git log -1 --no-show-signature --pretty=%s "refs/heads/${branch}" 2>/dev/null || echo "auto-sync")"
+
+  local dest first=1 name failed="" offline="" fail_output="" summary="" failed_count=0 announced=0
+  for dest in "${dests[@]}"; do
+    sha="$(git rev-parse -q --verify "refs/heads/${branch}")"
+    name="${targets_desc}"
+    if (( by_url )); then
+      name="$(describe_url "${dest}")"
+      if [[ "$(git rev-parse -q --verify "$(pushed_ref "${dest}" "${branch}")")" == "${sha}" ]]; then
+        first=0
+        continue
+      fi
+    fi
+    if ! check_network_liveness "${dest}"; then
+      offline="${offline:+${offline}, }${name}"
+      first=0
+      continue
+    fi
+    if (( ! announced )); then
+      announced=1
+      record_push_state "PUSHING" "${targets_desc}" "${REPO_ROOT}"
+    fi
+    log "↗ Pushing '${branch}' -> ${name}..."
+    rc=0
+    push_to "${dest}" "${branch}" || rc=$?
+
+    if (( rc && first )); then
+      if grep -qiE 'GH006|protected branch|Required status check|At least 1 approving review' <<< "${RUN_OUTPUT}"; then
+        if push_as_pull_request "$(get_fetch_remote "${remote}")" "${branch}" "${last_commit_msg}"; then
+          record_synced "Pull Request for '${branch}' opened"
+          return 0
+        fi
+      elif [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+        summary="${RUN_OUTPUT}"
+        if safe_bidirectional_sync "${remote}" "${branch}" 1; then
+          sha="$(git rev-parse -q --verify "refs/heads/${branch}")"
+          rc=0
+          push_to "${dest}" "${branch}" || rc=$?
+        elif (( PULL_BLOCKED )); then
+          return 1
+        else
+          RUN_OUTPUT="${summary}"
+        fi
+      elif [[ "${AUTO_CREATE_REMOTE}" == "true" ]] \
+        && grep -qiE 'Repository not found|project you were looking for could not be found|does not appear to be a git repository' <<< "${RUN_OUTPUT}"; then
+        summary="${RUN_OUTPUT}"
+        if create_missing_remotes "${remote}"; then
+          rc=0
+          push_to "${dest}" "${branch}" || rc=$?
+        else
+          RUN_OUTPUT="${summary}"
+        fi
+      fi
+    fi
+
+    if (( rc == 0 )); then
+      if (( by_url )); then
+        git update-ref "$(pushed_ref "${dest}" "${branch}")" "${sha}" 2>/dev/null || true
+      fi
+      note_pushed "${dest}" "${branch}" "${sha}" "${remote}" "${fetch_url}"
+    elif (( rc != 124 )) && is_offline_error "${RUN_OUTPUT}"; then
+      network_result "${dest}" offline
+      offline="${offline:+${offline}, }${name}"
+    else
+      if (( rc == 124 )); then
+        summary="the push takes too long"
+      elif (( by_url && ! first )) && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+        summary="it has commits that the others don't have"
+      else
+        summary="$(push_error_summary "${RUN_OUTPUT}")"
+      fi
+      failed="${failed:+${failed}; }${name}: ${summary}"
+      failed_count=$(( failed_count + 1 ))
+      fail_output="${fail_output:+${fail_output}$'\n'}${RUN_OUTPUT}"
+      # Refused by the one we pull from: wait until that is settled
+      if (( first && by_url )) && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+        break
+      fi
+    fi
+    first=0
+  done
+
+  if [[ -n "${failed}" ]]; then
+    if (( by_url )); then
+      summary="Push failed for ${failed_count} of ${#dests[@]} targets: ${failed}"
+    else
+      summary="Push failed: ${summary}"
+    fi
+    log "▲ ${summary}"
+    record_push_state "FAILED" "${summary//$'\n'/ }" "${REPO_ROOT}"
+    grep -qsF -- "${summary}" "${FAIL_REPORT_FILE}" \
+      || trigger_failure_alert "GIT PUSH (${remote}/${branch})" "${summary}" "${fail_output}" "${remote}" "${branch}"
+    return 1
+  fi
+
+  if [[ -n "${offline}" ]]; then
+    if (( by_url )) && [[ "${offline}" != "${targets_desc}" ]]; then
+      notice "☁ Not reachable: ${offline}. It gets the commits as soon as it is back."
+      record_push_state_once "OFFLINE" "not reachable: ${offline}"
+    else
+      went_offline "${remote}" "${branch}"
+    fi
+    return 3
+  fi
+
+  back_online
+  if (( by_url )); then
+    # Only now: unpushed_count looks at this ref, and it must not say 0 while one URL is behind
+    git update-ref "refs/remotes/${remote}/${branch}" "${sha}" 2>/dev/null || true
+  fi
+  if [[ -z "$(git config --get "branch.${branch}.remote")" ]]; then
+    git config "branch.${branch}.remote" "${remote}"
+    git config "branch.${branch}.merge" "refs/heads/${branch}"
+  fi
+  clear_sync_failure
+  record_synced "${targets_desc}"
+  log "✓ Push succeeded (${targets_desc})."
+  send_webhook_notification "success" "✓ Syncalibur Push Succeeded ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Target: ${targets_desc} (${branch})"
+  return 0
+}
+
+# note_pushed <remote or url> <branch> <commit> <remote> <fetch url>: after a push to the place we pull from, that is
+# also the last remote state we know
+note_pushed() {
+  local fetch_remote push_url="$1"
+  fetch_remote="$(get_fetch_remote "$4")"
+  [[ "$1" == "$4" ]] && push_url="$(get_push_urls "$4" | head -n 1)"
+  [[ "$1" == "${fetch_remote}" || "${push_url}" == "$5" ]] || return 0
+  git update-ref "refs/remotes/${fetch_remote}/$2" "$3" 2>/dev/null || true
+  git update-ref "refs/syncalibur/upstream/${fetch_remote}/$2" "$3" 2>/dev/null || true
+}
+
+create_missing_remotes() {
+  local url parsed slug created=1
+  while IFS= read -r url; do
+    [[ -n "${url}" ]] || continue
+    parsed="$(parse_remote_url "${url}")"
+    slug="${parsed#*|}"
+    auto_create_or_bind_remote "${slug%%|*}" "${parsed%%|*}" && created=0
+  done < <(get_push_urls "$1")
+  return "${created}"
 }
 
 # ==============================================================================
@@ -4883,6 +5809,106 @@ on_exit() {
   log "○ Syncalibur stopped."
 }
 
+# The daemon's TERM/INT trap: bash runs it at once, because everything slow is waited for with `wait`
+stop_daemon() {
+  stop_running_child
+  stop_self_update
+  rm -f "${GIT_DIR}/syncalibur.out.$$" "${GIT_DIR}/syncalibur.out.$$-update" "${GIT_DIR}/syncalibur.watch.$$" 2>/dev/null
+  exit 0
+}
+
+# Waits while the repository folder is gone; starts over when another one is in its place (restored backup, new clone).
+# This process still sits in the old folder, and git would go on working there.
+check_repo_in_place() {
+  local id=""
+  if [[ . -ef "${REPO_ROOT}" ]]; then
+    [[ -f "${DAEMON_ID_FILE}" ]] && IFS= read -r id < "${DAEMON_ID_FILE}"
+    [[ "${id}" == "${DAEMON_ID}" ]] && return 0
+  fi
+  if [[ -e "${REPO_ROOT}/.git" ]] && git -C "${REPO_ROOT}" rev-parse --absolute-git-dir > /dev/null 2>&1; then
+    log "⟳ The repository folder was replaced; starting over with the new one..."
+    reload_daemon
+  fi
+  if (( ! REPO_GONE )); then
+    REPO_GONE=1
+    # The log file went with the folder
+    echo "▲ '${REPO_ROOT}' is gone (moved, deleted or not mounted). Waiting for it..." >&2
+  fi
+  return 1
+}
+
+# sync_is_stalled <reason>: git is busy or no branch is checked out. Normal for a moment; after 10 minutes somebody
+# should know, because nothing is synced meanwhile.
+STALLED_SINCE=0
+STALL_ALERTED=0
+sync_is_stalled() {
+  local now
+  now="$(date +%s)"
+  notice "▲  $1; paused."
+  (( STALLED_SINCE > 0 )) || STALLED_SINCE="${now}"
+  if (( ! STALL_ALERTED && now - STALLED_SINCE >= ${SYNCALIBUR_STALL_ALERT_SECONDS:-600} )); then
+    STALL_ALERTED=1
+    record_push_state "PAUSED" "$1" "${REPO_ROOT}"
+    trigger_failure_alert "SYNC PAUSED" "Nothing is synced: $1" \
+      "This has lasted for $(( (now - STALLED_SINCE) / 60 )) minutes. Finish or cancel it (git status shows how), or check out a branch."
+  fi
+}
+
+sync_is_not_stalled() {
+  (( STALLED_SINCE > 0 )) && LAST_NOTICE=""
+  STALLED_SINCE=0
+  (( STALL_ALERTED )) || return 0
+  STALL_ALERTED=0
+  rm -f "${PUSH_STATE_FILE}" 2>/dev/null || true
+  [[ "$(sed -n '2p' "${FAIL_REPORT_FILE}" 2>/dev/null)" == "SYNC PAUSED" ]] && clear_sync_failure
+  return 0
+}
+
+# settle_push_state <unpushed commits>: removes a state whose reason is gone (pushed by hand, conflict resolved, ...)
+settle_push_state() {
+  local state=""
+  [[ -f "${PUSH_STATE_FILE}" ]] && IFS='|' read -r state _ < "${PUSH_STATE_FILE}"
+  case "${state}" in
+    BLOCKED_SHIELD | BLOCKED_SYNTAX) [[ -z "${QUARANTINED[*]-}${HELD[*]-}" ]] || return 0 ;;
+    FAILED | OFFLINE | PUSHING) (( $1 == 0 )) || return 0 ;;
+    BLOCKED_CONFLICT | PAUSED) ;;
+    *) return 0 ;;
+  esac
+  rm -f "${PUSH_STATE_FILE}" 2>/dev/null || true
+  record_held_files || true
+  if (( $1 == 0 )) && [[ -f "${FAIL_REPORT_FILE}" ]]; then
+    case "$(sed -n '2p' "${FAIL_REPORT_FILE}")" in
+      "GIT FETCH"* | "SELF-UPDATE"*) ;;
+      *) clear_sync_failure ;;
+    esac
+  fi
+}
+
+# commits_to_push <remote> <branch>: 0 = something has to go out. The number is in UNPUSHED.
+UNPUSHED=0
+commits_to_push() {
+  local urls url sha
+  UNPUSHED="$(unpushed_count "$1" "$2")"
+  sha="$(git rev-parse -q --verify "refs/heads/$2")" || return 1
+  if [[ "$(git rev-parse -q --verify "refs/syncalibur/pr/$2")" == "${sha}" ]]; then
+    # Waiting in a pull request
+    UNPUSHED=0
+    return 1
+  fi
+  (( UNPUSHED > 0 )) && return 0
+  urls="$(get_push_urls "$1")"
+  [[ "${urls}" == *$'\n'* ]] || return 1
+  # Several push URLs: is one of them behind?
+  while IFS= read -r url; do
+    [[ -n "${url}" ]] || continue
+    if ! git merge-base --is-ancestor "${sha}" "$(pushed_ref "${url}" "$2")" 2>/dev/null; then
+      UNPUSHED=1
+      return 0
+    fi
+  done <<< "${urls}"
+  return 1
+}
+
 run_daemon() {
   cd "${REPO_ROOT}" || exit 1
   mkdir -p "$(dirname "${LOG_FILE}")"
@@ -4902,16 +5928,36 @@ run_daemon() {
     exit 1
   fi
   echo "${SYNCALIBUR_SUPERVISOR_PID:-$$}" > "${PID_FILE}"
+  DAEMON_RUNNING=1
   trap on_exit EXIT
-  trap 'exit 0' INT TERM
+  trap stop_daemon INT TERM
+
+  # Lets check_repo_in_place notice that .git was replaced
+  DAEMON_ID_FILE="${GIT_DIR}/syncalibur.daemon-id"
+  DAEMON_ID="$$ ${RANDOM}${RANDOM}"
+  REPO_GONE=0
+  printf '%s\n' "${DAEMON_ID}" > "${DAEMON_ID_FILE}"
+  RUNNING_VERSION_ID="$(installed_version_id)"
+
+  # Windows process ids of the supervisor may mean nothing to this shell: only watch one that can be seen
+  local watch_supervisor=0
+  if [[ -n "${SYNCALIBUR_SUPERVISOR_PID:-}" ]] && kill -0 "${SYNCALIBUR_SUPERVISOR_PID}" 2>/dev/null; then
+    watch_supervisor=1
+  fi
 
   if [[ "${SYNCALIBUR_BACKGROUND:-0}" != "1" && -t 1 ]]; then
     print_syncalibur_dashboard
   fi
 
-  local remote branch busy head snap id_raw git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via
-  local idle_snapshot="" last_hold_snapshot="" next_hold_retry=0 checked_head="" push_pending=0 next_retry=0 retry_delay="${RETRY_BASE}" force_sync=0 fs_changed=1
-  local last_commit_ts=0 last_burst_notice=0
+  local remote branch busy id_raw git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via now rc
+  # look_again: check the files in this cycle (an event, or the last cycle did something). Without it they are still
+  # checked every FULL_CHECK seconds, so an edit can't stay unseen for long, whatever the daemon was doing.
+  local look_again=1 last_look=0 FULL_CHECK=15
+  # idle_snapshot: files that can't be committed and were left alone; hold_snapshot: the last commit failed on these
+  local idle_snapshot="" hold_snapshot="" next_hold_retry=0 hold_delay=15 snap commit_rc fs_event=1
+  local push_pending=0 next_retry=0 retry_delay="${RETRY_BASE}" checked="" blocked_head="" force_sync=0 was_paused=1
+  local last_commit_ts=0 last_pull=0 was_offline=0 wait_secs offline_delay=20
+  (( RETRY_BASE < offline_delay )) && offline_delay="${RETRY_BASE}"
 
   id_raw="$(detect_user_identity)"
   IFS='|' read -r git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via <<< "${id_raw}"
@@ -4924,6 +5970,9 @@ run_daemon() {
 
   log "● Syncalibur started. Repo: ${REPO_ROOT} (scope: ${SCOPE}, watcher: ${FS_WATCHER})"
   log "◆ Targets: $(describe_push_targets_inline "${remote}")"
+  if [[ -n "${REMOTE_OVERRIDE}" && "${REMOTE_OVERRIDE}" != "${remote}" ]]; then
+    log "▲ SYNCALIBUR_REMOTE='${REMOTE_OVERRIDE}' is not a remote name; using '${remote}'."
+  fi
   log "◆ Identity: ${git_user} <${git_email}> (GitHub: ${gh_user:-n/a}, GitLab: ${gl_user:-n/a}, Key: ${ssh_cred})"
   if [[ "${SELF_AUTO_UPDATE}" == "true" && -n "${SELF_REPO_ROOT}" ]]; then
     log "⇄ Self-Update: Watching Syncalibur repo (${SELF_REPO_ROOT}) for local & upstream updates every ${SELF_CHECK_INTERVAL}s."
@@ -4931,21 +5980,52 @@ run_daemon() {
   log "◆  Poll: ${POLL_INTERVAL}s | Debounce: ${DEBOUNCE_WAIT}s | Burst Cooldown: ${BURST_COOLDOWN}s (auto-tidy: ${AUTO_TIDY}, auto-pr: ${AUTO_PR})"
 
   while true; do
+    if (( watch_supervisor )) && ! kill -0 "${SYNCALIBUR_SUPERVISOR_PID}" 2>/dev/null; then
+      log "✕ The supervisor process (${SYNCALIBUR_SUPERVISOR_PID}) is gone; stopping, so that a new daemon can start."
+      exit 1
+    fi
+    if ! check_repo_in_place; then
+      nap "${POLL_INTERVAL}"
+      continue
+    fi
     trim_log
 
     # --- 0) Watch & auto-update Syncalibur's own repository ------------------
     sync_and_update_self_repo
 
+    # Every `continue` below means "not now": look at everything again in the next cycle
+
     # Honor interactive pause toggle from `syncalibur status` / `syncalibur pause`
     if [[ -f "${PAUSE_FILE}" ]]; then
-      push_pending=0
-      next_retry=0
+      was_paused=1 look_again=1 checked="" idle_snapshot="" next_retry=0
       notice "▲  Paused by user. Run 'syncalibur resume' or press [p] in 'syncalibur status' to resume."
       nap "${POLL_INTERVAL}"
       continue
     fi
 
-    force_sync=0
+    recover_interrupted_sync || true
+    if ! branch="$(get_branch)"; then
+      look_again=1 checked=""
+      sync_is_stalled "Detached HEAD, no branch is checked out"
+      nap "${POLL_INTERVAL}"
+      continue
+    fi
+    branch="${branch#heads/}"
+    if busy="$(repo_busy)"; then
+      look_again=1 checked=""
+      sync_is_stalled "Git operation in progress (${busy})"
+      nap "${POLL_INTERVAL}"
+      continue
+    fi
+    sync_is_not_stalled
+
+    if (( was_paused )); then
+      was_paused=0
+      LAST_NOTICE=""
+      if declare -F reattach_undone > /dev/null; then reattach_undone || true; fi
+    fi
+
+    # The trigger is gone only now that this cycle can act on it
     if [[ -f "${SYNC_TRIGGER_FILE}" ]]; then
       rm -f "${SYNC_TRIGGER_FILE}" 2>/dev/null || true
       force_sync=1
@@ -4954,24 +6034,13 @@ run_daemon() {
     # Dynamically resolve current repository mode on every iteration so mode changes
     # from 'syncalibur mode', TUI [m], or .syncalibur/repos.list take effect immediately.
     MODE="$(resolve_current_repo_mode "${REPO_ROOT}")"
-
     remote="$(get_remote)"
-
-    if ! branch="$(get_branch)"; then
-      notice "▲  Detached HEAD; paused until a branch is checked out."
-      nap; continue
-    fi
-    if busy="$(repo_busy)"; then
-      notice "▲  Git operation in progress (${busy}); paused."
-      nap; continue
-    fi
-    LAST_NOTICE=""
 
     # Strict Manual Mode Barrier: In manual mode, background auto-sync, auto-commit,
     # and auto-push are completely disabled. The daemon only acts when force_sync is
     # explicitly triggered (via 'syncalibur sync', 'syncalibur save', or [s] in TUI cockpit).
     if [[ "${MODE}" == "manual" ]] && (( ! force_sync )); then
-      push_pending=0
+      look_again=1 checked="" push_pending=0 idle_snapshot=""
       local unpushed_now=0
       unpushed_now="$(unpushed_count "${remote}" "${branch}" 2>/dev/null || echo 0)"
       if has_changes_in_scope; then
@@ -4981,99 +6050,107 @@ run_daemon() {
       else
         notice "⏸  Manual mode active (idle • on-demand quicksave only)."
       fi
-      if wait_for_fs_change "${POLL_INTERVAL}"; then
-        fs_changed=1
-      else
-        fs_changed=0
-      fi
+      wait_for_fs_change "${POLL_INTERVAL}" || true
       continue
     fi
 
     # --- 1) Bidirectional Sync (fetch remote & fast-forward / rebase) --------
-    if ! safe_bidirectional_sync "${remote}" "${branch}" "${force_sync}"; then
-      if auto_resolve_config_conflicts "${REPO_ROOT}"; then
-        log "✓ Auto-resolved configuration conflict after sync cycle."
-      else
-        push_pending=0
-        nap "${POLL_INTERVAL}"
-        continue
-      fi
+    # A new commit may be the solution of what blocks the pull: don't wait for the interval
+    rc="${force_sync}"
+    last_pull="${LAST_BI_SYNC_TS}" was_offline=0
+    [[ -f "${OFFLINE_FLAG_FILE}" ]] && was_offline=1
+    if (( PULL_BLOCKED )) && [[ "$(git rev-parse -q --verify HEAD)" != "${blocked_head}" ]]; then rc=1; fi
+    safe_bidirectional_sync "${remote}" "${branch}" "${rc}" && rc=0 || rc=$?
+    # 1 = blocked: go on committing local edits, so that nothing stays uncommitted for days, but push nothing
+    if ! on_branch "${branch}"; then
+      look_again=1 checked=""
+      continue
     fi
+    # The watcher did not run meanwhile
+    [[ "${last_pull}" == "${LAST_BI_SYNC_TS}" ]] || look_again=1
+    if (( was_offline )) && [[ ! -f "${OFFLINE_FLAG_FILE}" ]]; then next_retry=0; fi
 
     # --- 2) Stage & commit local file changes --------------------------------
-    if (( fs_changed || force_sync || push_pending )) && has_changes_in_scope; then
-      snap="$(snapshot)"
-      if (( force_sync )) || [[ "${snap}" != "${idle_snapshot}" ]]; then
-        if [[ -n "${last_hold_snapshot}" && "${snap}" == "${last_hold_snapshot}" ]]; then
-          # Snapshot unchanged since last hold/quarantine; check quietly every 15s instead of spamming logs
-          if (( $(date +%s) < next_hold_retry )); then
-            nap "${POLL_INTERVAL}"
+    now="$(date +%s)"
+    if (( look_again || force_sync || now - last_look >= FULL_CHECK )); then
+      look_again=0
+      last_look="${now}"
+      if has_changes_in_scope; then
+        snap="$(snapshot)"
+        if (( ! force_sync )) && [[ "${snap}" == "${idle_snapshot}" ]]; then
+          : # Nothing in it that can be committed
+        elif (( ! force_sync )) && [[ "${snap}" == "${hold_snapshot}" ]] && (( now < next_hold_retry )); then
+          : # The last commit failed; try again later
+        else
+          if [[ "${snap}" != "${hold_snapshot}" ]]; then
+            hold_delay=15
+            log "✦ Changes detected; waiting for writes to settle..."
+          fi
+          (( force_sync )) || wait_for_quiet
+          look_again=1
+          if ! on_branch "${branch}" || repo_busy > /dev/null; then
+            checked=""
             continue
           fi
-        fi
-        log "✦ Changes detected; waiting for writes to settle..."
-        (( ! force_sync )) && wait_for_quiet
-        repo_busy >/dev/null && continue
-        commit_rc=0
-        commit_changes || commit_rc=$?
-        if (( commit_rc == 2 )); then
-          idle_snapshot="$(snapshot)"
-          last_hold_snapshot=""
-        elif (( commit_rc == 0 )); then
-          idle_snapshot="$(snapshot)"
-          last_hold_snapshot=""
-          push_pending=1
-          last_commit_ts="$(date +%s)"
-          if (( $(date +%s) >= next_retry )); then
-            next_retry=0
-            retry_delay="${RETRY_BASE}"
-          fi
-        else
-          last_hold_snapshot="$(snapshot)"
-          idle_snapshot=""
-          next_hold_retry=$(( $(date +%s) + 15 ))
-        fi
-      fi
-    fi
-
-    # --- 3) Detect unpushed commits (startup, manual commits, branch switch) -
-    head="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
-    if (( force_sync )) || [[ -n "${head}" && "${head}" != "${checked_head}" ]]; then
-      checked_head="${head}"
-      if (( $(unpushed_count "${remote}" "${branch}") > 0 )); then
-        push_pending=1
-        (( force_sync )) && next_retry=0
-      fi
-    fi
-
-    # --- 4) Push to remote, batching rapid bursts and auto-squashing/auto-PR --
-    if (( push_pending )) && (( $(date +%s) >= next_retry )); then
-      local now_ts
-      now_ts="$(date +%s)"
-      local time_since_commit=$(( now_ts - last_commit_ts ))
-
-      if (( ! force_sync )) && (( BURST_COOLDOWN > 0 )) && (( last_commit_ts > 0 )) && (( time_since_commit < BURST_COOLDOWN )); then
-        local remaining=$(( BURST_COOLDOWN - time_since_commit ))
-        if (( now_ts - last_burst_notice >= 4 )); then
-          notice "⏳ Batching rapid edits (cooldown: ${remaining}s remaining before push)..."
-          last_burst_notice="${now_ts}"
+          # Taken before the commit: an edit made while it runs has to look like something new
+          snap="$(snapshot)"
+          commit_rc=0
+          commit_changes || commit_rc=$?
+          case "${commit_rc}" in
+            0)
+              idle_snapshot="" hold_snapshot=""
+              last_commit_ts="$(date +%s)"
+              ;;
+            2) idle_snapshot="${snap}" hold_snapshot="" ;;
+            *)
+              idle_snapshot="" hold_snapshot="${snap}"
+              next_hold_retry=$(( $(date +%s) + hold_delay ))
+              # Without a new edit it will hardly work next time either
+              if (( ! fs_event && hold_delay < 240 )); then hold_delay=$(( hold_delay * 2 )); fi
+              ;;
+          esac
         fi
       else
-        local unpushed_cnt=0
-        unpushed_cnt="$(unpushed_count "${remote}" "${branch}")"
+        idle_snapshot="" hold_snapshot="" QUARANTINED=() HELD=()
+      fi
 
+      # --- 3) Anything to push? Also finds commits made by hand, before a pause or while a pull was blocked
+      if commits_to_push "${remote}" "${branch}"; then
+        push_pending=1
+      else
+        push_pending=0
+      fi
+      if (( ! PULL_BLOCKED )) && [[ -z "${hold_snapshot}" ]]; then settle_push_state "${UNPUSHED}"; fi
+    fi
+    if [[ "${checked}" != "${remote}/${branch}@$(git rev-parse -q --verify HEAD)" ]]; then
+      checked="${remote}/${branch}@$(git rev-parse -q --verify HEAD)"
+      if commits_to_push "${remote}" "${branch}"; then push_pending=1; else push_pending=0; fi
+    fi
+    (( PULL_BLOCKED )) && blocked_head="$(git rev-parse -q --verify HEAD)"
+    (( force_sync )) && next_retry=0
+
+    # --- 4) Push to remote, batching rapid bursts and auto-squashing/auto-PR --
+    wait_secs="${POLL_INTERVAL}"
+    now="$(date +%s)"
+    if (( push_pending && ! PULL_BLOCKED && now >= next_retry )); then
+      local remaining=$(( BURST_COOLDOWN - (now - last_commit_ts) ))
+      if (( ! force_sync && BURST_COOLDOWN > 0 && last_commit_ts > 0 && remaining > 0 )); then
+        notice "⏳ Batching rapid edits before the push (${BURST_COOLDOWN}s cooldown)..."
+        (( remaining < wait_secs )) && wait_secs="${remaining}"
+      else
         # Adaptive Burst Detection:
         # If unpushed commits reach TIDY_THRESHOLD (default 3), treat as an active burst/sprint.
         # If fewer than TIDY_THRESHOLD (e.g. 1 or 2 small single commits), keep them separate!
         local was_burst=0
-        if (( unpushed_cnt >= TIDY_THRESHOLD )); then
+        if (( UNPUSHED >= TIDY_THRESHOLD )); then
           was_burst=1
         fi
 
-        if (( was_burst )) && [[ "${AUTO_TIDY}" == "true" ]]; then
-          log "◈ Adaptive Auto-Tidy: Squashing ${unpushed_cnt} burst micro-commits (threshold: ${TIDY_THRESHOLD}) into 1 clean conventional commit..."
+        # Squashing rewrites commits: not when one of them is on a remote already
+        if (( was_burst )) && [[ "${AUTO_TIDY}" == "true" ]] && ! range_is_published "refs/remotes/$(get_fetch_remote "${remote}")/${branch}"; then
+          log "◈ Adaptive Auto-Tidy: Squashing ${UNPUSHED} burst micro-commits (threshold: ${TIDY_THRESHOLD}) into 1 clean conventional commit..."
           cmd_tidy "${REPO_ROOT}" >> "${LOG_FILE}" 2>&1 || true
-          unpushed_cnt="$(unpushed_count "${remote}" "${branch}")"
+          commits_to_push "${remote}" "${branch}" || true
         fi
 
         # Determine target: Pull Request vs Direct Remote Push
@@ -5084,35 +6161,41 @@ run_daemon() {
           should_open_pr=1
         fi
 
+        rc=0
         if (( should_open_pr )); then
-          log "⇄ Auto-PR triggered (${unpushed_cnt} commit(s)); opening/updating Pull Request for '${branch}'..."
-          if cmd_pr "${branch}" >> "${LOG_FILE}" 2>&1; then
-            push_pending=0
-            last_commit_ts=0
-            retry_delay="${RETRY_BASE}"
-          else
-            next_retry=$(( $(date +%s) + retry_delay ))
-            log "↻ Retrying Auto-PR in ${retry_delay}s."
-            retry_delay=$(( retry_delay * 2 > RETRY_MAX ? RETRY_MAX : retry_delay * 2 ))
+          log "⇄ Auto-PR triggered (${UNPUSHED} commit(s)); opening/updating Pull Request for '${branch}'..."
+          cmd_pr "${branch}" >> "${LOG_FILE}" 2>&1 || rc=1
+          if (( rc == 0 )); then
+            git update-ref "refs/syncalibur/pr/${branch}" "refs/heads/${branch}" 2>/dev/null || true
           fi
         else
-          if push_changes "${remote}" "${branch}"; then
-            push_pending=0
-            last_commit_ts=0
-            retry_delay="${RETRY_BASE}"
-          else
-            next_retry=$(( $(date +%s) + retry_delay ))
-            log "↻ Retrying the push in ${retry_delay}s."
-            retry_delay=$(( retry_delay * 2 > RETRY_MAX ? RETRY_MAX : retry_delay * 2 ))
-          fi
+          push_changes "${remote}" "${branch}" || rc=$?
         fi
+
+        look_again=1 checked=""
+        case "${rc}" in
+          0)
+            push_pending=0 last_commit_ts=0 next_retry=0 retry_delay="${RETRY_BASE}"
+            LAST_NOTICE=""
+            ;;
+          3) next_retry=$(( $(date +%s) + offline_delay )) ;;
+          *)
+            # Blocked: the pull decides when it goes on
+            if (( ! PULL_BLOCKED )); then
+              next_retry=$(( $(date +%s) + retry_delay ))
+              (( rc == 4 )) || log "↻ Retrying the push in ${retry_delay}s."
+              retry_delay=$(( retry_delay * 2 > RETRY_MAX ? RETRY_MAX : retry_delay * 2 ))
+            fi
+            ;;
+        esac
       fi
     fi
+    force_sync=0
 
-    if wait_for_fs_change "${POLL_INTERVAL}"; then
-      fs_changed=1
-    else
-      fs_changed=0
+    fs_event=0
+    if wait_for_fs_change "${wait_secs}"; then
+      fs_event=1
+      look_again=1
     fi
   # Hides the lock from every child (alert windows, webhooks, git gc) and from the self-update exec;
   # bash itself keeps holding it on a private close-on-exec copy.
