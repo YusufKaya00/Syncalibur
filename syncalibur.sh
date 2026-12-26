@@ -4634,20 +4634,137 @@ cmd_doctor() {
 # Daemon Loop
 # ==============================================================================
 
-daemon_pid() {
-  local pid comm
-  pid="$(cat "${PID_FILE}" 2>/dev/null)" || return 1
-  [[ -n "${pid}" ]] || return 1
-  if kill -0 "${pid}" 2>/dev/null; then
-    comm="$(ps -p "${pid}" -o comm= 2>/dev/null || true)"
-    if [[ "${comm}" =~ syncalibur|bash ]]; then
-      echo "${pid}"
-      return 0
+# ------------------------------------------------------------------------------
+# Who is the daemon? With flock, a held lock means "running" and nothing else does: PID files outlive crashes and
+# reboots, and their number then belongs to a stranger. The files only say whom to signal, and every PID is
+# checked against its start time or command line first.
+# ------------------------------------------------------------------------------
+
+process_alive() {
+  # EPERM would mean a live process of another user, which can't be our daemon
+  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 > 1 )) && kill -0 "$1" 2>/dev/null
+}
+
+# Something that differs between two processes that had the same number. Empty when this system can't tell.
+process_start_id() {
+  local stat_line
+  if [[ -r "/proc/$1/stat" ]] && stat_line="$(cat "/proc/$1/stat" 2>/dev/null)" && [[ "${stat_line}" == *") "* ]]; then
+    # shellcheck disable=SC2086 # split into fields; the name before the last ')' may contain spaces
+    set -- ${stat_line##*) }
+    printf '%s-%s\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "${20:-}"
+    return 0
+  fi
+  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '_' || true
+}
+
+process_command() {
+  if [[ -r "/proc/$1/cmdline" ]]; then
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null
+  else
+    ps -o args= -p "$1" 2>/dev/null || true
+  fi
+}
+
+process_parent() {
+  local stat_line
+  if [[ -r "/proc/$1/stat" ]] && stat_line="$(cat "/proc/$1/stat" 2>/dev/null)"; then
+    # shellcheck disable=SC2086
+    set -- ${stat_line##*) }
+    printf '%s\n' "${2:-}"
+  else
+    ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '
+  fi
+}
+
+# All children, grandchildren, ... of the given processes
+descendants_of() {
+  {
+    ps -A -o pid=,ppid= 2>/dev/null || awk '{ pid = $1; sub(/^.*\) /, ""); print pid, $2 }' /proc/[0-9]*/stat 2>/dev/null
+  } | awk -v roots="$*" '
+    { parent[$1] = $2 }
+    END {
+      n = split(roots, r, " ")
+      for (i = 1; i <= n; i++) wanted[r[i]] = 1
+      do {
+        found = 0
+        for (p in parent) if (!(p in wanted) && (parent[p] in wanted)) { wanted[p] = 1; print p; found = 1 }
+      } while (found)
+    }'
+}
+
+# 0 = running, 1 = not running. Never changes anything.
+daemon_is_running() {
+  local rc=0
+  if command -v flock >/dev/null 2>&1; then
+    [[ -e "${LOCK_FILE}" ]] || return 1
+    # Shared, so that two of these checks don't take each other for a daemon
+    flock -n -s "${LOCK_FILE}" true 2>/dev/null || rc=$?
+    (( rc == 1 ))
+    return
+  fi
+  find_daemon
+  [[ -n "${DAEMON_BASH_PID}${DAEMON_SUPERVISOR_PID}" ]]
+}
+
+has_lock_file_open() {
+  local fd
+  for fd in "/proc/$1/fd"/*; do
+    [[ "${fd}" -ef "${LOCK_FILE}" ]] && return 0
+  done
+  return 1
+}
+
+# Sets DAEMON_BASH_PID (holds the lock, does the work) and DAEMON_SUPERVISOR_PID (the engine that started it);
+# either is empty when unknown or gone.
+find_daemon() {
+  local pid sup pid_start sup_start fd
+  DAEMON_BASH_PID="" DAEMON_SUPERVISOR_PID=""
+  if IFS='|' read -r pid pid_start sup sup_start 2>/dev/null < "${DAEMON_FILE}"; then
+    if process_alive "${pid}" && [[ -n "${pid_start}" && "$(process_start_id "${pid}")" == "${pid_start}" ]]; then
+      DAEMON_BASH_PID="${pid}"
+    fi
+    if process_alive "${sup}" && [[ -n "${sup_start}" && "$(process_start_id "${sup}")" == "${sup_start}" ]]; then
+      DAEMON_SUPERVISOR_PID="${sup}"
+    fi
+    [[ -n "${DAEMON_BASH_PID}" ]] && return 0
+  fi
+
+  # Started by an older version, or the file is gone: on Linux ask who has the lock file open
+  if command -v flock >/dev/null 2>&1 && [[ -d /proc/self/fd && -e "${LOCK_FILE}" ]]; then
+    for fd in /proc/[0-9]*/fd/*; do
+      if [[ "${fd}" -ef "${LOCK_FILE}" ]]; then
+        pid="${fd#/proc/}"
+        pid="${pid%%/*}"
+        if [[ "${pid}" != "$$" && "$(process_command "${pid}")" == *syncalibur* ]]; then
+          # Subshells of the daemon have the file open as well: go up to the one that opened it
+          while sup="$(process_parent "${pid}")" && [[ -n "${sup}" ]] && has_lock_file_open "${sup}"; do
+            pid="${sup}"
+          done
+          process_alive "${pid}" || continue
+          DAEMON_BASH_PID="${pid}"
+          break
+        fi
+      fi
+    done
+  fi
+
+  pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  if [[ -z "${DAEMON_SUPERVISOR_PID}" ]] && process_alive "${pid}" && [[ "$(process_command "${pid}")" == *syncalibur* ]]; then
+    if [[ -z "${DAEMON_BASH_PID}" || "$(process_parent "${DAEMON_BASH_PID}")" == "${pid}" ]]; then
+      DAEMON_SUPERVISOR_PID="${pid}"
     fi
   fi
-  # If PID is not running or belongs to an unrelated command, remove stale PID file
-  rm -f "${PID_FILE}" 2>/dev/null || true
-  return 1
+}
+
+# Prints the PID to show and to signal; returns 1 when no daemon runs for this repository
+daemon_pid() {
+  daemon_is_running || return 1
+  find_daemon
+  if [[ -n "${DAEMON_SUPERVISOR_PID}${DAEMON_BASH_PID}" ]]; then
+    printf '%s\n' "${DAEMON_SUPERVISOR_PID:-${DAEMON_BASH_PID}}"
+  else
+    echo "unknown"
+  fi
 }
 
 
@@ -4657,18 +4774,28 @@ acquire_single_instance_lock() {
     flock -u 9 2>/dev/null || true
     exec 9> "${LOCK_FILE}"
     flock -w 5 9 || return 1
-    return 0
+  else
+    find_daemon
+    if [[ -n "${DAEMON_BASH_PID}" && "${DAEMON_BASH_PID}" != "$$" ]] \
+      || [[ -n "${DAEMON_SUPERVISOR_PID}" && "${DAEMON_SUPERVISOR_PID}" != "$$" && "${DAEMON_SUPERVISOR_PID}" != "${SYNCALIBUR_SUPERVISOR_PID:-}" ]]; then
+      return 1
+    fi
   fi
-  local existing_pid
-  if existing_pid="$(daemon_pid)" && [[ "${existing_pid}" != "$$" && "${existing_pid}" != "${SYNCALIBUR_SUPERVISOR_PID:-}" ]]; then
-    return 1
-  fi
+  local supervisor="${SYNCALIBUR_SUPERVISOR_PID:-}"
+  atomic_write_file "${DAEMON_FILE}" "$$|$(process_start_id "$$")|${supervisor}|${supervisor:+$(process_start_id "${supervisor}")}"
   return 0
 }
 
 on_exit() {
-  [[ -n "${NAP_PID}" ]] && kill "${NAP_PID}" 2>/dev/null || true
-  rm -f "${PID_FILE}"
+  local owner
+  [[ -n "${NAP_PID}" ]] && kill "${NAP_PID}" 2>/dev/null
+  # A push or fetch in progress, started by run_with_timeout or the pull code
+  [[ -n "${RUNNING_CHILD_PID:-}" ]] && kill "${RUNNING_CHILD_PID}" 2>/dev/null
+  # After a slow stop the files may already belong to the next daemon
+  owner="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  [[ "${owner}" == "$$" || "${owner}" == "${SYNCALIBUR_SUPERVISOR_PID:-$$}" ]] && rm -f "${PID_FILE}"
+  owner="$(cat "${DAEMON_FILE}" 2>/dev/null || true)"
+  [[ "${owner}" == "$$|"* ]] && rm -f "${DAEMON_FILE}"
   log "○ Syncalibur stopped."
 }
 
@@ -4912,44 +5039,125 @@ run_daemon() {
 # Cross-Platform Service Management & Global CLI Wiring
 # ==============================================================================
 
+# Desktop autostart entries only do something where a desktop session logs in
+has_desktop_session() {
+  [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}${XDG_CURRENT_DESKTOP:-}" || -d /usr/share/xsessions || -d /usr/share/wayland-sessions ]]
+}
+
+# The user's crontab without this service's line. The marker must end the line: "syncalibur" is also the beginning
+# of "syncalibur-work".
+crontab_without_us() {
+  CRON_TAG="# syncalibur:${SERVICE_NAME}" awk '
+    { tag = ENVIRON["CRON_TAG"]; line = $0; sub(/[ \t]+$/, "", line) }
+    substr(line, length(line) - length(tag) + 1) != tag { print }' <<< "$1"
+}
+
+# read_crontab: sets CRONTAB_TEXT; returns 1 when the crontab exists but can't be read, so nobody overwrites it
+read_crontab() {
+  local err
+  CRONTAB_TEXT=""
+  command -v crontab >/dev/null 2>&1 || return 1
+  CRONTAB_TEXT="$(crontab -l 2>/dev/null)" && return 0
+  CRONTAB_TEXT=""
+  err="$(crontab -l 2>&1 >/dev/null || true)"
+  [[ -z "${err}" || "${err}" == *"no crontab"* ]]
+}
+
+write_crontab() {
+  if [[ -n "$1" ]]; then
+    printf '%s\n' "$1" | crontab - 2>/dev/null
+  else
+    crontab -r 2>/dev/null || printf '' | crontab - 2>/dev/null
+  fi
+}
+
 is_service_installed() {
   case "${SERVICE_BACKEND}" in
     systemd)         [[ -f "${UNIT_FILE}" ]] ;;
     launchd)         [[ -f "${PLIST_FILE}" ]] ;;
     windows-startup) [[ -f "$(win_startup_vbs_path)" ]] ;;
-    cron)            crontab -l 2>/dev/null | grep -Fq "# syncalibur:${SERVICE_NAME}" || [[ -f "${DESKTOP_FILE}" ]] ;;
+    cron)
+      if read_crontab && [[ -n "${CRONTAB_TEXT}" && "$(crontab_without_us "${CRONTAB_TEXT}")" != "${CRONTAB_TEXT}" ]]; then
+        return 0
+      fi
+      [[ -f "${DESKTOP_FILE}" ]] && has_desktop_session
+      ;;
   esac
+}
+
+# There is one systemd/launchd service, for the repository in the config file. Every other repository (fleet) has
+# a daemon of its own.
+service_is_for_this_repo() {
+  local top
+  case "${SERVICE_BACKEND}" in systemd | launchd) ;; *) return 1 ;; esac
+  is_service_installed || return 1
+  top="$(git -C "$(configured_repo_path)" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  same_path "${top}" "${REPO_ROOT}"
+}
+
+# wait_for_daemon <seconds>
+wait_for_daemon() {
+  local tries=$(( $1 * 5 ))
+  while (( tries-- > 0 )); do
+    daemon_is_running && return 0
+    sleep 0.2
+  done
+  return 1
 }
 
 install_global_cli_and_completions() {
   mkdir -p "${HOME}/.local/bin" 2>/dev/null || true
-  ln -sf "${SCRIPT_PATH}" "${HOME}/.local/bin/syncalibur" 2>/dev/null || true
+  ln -sf "${SCRIPT_PATH}" "${HOME}/.local/bin/syncalibur" 2>/dev/null \
+    || echo "▲  Could not link ${HOME}/.local/bin/syncalibur; run ${SCRIPT_PATH} directly." >&2
 
   local bash_comp_dir="${HOME}/.local/share/bash-completion/completions"
   mkdir -p "${bash_comp_dir}" 2>/dev/null || true
   cat > "${bash_comp_dir}/syncalibur" 2>/dev/null << 'EOF' || true
 _syncalibur_completions() {
-  local cur="${COMP_WORDS[COMP_CWORD]}"
-  local prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="install uninstall start stop restart status logs ui fleet doctor notify pr pull sync pause resume alert run"
-  if [[ ${COMP_CWORD} -eq 1 ]]; then
+  local cur="${COMP_WORDS[COMP_CWORD]}" words=""
+  local cmds="save push commit check undo redo pull sync status watch logs pause resume mode shield checkpoint tidy \
+    resolve abort pr release hook prompt fleet doctor notify alert install uninstall start stop restart version help"
+  COMPREPLY=()
+  if (( COMP_CWORD == 1 )); then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
     return
   fi
-  case "${prev}" in
-    fleet) COMPREPLY=( $(compgen -W "status add remove scan start stop" -- "${cur}") ) ;;
-    alert) COMPREPLY=( $(compgen -W "--test --wait" -- "${cur}") ) ;;
-    pr)    COMPREPLY=( $(compgen -W "main --dry-run --preview" -- "${cur}") ) ;;
+  case "${COMP_WORDS[1]}" in
+    fleet)
+      if (( COMP_CWORD == 2 )); then
+        COMPREPLY=( $(compgen -W "status add remove scan start stop" -- "${cur}") )
+        return
+      fi
+      [[ "${COMP_WORDS[2]}" == "add" ]] && words="--mode=autopilot --mode=manual --remote="
+      ;;
+    status)     words="--static" ;;
+    watch)      words="--plain" ;;
+    install)    words="--force" ;;
+    mode)       COMPREPLY=( $(compgen -W "autopilot manual --global" -- "${cur}") ); return ;;
+    shield)     COMPREPLY=( $(compgen -W "on off toggle status" -- "${cur}") ); return ;;
+    hook)       COMPREPLY=( $(compgen -W "install uninstall status" -- "${cur}") ); return ;;
+    resolve)    words="--ours --theirs" ;;
+    checkpoint) COMPREPLY=( $(compgen -W "list save" -- "${cur}") ); return ;;
+    alert)      words="--test --wait" ;;
+    pr)         COMPREPLY=( $(compgen -W "main --dry-run --preview" -- "${cur}") ); return ;;
   esac
+  local IFS=$'\n'
+  if [[ "${cur}" == -* ]]; then
+    IFS=$' \t\n'
+    COMPREPLY=( $(compgen -W "${words}" -- "${cur}") )
+  else
+    compopt -o filenames 2>/dev/null
+    COMPREPLY=( $(compgen -d -- "${cur}") )
+  fi
 }
 complete -F _syncalibur_completions syncalibur
 EOF
 }
 
 start_background_nohup() {
-  local pid
+  local pid child tries=75
   if pid="$(daemon_pid)"; then
-    echo "▲  Syncalibur is already running (PID ${pid})."
+    echo "▲  Syncalibur is already running for ${REPO_ROOT} (PID ${pid})."
     return 0
   fi
   mkdir -p "$(dirname "${LOG_FILE}")"
@@ -4958,69 +5166,122 @@ start_background_nohup() {
     SYNCALIBUR_BACKGROUND=1 SYNCALIBUR_CONFIG="${CONFIG_FILE}" \
       nohup "${GO_ENGINE_BIN}" daemon-exec "${SCRIPT_PATH}" run </dev/null >> "${LOG_FILE}" 2>&1 &
   else
+    # shellcheck disable=SC2016 # expanded by the inner bash
     SYNCALIBUR_BACKGROUND=1 SYNCALIBUR_CONFIG="${CONFIG_FILE}" \
       nohup bash -c 'exec -a syncalibur bash "$1" run' _ "${SCRIPT_PATH}" </dev/null >> "${LOG_FILE}" 2>&1 &
   fi
-  sleep 1
-  if pid="$(daemon_pid)"; then
-    echo "✓ Syncalibur started in the background (PID ${pid})."
-    echo "• Follow logs : syncalibur logs"
-    echo "•  Live Cockpit : syncalibur status"
-    return 0
-  fi
-  echo "✕ Failed to start. Check '${LOG_FILE}' for details." >&2
+  child=$!
+  # Up to 15 s: a daemon waits 5 s for the lock before it gives up
+  while (( tries-- > 0 )) && kill -0 "${child}" 2>/dev/null; do
+    if daemon_is_running; then
+      # The lock may still be the old daemon's, on its way out
+      sleep 0.5
+      if kill -0 "${child}" 2>/dev/null && pid="$(daemon_pid)"; then
+        echo "✓ Syncalibur started for ${REPO_ROOT} (PID ${pid})."
+        echo "  Status: syncalibur status   Log: syncalibur logs"
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+  echo "✕ Failed to start for ${REPO_ROOT}. Last log lines (${LOG_FILE}):" >&2
+  tail -n 3 "${LOG_FILE}" 2>/dev/null | sed 's/^/    /' >&2
   return 1
 }
 
+# wait_for_lock_release <seconds>
+wait_for_lock_release() {
+  local tries=$(( $1 * 5 ))
+  while (( tries-- > 0 )); do
+    daemon_is_running || return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# Returns 1, with the daemon left alone, when it can't be stopped
 stop_background_pid() {
-  local pid
-  if ! pid="$(daemon_pid)"; then
-    echo "ℹ  Syncalibur is not running."
-    rm -f "${PID_FILE}"
+  local pids pid group
+  if ! daemon_is_running; then
+    echo "ℹ  Syncalibur is not running for ${REPO_ROOT}."
+    rm -f "${PID_FILE}" "${DAEMON_FILE}"
     return 0
   fi
-  echo "○ Stopping Syncalibur (PID ${pid})..."
-  kill "${pid}" 2>/dev/null || true
-  for _ in 1 2 3 4 5; do
-    kill -0 "${pid}" 2>/dev/null || break
-    sleep 1
-  done
-  kill -0 "${pid}" 2>/dev/null && kill -9 "${pid}" 2>/dev/null || true
-  rm -f "${PID_FILE}"
+  find_daemon
+  # Unquoted on purpose below: either may be empty
+  pids="${DAEMON_SUPERVISOR_PID} ${DAEMON_BASH_PID}"
+  if [[ -z "${pids// /}" ]]; then
+    echo "✕ A daemon is running for ${REPO_ROOT}, but its process could not be identified; it was left alone." >&2
+    echo "  Find it with 'ps -ef | grep syncalibur' and stop it with 'kill <PID>'." >&2
+    return 1
+  fi
+  echo "○ Stopping Syncalibur for ${REPO_ROOT} (PID ${DAEMON_SUPERVISOR_PID:-${DAEMON_BASH_PID}})..."
+  # shellcheck disable=SC2086
+  kill ${pids} 2>/dev/null || true
+  if ! wait_for_lock_release 4; then
+    # bash runs its exit handler only when the command it waits for ends: end a push or fetch that is still going
+    find_daemon
+    if [[ -n "${DAEMON_BASH_PID}" ]]; then
+      for pid in $(descendants_of "${DAEMON_BASH_PID}"); do kill "${pid}" 2>/dev/null; done
+    fi
+    if ! wait_for_lock_release 6; then
+      find_daemon
+      for pid in ${DAEMON_BASH_PID} ${DAEMON_SUPERVISOR_PID}; do
+        group="$(descendants_of "${pid}")"
+        # shellcheck disable=SC2086
+        kill -9 "${pid}" ${group} 2>/dev/null || true
+      done
+      if ! wait_for_lock_release 3; then
+        echo "✕ Could not stop it; it is still running." >&2
+        return 1
+      fi
+    fi
+  fi
+  rm -f "${PID_FILE}" "${DAEMON_FILE}"
   echo "✓ Syncalibur stopped."
 }
 
+# launchd wants XML
+xml_text() {
+  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<< "$1"
+}
+
 cmd_install() {
-  ensure_go_engine || true
+  local arg program="" autostart=1
+  ensure_go_engine || warn_no_engine
   install_global_cli_and_completions
 
-  if [[ ! -f "${DEFAULT_ENV_FILE}" ]]; then
+  if [[ ! -f "${CONFIG_FILE}" || "${CONFIG_FILE}" == "$(resolve_path "${EXAMPLE_ENV_FILE}")" ]]; then
     save_repo_path_to_env "${WATCH_PATH}"
-    echo "✦ Created local config file: ${DEFAULT_ENV_FILE} (watching ${WATCH_PATH})"
+    echo "✦ Created local config file: ${CONFIG_FILE} (watching ${WATCH_PATH})"
   fi
 
-  local exec_start_cmd="/usr/bin/env bash \"${SCRIPT_PATH}\" run"
-  if [[ -x "${GO_ENGINE_BIN}" ]]; then
-    exec_start_cmd="\"${GO_ENGINE_BIN}\" daemon-exec \"${SCRIPT_PATH}\" run"
+  # A daemon started by hand would keep the service waiting for its lock
+  if daemon_is_running && ! { [[ "${SERVICE_BACKEND}" == "systemd" ]] && systemctl --user is-active --quiet "${SERVICE_NAME}"; }; then
+    [[ "${SERVICE_BACKEND}" == "launchd" && -f "${PLIST_FILE}" ]] && launchctl unload "${PLIST_FILE}" >/dev/null 2>&1
+    stop_background_pid || return 1
   fi
 
   case "${SERVICE_BACKEND}" in
     systemd)
-      if ! is_service_installed && daemon_pid >/dev/null; then
-        stop_background_pid
+      local exec_start_cmd="/usr/bin/env bash \"${SCRIPT_PATH}\" run"
+      if [[ -x "${GO_ENGINE_BIN}" ]]; then
+        exec_start_cmd="\"${GO_ENGINE_BIN}\" daemon-exec \"${SCRIPT_PATH}\" run"
       fi
       mkdir -p "$(dirname "${UNIT_FILE}")"
-      cat > "${UNIT_FILE}" << EOF
+      # %% because systemd expands %x; BACKGROUND=1 because the log file already has every line the journal would get
+      cat > "${UNIT_FILE}" << EOF || { echo "✕ Could not write '${UNIT_FILE}'." >&2; return 1; }
 [Unit]
-Description=Syncalibur - Git Auto-Sync Daemon for $(basename "${REPO_ROOT}")
+Description=Syncalibur - Git Auto-Sync Daemon for $(basename "${REPO_ROOT//%/%%}")
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${REPO_ROOT}
-Environment="SYNCALIBUR_CONFIG=${CONFIG_FILE}"
-ExecStart=${exec_start_cmd}
+WorkingDirectory=${REPO_ROOT//%/%%}
+Environment="SYNCALIBUR_CONFIG=${CONFIG_FILE//%/%%}"
+Environment="SYNCALIBUR_BACKGROUND=1"
+ExecStart=${exec_start_cmd//%/%%}
 Restart=always
 RestartSec=5
 
@@ -5035,45 +5296,16 @@ EOF
       ;;
 
     launchd)
-      daemon_pid >/dev/null && stop_background_pid
       mkdir -p "$(dirname "${PLIST_FILE}")"
       if [[ -x "${GO_ENGINE_BIN}" ]]; then
-        cat > "${PLIST_FILE}" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${PLIST_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${GO_ENGINE_BIN}</string>
-    <string>daemon-exec</string>
-    <string>${SCRIPT_PATH}</string>
-    <string>run</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>${REPO_ROOT}</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    <key>SYNCALIBUR_CONFIG</key>
-    <string>${CONFIG_FILE}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${LOG_FILE}</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_FILE}</string>
-</dict>
-</plist>
-EOF
+        set -- "${GO_ENGINE_BIN}" daemon-exec "${SCRIPT_PATH}" run
       else
-        cat > "${PLIST_FILE}" << EOF
+        set -- /bin/bash "${SCRIPT_PATH}" run
+      fi
+      for arg in "$@"; do
+        program="${program}    <string>$(xml_text "${arg}")</string>"$'\n'
+      done
+      cat > "${PLIST_FILE}" << EOF || { echo "✕ Could not write '${PLIST_FILE}'." >&2; return 1; }
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -5082,31 +5314,29 @@ EOF
   <string>${PLIST_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>${SCRIPT_PATH}</string>
-    <string>run</string>
-  </array>
+${program}  </array>
   <key>WorkingDirectory</key>
-  <string>${REPO_ROOT}</string>
+  <string>$(xml_text "${REPO_ROOT}")</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>$(xml_text "${HOME}")/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>SYNCALIBUR_CONFIG</key>
-    <string>${CONFIG_FILE}</string>
+    <string>$(xml_text "${CONFIG_FILE}")</string>
+    <key>SYNCALIBUR_BACKGROUND</key>
+    <string>1</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${LOG_FILE}</string>
+  <string>$(xml_text "${LOG_FILE}")</string>
   <key>StandardErrorPath</key>
-  <string>${LOG_FILE}</string>
+  <string>$(xml_text "${LOG_FILE}")</string>
 </dict>
 </plist>
 EOF
-      fi
       launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
       launchctl load -w "${PLIST_FILE}" || { echo "✕ launchctl load failed." >&2; return 1; }
       ;;
@@ -5124,135 +5354,180 @@ EOF
         script_win="${SCRIPT_PATH}"
         config_win="${CONFIG_FILE}"
       fi
-      cat > "${vbs_file}" << EOF
+      cat > "${vbs_file}" << EOF || autostart=0
 Set WshShell = CreateObject("WScript.Shell")
 Set WshEnv = WshShell.Environment("PROCESS")
 WshEnv("SYNCALIBUR_CONFIG") = "${config_win}"
 WshShell.Run """${bash_win}"" ""${script_win}"" start", 0, False
 EOF
-      daemon_pid >/dev/null && stop_background_pid
-      start_background_nohup >/dev/null
+      start_background_nohup || return 1
       ;;
 
     cron)
-      if command -v crontab >/dev/null 2>&1; then
-        local cron_line="@reboot SYNCALIBUR_CONFIG=\"${CONFIG_FILE}\" \"${SCRIPT_PATH}\" start >/dev/null 2>&1 # syncalibur:${SERVICE_NAME}"
-        (crontab -l 2>/dev/null | grep -Fv "# syncalibur:${SERVICE_NAME}" || true; echo "${cron_line}") | crontab - 2>/dev/null || true
+      autostart=0
+      if read_crontab; then
+        # % starts a new line in a crontab
+        local cron_line="@reboot SYNCALIBUR_CONFIG=\"${CONFIG_FILE}\" \"${SCRIPT_PATH}\" start >/dev/null 2>&1"
+        local others
+        others="$(crontab_without_us "${CRONTAB_TEXT}")"
+        write_crontab "${others}${others:+$'\n'}${cron_line//%/\\%} # syncalibur:${SERVICE_NAME}" && autostart=1
       fi
-      mkdir -p "$(dirname "${DESKTOP_FILE}")" 2>/dev/null || true
-      cat > "${DESKTOP_FILE}" 2>/dev/null << EOF || true
+      if has_desktop_session && mkdir -p "$(dirname "${DESKTOP_FILE}")" 2>/dev/null; then
+        cat > "${DESKTOP_FILE}" 2>/dev/null << EOF && autostart=1
 [Desktop Entry]
 Type=Application
 Name=Syncalibur (${SERVICE_NAME})
-Exec=/usr/bin/env SYNCALIBUR_CONFIG="${CONFIG_FILE}" "${SCRIPT_PATH}" start
+Exec=/usr/bin/env "SYNCALIBUR_CONFIG=${CONFIG_FILE}" "${SCRIPT_PATH}" start
 X-GNOME-Autostart-enabled=true
 NoDisplay=true
 EOF
-      daemon_pid >/dev/null && stop_background_pid
-      start_background_nohup >/dev/null
+      fi
+      start_background_nohup || return 1
       ;;
   esac
 
-  sleep 1
+  wait_for_daemon 10 || true
   print_syncalibur_dashboard
-  echo "  ${C_GREEN}${C_BOLD}✓ Syncalibur installed and active!${C_RESET} Global CLI '${C_CYAN}syncalibur${C_RESET}' is ready."
+  if ! daemon_is_running; then
+    echo "  ${C_AMBER}${C_BOLD}▲ Installed, but the daemon is not running yet.${C_RESET} See why: syncalibur logs" >&2
+    return 1
+  fi
+  echo "  ${C_GREEN}${C_BOLD}✓ Syncalibur is installed and watching ${WATCH_PATH}.${C_RESET}"
+  if (( ! autostart )); then
+    echo "  ${C_AMBER}▲ Nothing starts it after a reboot here (no crontab, no desktop session). Then run: syncalibur start${C_RESET}"
+  fi
+  if ! ensure_go_engine; then
+    echo "  ${C_AMBER}▲ Without Go there is no secret scan, so commits are held until you install it: $(go_install_hint)${C_RESET}"
+  fi
+  if [[ -z "$(get_push_urls "$(get_remote)")" && "${AUTO_CREATE_REMOTE}" != "true" ]]; then
+    echo "  ${C_AMBER}▲ This repository has no remote yet, so nothing leaves this computer: git remote add origin <url>${C_RESET}"
+  fi
   echo ""
 }
 
 cmd_uninstall() {
+  local rc=0
   case "${SERVICE_BACKEND}" in
     systemd)
       if [[ -f "${UNIT_FILE}" ]]; then
         systemctl --user disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
         rm -f "${UNIT_FILE}"
         systemctl --user daemon-reload 2>/dev/null || true
+        echo "✓ Removed systemd service '${SERVICE_NAME}'."
       fi
-      stop_background_pid >/dev/null 2>&1 || true
-      echo "✓ Stopped, disabled and removed systemd service '${SERVICE_NAME}'."
       ;;
     launchd)
       if [[ -f "${PLIST_FILE}" ]]; then
         launchctl unload -w "${PLIST_FILE}" >/dev/null 2>&1 || true
         rm -f "${PLIST_FILE}"
+        echo "✓ Removed macOS LaunchAgent '${PLIST_LABEL}'."
       fi
-      stop_background_pid >/dev/null 2>&1 || true
-      echo "✓ Stopped and removed macOS LaunchAgent '${PLIST_LABEL}'."
       ;;
     windows-startup)
       rm -f "$(win_startup_vbs_path)"
-      stop_background_pid
-      echo "✓ Removed Windows Startup launcher and stopped Syncalibur."
+      echo "✓ Removed Windows Startup launcher."
       ;;
     cron)
-      if command -v crontab >/dev/null 2>&1; then
-        (crontab -l 2>/dev/null | grep -Fv "# syncalibur:${SERVICE_NAME}" || true) | crontab - 2>/dev/null || true
+      if read_crontab; then
+        local others
+        others="$(crontab_without_us "${CRONTAB_TEXT}")"
+        if [[ "${others}" != "${CRONTAB_TEXT}" ]]; then
+          write_crontab "${others}" || { echo "✕ Could not change the crontab; remove the '# syncalibur:${SERVICE_NAME}' line with 'crontab -e'." >&2; rc=1; }
+        fi
       fi
       rm -f "${DESKTOP_FILE}"
-      stop_background_pid
-      echo "✓ Removed autostart entries and stopped Syncalibur."
+      (( rc == 0 )) && echo "✓ Removed autostart entries."
       ;;
   esac
+  stop_background_pid || rc=1
+  return "${rc}"
 }
 
 cmd_start() {
-  ensure_go_engine || true
-  case "${SERVICE_BACKEND}" in
-    systemd)
-      if is_service_installed; then
-        systemctl --user start "${SERVICE_NAME}" && echo "✓ Started systemd user service '${SERVICE_NAME}'."
-        return
-      fi
-      ;;
-    launchd)
-      if is_service_installed; then
-        launchctl start "${PLIST_LABEL}" 2>/dev/null || launchctl load -w "${PLIST_FILE}" 2>/dev/null
-        echo "✓ Started macOS LaunchAgent '${PLIST_LABEL}'."
-        return
-      fi
-      ;;
-  esac
+  local pid
+  ensure_go_engine || warn_no_engine
+  if service_is_for_this_repo; then
+    if pid="$(daemon_pid)"; then
+      echo "▲  Syncalibur is already running for ${REPO_ROOT} (PID ${pid})."
+      return 0
+    fi
+    case "${SERVICE_BACKEND}" in
+      systemd) systemctl --user start "${SERVICE_NAME}" || { echo "✕ systemd could not start '${SERVICE_NAME}'." >&2; return 1; } ;;
+      launchd) launchctl start "${PLIST_LABEL}" 2>/dev/null || launchctl load -w "${PLIST_FILE}" 2>/dev/null \
+        || { echo "✕ launchd could not start '${PLIST_LABEL}'." >&2; return 1; } ;;
+    esac
+    report_service_start "Started"
+    return 0
+  fi
   start_background_nohup
 }
 
+warn_no_engine() {
+  echo "▲  No secret scan: the engine is not built, so commits are held back." >&2
+  if command -v go >/dev/null 2>&1; then
+    echo "   Building it failed: $(head -n 3 "${GO_ENGINE_BIN%/*}/.build-failed" 2>/dev/null | tr '\n' ' ')" >&2
+  else
+    echo "   Install Go, the daemon picks it up by itself: $(go_install_hint)" >&2
+  fi
+}
+
+report_service_start() {
+  if wait_for_daemon 8; then
+    echo "✓ $1 ${SERVICE_BACKEND} service '${SERVICE_NAME}' (${REPO_ROOT})."
+  else
+    echo "▲  $1 ${SERVICE_BACKEND} service '${SERVICE_NAME}', but its daemon is not up yet. Look at: syncalibur logs"
+  fi
+}
+
 cmd_stop() {
-  case "${SERVICE_BACKEND}" in
-    systemd)
-      if is_service_installed && systemctl --user is-active --quiet "${SERVICE_NAME}"; then
-        systemctl --user stop "${SERVICE_NAME}" && echo "✓ Stopped systemd user service '${SERVICE_NAME}'."
-        return
-      fi
-      ;;
-    launchd)
-      if is_service_installed; then
+  if service_is_for_this_repo; then
+    case "${SERVICE_BACKEND}" in
+      systemd)
+        if systemctl --user is-active --quiet "${SERVICE_NAME}"; then
+          systemctl --user stop "${SERVICE_NAME}" || { echo "✕ systemd could not stop '${SERVICE_NAME}'." >&2; return 1; }
+          # One started by hand may be running next to a service that waits for its lock
+          daemon_is_running && { stop_background_pid || return 1; }
+          echo "✓ Stopped systemd user service '${SERVICE_NAME}' (${REPO_ROOT})."
+          return 0
+        fi
+        ;;
+      launchd)
+        # Without unload, KeepAlive would start it again
         launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
-        stop_background_pid >/dev/null 2>&1 || true
-        echo "✓ Stopped macOS LaunchAgent '${PLIST_LABEL}'."
-        return
-      fi
-      ;;
-  esac
+        daemon_is_running && { stop_background_pid || return 1; }
+        echo "✓ Stopped macOS LaunchAgent '${PLIST_LABEL}' (${REPO_ROOT})."
+        return 0
+        ;;
+    esac
+  fi
   stop_background_pid
 }
 
 cmd_restart() {
-  ensure_go_engine || true
-  clear_sync_failure
-  case "${SERVICE_BACKEND}" in
-    systemd)
-      if is_service_installed; then
-        systemctl --user restart "${SERVICE_NAME}" && echo "✓ Restarted '${SERVICE_NAME}'."
-        return
-      fi
-      ;;
-    launchd)
-      if is_service_installed; then
+  ensure_go_engine || warn_no_engine
+  # Nothing has recovered yet: drop the report without the "recovered" message. If it still fails, it comes back.
+  rm -f "${FAIL_REPORT_FILE}"
+  if service_is_for_this_repo; then
+    case "${SERVICE_BACKEND}" in
+      systemd)
+        if ! systemctl --user is-active --quiet "${SERVICE_NAME}" && daemon_is_running; then
+          stop_background_pid || return 1
+        fi
+        systemctl --user restart "${SERVICE_NAME}" || { echo "✕ systemd could not restart '${SERVICE_NAME}'." >&2; return 1; }
+        ;;
+      launchd)
         launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
-        launchctl load -w "${PLIST_FILE}" && echo "✓ Restarted '${PLIST_LABEL}'."
-        return
-      fi
-      ;;
-  esac
-  stop_background_pid
+        daemon_is_running && { stop_background_pid || return 1; }
+        launchctl load -w "${PLIST_FILE}" || { echo "✕ launchd could not start '${PLIST_LABEL}'." >&2; return 1; }
+        ;;
+    esac
+    report_service_start "Restarted"
+    return 0
+  fi
+  if ! stop_background_pid; then
+    echo "  The old daemon keeps syncing; no second one was started." >&2
+    return 1
+  fi
   start_background_nohup
 }
 
