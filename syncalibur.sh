@@ -3362,8 +3362,15 @@ commit_changes() {
   return 1
 }
 
+
 push_error_summary() {
-  local line summary="" count=0
+  local line summary="" count=0 submodule
+  submodule="$(sed -n '/not be found on any remote/,/^$/{/^  /{s/^  *//;p;q;};}' <<< "$1")"
+  [[ -n "${submodule}" ]] || submodule="$(sed -n "s/.*[Uu]nable to push submodule '\(.*\)'.*/\1/p" <<< "$1" | head -n 1)"
+  if [[ -n "${submodule}" ]]; then
+    echo "submodule '${submodule}' has commits that are not on its own remote; check out a branch there and push it first"
+    return 0
+  fi
   while IFS= read -r line; do
     line="${line#remote:}"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -3376,132 +3383,264 @@ push_error_summary() {
     fi
     count=$(( count + 1 ))
     (( count >= 3 )) && break
-  done < <(grep -iE 'rejected|error|fatal|denied|exceed|too large|LFS|could not|not found' <<< "$1")
+  done < <(grep -iE 'rejected|error|fatal|denied|exceed|too large|LFS|could not|cannot|not found' <<< "$1")
+  if [[ -z "${summary}" ]]; then
+    summary="$(sed '/^[[:space:]]*$/d' <<< "$1" | tail -n 1)"
+  fi
   echo "${summary:-unknown error, see ${LOG_FILE}}"
 }
 
-push_changes() {
-  local remote="$1" branch="$2" output rc targets_desc err_summary last_commit_msg
-  if [[ -z "$(get_push_urls "${remote}")" ]]; then
-    auto_create_or_bind_remote "" "" || true
-    remote="$(get_remote)"
-  fi
+PUSH_LIMIT=""
 
-  # Check network connectivity before push attempt (Offline Shield)
-  if ! check_network_liveness "${remote}"; then
-    touch "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-    local unp_cnt=0
-    unp_cnt="$(unpushed_count "${remote}" "${branch}")"
-    log "☁ Offline Shield: Connection to '${remote}' unavailable. ${unp_cnt} commit(s) queued locally (will auto-flush on reconnect)."
+describe_url() {
+  local parsed slug
+  parsed="$(parse_remote_url "$1")"
+  slug="${parsed#*|}"
+  echo "${parsed%%|*}: ${slug%%|*}"
+}
+
+# Remembers per push URL what it has (only used when a remote has several)
+pushed_ref() {
+  local id
+  id="$(printf '%s' "$1" | git hash-object --stdin)"
+  echo "refs/syncalibur/pushed/${id:0:16}/$2"
+}
+
+# The push state after everything went out; files held back by a shield stay visible
+record_synced() {
+  record_push_state "IN_SYNC" "$1" "${REPO_ROOT}"
+  record_held_files || true
+}
+
+record_held_files() {
+  if [[ -n "${QUARANTINED[*]-}" ]]; then
+    record_push_state "BLOCKED_SHIELD" "${#QUARANTINED[@]} file(s) held back, the rest syncs" "${REPO_ROOT}"
+  elif [[ -n "${HELD[*]-}" ]]; then
+    record_push_state "BLOCKED_SYNTAX" "${#HELD[@]} file(s) held back, the rest syncs" "${REPO_ROOT}"
+  else
     return 1
   fi
+}
 
-  targets_desc="$(describe_push_targets_inline "${remote}")"
-  last_commit_msg="$(git log -1 --pretty=%s 2>/dev/null || echo "auto-sync")"
-  log "↗ Pushing '${branch}' -> ${targets_desc}..."
-  output="$(run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -u "${remote}" "${branch}" 2>&1)"
-  rc=$?
-  printf '%s\n' "${output}" >> "${LOG_FILE}"
+# push_to <remote or url> <branch>: one git push
+push_to() {
+  local limit="${PUSH_LIMIT:-${PUSH_TIMEOUT}}" rc=0
+  net_git "${limit}" push --recurse-submodules=on-demand -- "$1" "refs/heads/$2:refs/heads/$2" || rc=$?
+  printf '%s\n' "${RUN_OUTPUT}" 2>/dev/null >> "${LOG_FILE}"
   if (( rc == 0 )); then
-    if [[ -f "${OFFLINE_FLAG_FILE}" ]]; then
-      rm -f "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-      log "🌐 Network connectivity restored. Successfully flushed queued commits (${targets_desc})."
-    fi
-    clear_sync_failure
-    log "✓ Push succeeded (${targets_desc})."
-    send_webhook_notification "success" "✓ Syncalibur Push Succeeded ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Target: ${targets_desc} (${branch})"
+    network_result "$1" ok
+  elif (( rc == 124 )); then
+    PUSH_LIMIT="$(raise_limit "${limit}")"
+    log "▲ Push took longer than ${limit}s; the next try gets ${PUSH_LIMIT}s."
+  fi
+  return "${rc}"
+}
+
+# The branch is protected: push it under another name and open a pull request. The branch keeps its own upstream.
+push_as_pull_request() {
+  local remote="$1" branch="$2" pr_title="$3" pr_branch pr_body
+  pr_branch="sync/auto-$(date '+%Y%m%d-%H%M%S')"
+  pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${branch}" "${pr_branch}" "${pr_title}" "Protected Branch Auto-PR (\`GH006\`)")"
+  log "⇄ Branch '${branch}' is protected; pushing to '${pr_branch}' and opening templated Pull Request..."
+  net_git "${PUSH_LIMIT:-${PUSH_TIMEOUT}}" push --recurse-submodules=on-demand -- "${remote}" "refs/heads/${branch}:refs/heads/${pr_branch}" || return 1
+  if command -v gh > /dev/null 2>&1; then
+    run_captured 60 gh pr create --base "${branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" || true
+  elif command -v glab > /dev/null 2>&1; then
+    run_captured 60 glab mr create --target-branch "${branch}" --source-branch "${pr_branch}" --title "${pr_title}" --description "${pr_body}" --yes || true
+  fi
+  printf '%s\n' "${RUN_OUTPUT}" 2>/dev/null >> "${LOG_FILE}"
+  git update-ref "refs/syncalibur/pr/${branch}" "refs/heads/${branch}" 2>/dev/null || true
+  clear_sync_failure
+  log "✓ Opened templated Pull Request '${pr_branch}' -> '${branch}'."
+  send_webhook_notification "summary" "⇄ Auto-Opened Pull Request ($(basename "${REPO_ROOT}"))" "${pr_title} (${pr_branch} -> ${branch})" "${pr_body}"
+}
+
+# push_changes <remote> <branch>: pushes to every push URL of the remote and records the push state.
+#   0 = every target has the branch (or a pull request was opened)
+#   1 = failed or blocked, alert raised
+#   3 = offline, commits stay queued
+#   4 = there is no remote: commits stay local, which is not an error
+push_changes() {
+  local remote="$1" branch="${2#heads/}" url urls targets_desc last_commit_msg fetch_url="" sha rc
+  urls="$(get_push_urls "${remote}")"
+  if [[ -z "${urls}" ]]; then
+    auto_create_or_bind_remote "" "" || true
+    remote="$(get_remote)"
+    urls="$(get_push_urls "${remote}")"
+  fi
+  if [[ -z "${urls}" ]]; then
+    notice "ℹ No remote to push to; commits stay on this computer. To add one: git remote add origin <url>"
+    rm -f "${PUSH_STATE_FILE}" 2>/dev/null || true
+    return 4
+  fi
+
+  if [[ "$(git rev-parse -q --verify "refs/syncalibur/pr/${branch}")" == "$(git rev-parse -q --verify "refs/heads/${branch}")" ]]; then
+    record_synced "waiting in a pull request"
     return 0
   fi
 
-  # If push failed due to protected branch rules (GH006 / required PR review), auto-push a branch and open a templated PR!
-  if grep -qiE 'GH006|protected branch|Required status check|At least 1 approving review' <<< "${output}"; then
-    local pr_branch="sync/auto-$(date '+%Y%m%d-%H%M%S')" pr_title pr_body
-    pr_title="${last_commit_msg}"
-    pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${branch}" "${pr_branch}" "${pr_title}" "Protected Branch Auto-PR (\`GH006\`)")"
-    log "⇄ Branch '${branch}' is protected; pushing to '${pr_branch}' and opening templated Pull Request..."
-    if run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -u origin "HEAD:refs/heads/${pr_branch}" >> "${LOG_FILE}" 2>&1; then
-      if command -v gh >/dev/null 2>&1; then
-        gh pr create --base "${branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" >> "${LOG_FILE}" 2>&1 || true
-      elif command -v glab >/dev/null 2>&1; then
-        glab mr create --target-branch "${branch}" --source-branch "${pr_branch}" --title "${pr_title}" --description "${pr_body}" --yes >> "${LOG_FILE}" 2>&1 || true
-      fi
-      clear_sync_failure
-      log "✓ Opened templated Pull Request '${pr_branch}' -> '${branch}'."
-      send_webhook_notification "summary" "⇄ Auto-Opened Pull Request ($(basename "${REPO_ROOT}"))" "${pr_title} (${pr_branch} -> ${branch})" "${pr_body}"
-      return 0
-    fi
+  # Look at the remote first: it decides who has to rebase, and it may have dropped commits that must not come back
+  if (( $(date +%s) - LAST_BI_SYNC_TS > 5 )); then
+    safe_bidirectional_sync "${remote}" "${branch}" 1 || true
   fi
-
-  # If push failed due to non-fast-forward and bidirectional sync is enabled, try safe rebase & retry push!
-  if [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] && grep -qiE 'fetch first|non-fast-forward' <<< "${output}"; then
-    if safe_bidirectional_sync "${remote}" "${branch}" 1; then
-      output="$(run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -u "${remote}" "${branch}" 2>&1)"
-      rc=$?
-      printf '%s\n' "${output}" >> "${LOG_FILE}"
-      if (( rc == 0 )); then
-        if [[ -f "${OFFLINE_FLAG_FILE}" ]]; then
-          rm -f "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-          log "🌐 Network connectivity restored. Successfully flushed queued commits (${targets_desc})."
-        fi
-        clear_sync_failure
-        log "✓ Push succeeded after automatic rebase (${targets_desc})."
-        send_webhook_notification "success" "✓ Syncalibur Push Succeeded ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Rebased & pushed to ${targets_desc} (${branch})"
-        return 0
-      fi
-    else
-      return 1
-    fi
-  fi
-
-  if [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && grep -qiE 'Repository not found|project you were looking for could not be found|does not appear to be a git repository' <<< "${output}"; then
-    local url parsed provider slug created_any=0
-    while IFS= read -r url; do
-      [[ -z "${url}" ]] && continue
-      parsed="$(parse_remote_url "${url}")"
-      provider="${parsed%%|*}"
-      slug="${parsed#*|}"
-      slug="${slug%%|*}"
-      if auto_create_or_bind_remote "${slug}" "${provider}"; then
-        created_any=1
-      fi
-    done < <(get_push_urls "${remote}")
-
-    if (( created_any )); then
-      output="$(run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -u "${remote}" "${branch}" 2>&1)"
-      rc=$?
-      printf '%s\n' "${output}" >> "${LOG_FILE}"
-      if (( rc == 0 )); then
-        if [[ -f "${OFFLINE_FLAG_FILE}" ]]; then
-          rm -f "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-          log "🌐 Network connectivity restored. Successfully flushed queued commits (${targets_desc})."
-        fi
-        clear_sync_failure
-        log "✓ Push succeeded after auto-creating remote repository (${targets_desc})."
-        send_webhook_notification "success" "✓ Syncalibur Created Remote & Pushed ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Target: ${targets_desc} (${branch})"
-        return 0
-      fi
-    fi
-  fi
-
-  if (( rc == 124 )); then
-    err_summary="Push timed out after ${PUSH_TIMEOUT}s (${targets_desc})"
-    log "▲  ${err_summary}."
-  else
-    err_summary="$(push_error_summary "${output}")"
-    log "▲  Push failed: ${err_summary}"
-  fi
-
-  # Offline Network Disconnection Check: do not spam alert popup windows if offline
-  if grep -qiE 'Could not resolve host|Connection refused|Operation timed out|Failed to connect|Network is unreachable|Connection reset by peer|Connection timed out|fatal: unable to access|ssh: connect to host' <<< "${output}"; then
-    touch "${OFFLINE_FLAG_FILE}" 2>/dev/null || true
-    local unp_cnt=0
-    unp_cnt="$(unpushed_count "${remote}" "${branch}")"
-    log "☁ Offline Shield: Network disconnection detected (${err_summary}). ${unp_cnt} commit(s) safely queued locally."
+  if (( PULL_BLOCKED )); then
+    log "▲ Not pushing: ${LAST_BLOCKED}."
     return 1
   fi
 
-  trigger_failure_alert "GIT PUSH (${remote}/${branch})" "${err_summary}" "${output}" "${remote}" "${branch}"
-  return 1
+  # The URL we pull from goes first. If it refuses because somebody was faster, no other one may get our version.
+  local -a dests=() rest=()
+  local by_url=0
+  fetch_url="$(git remote get-url -- "$(get_fetch_remote "${remote}")" 2>/dev/null || true)"
+  while IFS= read -r url; do
+    [[ -n "${url}" ]] || continue
+    if [[ "${url}" == "${fetch_url}" ]]; then dests+=("${url}"); else rest+=("${url}"); fi
+  done <<< "${urls}"
+  dests=(${dests[@]+"${dests[@]}"} ${rest[@]+"${rest[@]}"})
+  if (( ${#dests[@]} > 1 )); then by_url=1; else dests=("${remote}"); fi
+
+  targets_desc="$(describe_push_targets_inline "${remote}")"
+  last_commit_msg="$(git log -1 --no-show-signature --pretty=%s "refs/heads/${branch}" 2>/dev/null || echo "auto-sync")"
+
+  local dest first=1 name failed="" offline="" fail_output="" summary="" failed_count=0 announced=0
+  for dest in "${dests[@]}"; do
+    sha="$(git rev-parse -q --verify "refs/heads/${branch}")"
+    name="${targets_desc}"
+    if (( by_url )); then
+      name="$(describe_url "${dest}")"
+      if [[ "$(git rev-parse -q --verify "$(pushed_ref "${dest}" "${branch}")")" == "${sha}" ]]; then
+        first=0
+        continue
+      fi
+    fi
+    if ! check_network_liveness "${dest}"; then
+      offline="${offline:+${offline}, }${name}"
+      first=0
+      continue
+    fi
+    if (( ! announced )); then
+      announced=1
+      record_push_state "PUSHING" "${targets_desc}" "${REPO_ROOT}"
+    fi
+    log "↗ Pushing '${branch}' -> ${name}..."
+    rc=0
+    push_to "${dest}" "${branch}" || rc=$?
+
+    if (( rc && first )); then
+      if grep -qiE 'GH006|protected branch|Required status check|At least 1 approving review' <<< "${RUN_OUTPUT}"; then
+        if push_as_pull_request "$(get_fetch_remote "${remote}")" "${branch}" "${last_commit_msg}"; then
+          record_synced "Pull Request for '${branch}' opened"
+          return 0
+        fi
+      elif [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+        summary="${RUN_OUTPUT}"
+        if safe_bidirectional_sync "${remote}" "${branch}" 1; then
+          sha="$(git rev-parse -q --verify "refs/heads/${branch}")"
+          rc=0
+          push_to "${dest}" "${branch}" || rc=$?
+        elif (( PULL_BLOCKED )); then
+          return 1
+        else
+          RUN_OUTPUT="${summary}"
+        fi
+      elif [[ "${AUTO_CREATE_REMOTE}" == "true" ]] \
+        && grep -qiE 'Repository not found|project you were looking for could not be found|does not appear to be a git repository' <<< "${RUN_OUTPUT}"; then
+        summary="${RUN_OUTPUT}"
+        if create_missing_remotes "${remote}"; then
+          rc=0
+          push_to "${dest}" "${branch}" || rc=$?
+        else
+          RUN_OUTPUT="${summary}"
+        fi
+      fi
+    fi
+
+    if (( rc == 0 )); then
+      if (( by_url )); then
+        git update-ref "$(pushed_ref "${dest}" "${branch}")" "${sha}" 2>/dev/null || true
+      fi
+      note_pushed "${dest}" "${branch}" "${sha}" "${remote}" "${fetch_url}"
+    elif (( rc != 124 )) && is_offline_error "${RUN_OUTPUT}"; then
+      network_result "${dest}" offline
+      offline="${offline:+${offline}, }${name}"
+    else
+      if (( rc == 124 )); then
+        summary="the push takes too long"
+      elif (( by_url && ! first )) && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+        summary="it has commits that the others don't have"
+      else
+        summary="$(push_error_summary "${RUN_OUTPUT}")"
+      fi
+      failed="${failed:+${failed}; }${name}: ${summary}"
+      failed_count=$(( failed_count + 1 ))
+      fail_output="${fail_output:+${fail_output}$'\n'}${RUN_OUTPUT}"
+      # Refused by the one we pull from: wait until that is settled
+      if (( first && by_url )) && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+        break
+      fi
+    fi
+    first=0
+  done
+
+  if [[ -n "${failed}" ]]; then
+    if (( by_url )); then
+      summary="Push failed for ${failed_count} of ${#dests[@]} targets: ${failed}"
+    else
+      summary="Push failed: ${summary}"
+    fi
+    log "▲ ${summary}"
+    record_push_state "FAILED" "${summary//$'\n'/ }" "${REPO_ROOT}"
+    grep -qsF -- "${summary}" "${FAIL_REPORT_FILE}" \
+      || trigger_failure_alert "GIT PUSH (${remote}/${branch})" "${summary}" "${fail_output}" "${remote}" "${branch}"
+    return 1
+  fi
+
+  if [[ -n "${offline}" ]]; then
+    if (( by_url )) && [[ "${offline}" != "${targets_desc}" ]]; then
+      notice "☁ Not reachable: ${offline}. It gets the commits as soon as it is back."
+      record_push_state_once "OFFLINE" "not reachable: ${offline}"
+    else
+      went_offline "${remote}" "${branch}"
+    fi
+    return 3
+  fi
+
+  back_online
+  if (( by_url )); then
+    # Only now: unpushed_count looks at this ref, and it must not say 0 while one URL is behind
+    git update-ref "refs/remotes/${remote}/${branch}" "${sha}" 2>/dev/null || true
+  fi
+  if [[ -z "$(git config --get "branch.${branch}.remote")" ]]; then
+    git config "branch.${branch}.remote" "${remote}"
+    git config "branch.${branch}.merge" "refs/heads/${branch}"
+  fi
+  clear_sync_failure
+  record_synced "${targets_desc}"
+  log "✓ Push succeeded (${targets_desc})."
+  send_webhook_notification "success" "✓ Syncalibur Push Succeeded ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Target: ${targets_desc} (${branch})"
+  return 0
+}
+
+# note_pushed <remote or url> <branch> <commit> <remote> <fetch url>: after a push to the place we pull from, that is
+# also the last remote state we know
+note_pushed() {
+  local fetch_remote push_url="$1"
+  fetch_remote="$(get_fetch_remote "$4")"
+  [[ "$1" == "$4" ]] && push_url="$(get_push_urls "$4" | head -n 1)"
+  [[ "$1" == "${fetch_remote}" || "${push_url}" == "$5" ]] || return 0
+  git update-ref "refs/remotes/${fetch_remote}/$2" "$3" 2>/dev/null || true
+  git update-ref "refs/syncalibur/upstream/${fetch_remote}/$2" "$3" 2>/dev/null || true
+}
+
+create_missing_remotes() {
+  local url parsed slug created=1
+  while IFS= read -r url; do
+    [[ -n "${url}" ]] || continue
+    parsed="$(parse_remote_url "${url}")"
+    slug="${parsed#*|}"
+    auto_create_or_bind_remote "${slug%%|*}" "${parsed%%|*}" && created=0
+  done < <(get_push_urls "$1")
+  return "${created}"
 }
 
 # ==============================================================================
