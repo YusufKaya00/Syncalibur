@@ -20,7 +20,23 @@ set -uo pipefail
 # NOTE: `set -e` is intentionally omitted. The daemon loop must survive
 # transient git/network errors rather than exiting unexpectedly.
 
+# macOS ships bash 3.2. Everything here also runs on that, but a newer bash is used when one is installed.
+if (( ${BASH_VERSINFO[0]:-0} < 4 )); then
+  for newer_bash in /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash "${HOME}/.local/bin/bash" \
+    "${HOME}/.nix-profile/bin/bash" /run/current-system/sw/bin/bash; do
+    if [[ -x "${newer_bash}" ]] && "${newer_bash}" -c '(( BASH_VERSINFO[0] >= 4 ))' 2>/dev/null; then
+      exec "${newer_bash}" "${BASH_SOURCE[0]}" "$@"
+    fi
+  done
+fi
+
+# With CDPATH set, `cd` prints the folder it picked, which would end up in captured paths
+unset CDPATH
 export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/c/Program Files/Go/bin:/c/Go/bin:${PATH}"
+# A service or cron job does not read ~/.profile, where Go's installer adds its folder
+for go_bin_dir in /usr/local/go/bin "${HOME}/go/bin" "${HOME}/.local/go/bin" "${HOME}"/sdk/go*/bin /snap/bin; do
+  [[ -d "${go_bin_dir}" && ":${PATH}:" != *":${go_bin_dir}:"* ]] && PATH="${PATH}:${go_bin_dir}"
+done
 SYNCALIBUR_PLATFORM_VERSION="v2.28.2"
 export GIT_TERMINAL_PROMPT=0
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new}"
@@ -42,22 +58,21 @@ normalize_path_input() {
 }
 
 resolve_path() {
-  local target="$1"
+  local target="$1" link dir base hops=0
+  # A chain of links (package managers, dotfile tools) must lead to the real install folder
+  while [[ -L "${target}" && ! -d "${target}" ]] && (( hops < 20 )); do
+    link="$(readlink "${target}" 2>/dev/null)" || break
+    [[ "${link}" == /* ]] || link="$(dirname "${target}")/${link}"
+    target="${link}"
+    hops=$(( hops + 1 ))
+  done
   if [[ -d "${target}" ]]; then
     (cd "${target}" 2>/dev/null && pwd -P)
     return
   fi
-  local dir base
-  dir="$(dirname "${target}")"
   base="$(basename "${target}")"
-  if [[ -L "${target}" ]] && command -v readlink >/dev/null 2>&1; then
-    local link
-    link="$(readlink "${target}")"
-    [[ "${link}" == /* ]] || link="${dir}/${link}"
-    dir="$(dirname "${link}")"
-    base="$(basename "${link}")"
-  fi
-  (cd "${dir}" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "${base}")
+  dir="$(cd "$(dirname "${target}")" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "${dir%/}" "${base}"
 }
 
 if stat -c '%s' . >/dev/null 2>&1; then
@@ -112,12 +127,19 @@ safe_sed_i() {
 }
 
 mask_sensitive_text() {
-  local text="$1"
-  # Redact credentials in URLs: https://user:pass@host or https://token@host -> https://***@host
-  text="$(sed -E 's#(https?://)[^/@[:space:]]+@#\1***@#g' <<< "${text}")"
-  # Redact common tokens: ghp_*, github_pat_*, glpat-*, sk-*
-  text="$(sed -E 's#ghp_[A-Za-z0-9]{36}#ghp_***#g; s#github_pat_[A-Za-z0-9_]{82}#github_pat_***#g; s#glpat-[A-Za-z0-9_-]{20,}#glpat-***#g; s#sk-[A-Za-z0-9_-]{32,}#sk-***#g' <<< "${text}")"
-  echo "${text}"
+  # Keep in step with sanitizeTelemetryDetails in the engine, which masks again before sending
+  sed -E \
+    -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g' \
+    -e 's#(hooks\.slack\.com/services/|discord(app)?\.com/api/webhooks/)[^[:space:]]+#\1***#g' \
+    -e 's#(gh[opusr]_|github_pat_|glpat-|npm_|[sr]k_(live|test)_|xox[a-z]-)[A-Za-z0-9_-]{10,}#\1***#g' \
+    -e 's#(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}#\1sk-***#g' \
+    -e 's#(AKIA|ASIA)[A-Z0-9]{16}#\1***#g' \
+    -e 's#AIza[A-Za-z0-9_-]{30,}#AIza***#g' \
+    -e 's#eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)?#eyJ***#g' \
+    -e 's#(^|[^0-9])[0-9]{8,10}:[A-Za-z0-9_-]{30,}#\1***#g' \
+    -e 's#([Aa]uthorization:?[[:space:]]*([Bb]asic|[Bb]earer|[Tt]oken))[[:space:]]+[^[:space:]]+#\1 ***#g' \
+    -e "s#(([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[\"']?[[:space:]]*[=:][[:space:]]*)[^[:space:]]+#\\1***#g" \
+    <<< "$1"
 }
 
 run_with_timeout() {
@@ -187,41 +209,113 @@ if [[ "${OS_KERNEL}" =~ ^(MINGW|MSYS|CYGWIN) ]]; then
 fi
 FLEET_LIST_FILE="${SYNCALIBUR_FLEET_LIST:-${SCRIPT_DIR}/repos.list}"
 SELF_REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || echo "")"
+# An unpacked copy inside some other repository is not a clone of Syncalibur: never update or version that repository
+[[ -n "${SELF_REPO_ROOT}" && "${SELF_REPO_ROOT}" -ef "${SCRIPT_DIR}" ]] || SELF_REPO_ROOT=""
 
 resolve_syncalibur_platform_version() {
-  local dyn_tag=""
-  local search_dirs=("${SELF_REPO_ROOT:-}" "${SCRIPT_DIR:-}" "/home/ysf/Syncalibur" ".")
-  for d in "${search_dirs[@]}"; do
-    if [[ -n "${d}" && -d "${d}/.git" ]]; then
-      dyn_tag="$(git -C "${d}" tag -l "v*" --sort=-v:refname 2>/dev/null | head -n1)"
-      if [[ -n "${dyn_tag}" ]]; then
-        # Untagged releases must not report an older tag than the pinned constant
-        printf '%s\n' "${dyn_tag}" "${SYNCALIBUR_PLATFORM_VERSION:-v0.0.0}" | sort -V | tail -n1
-        return 0
-      fi
-    fi
-  done
-  printf '%s\n' "${SYNCALIBUR_PLATFORM_VERSION:-v2.28.2}"
+  local tag=""
+  # Only Syncalibur's own tags: the folder a command runs in has the user's project tags
+  if [[ -n "${SELF_REPO_ROOT}" ]]; then
+    tag="$(git -C "${SELF_REPO_ROOT}" tag -l "v*" --sort=-v:refname 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)"
+  fi
+  # Untagged releases must not report an older tag than the pinned constant
+  printf '%s\n%s\n' "${tag}" "${SYNCALIBUR_PLATFORM_VERSION}" | awk '
+    /^v[0-9]/ {
+      split(substr($0, 2), p, /[.-]/)
+      n = p[1] * 10000000000 + p[2] * 100000 + p[3]
+      if (best == "" || n > max) { max = n; best = $0 }
+    }
+    END { print best }'
 }
 SYNCALIBUR_PLATFORM_VERSION="$(resolve_syncalibur_platform_version)"
 
-# Ensure the native Go binary (`bin/syncalibur`, which registers as `syncalibur` in top/htop/ps/Task Manager) is compiled and up to date
+engine_is_stale() {
+  local src
+  # Builtins only: this runs many times per sync cycle
+  for src in "${SCRIPT_DIR}"/cmd/syncalibur-engine/*.go "${SCRIPT_DIR}/go.mod"; do
+    [[ "${src}" == *_test.go ]] && continue
+    [[ "${src}" -nt "${GO_ENGINE_BIN}" ]] && return 0
+  done
+  return 1
+}
+
+go_install_hint() {
+  case "${OS_KERNEL}" in
+    Darwin*) echo "brew install go   (or https://go.dev/dl)" ;;
+    MINGW* | MSYS* | CYGWIN*) echo "winget install GoLang.Go   (or https://go.dev/dl)" ;;
+    *)
+      if command -v apt-get >/dev/null 2>&1; then echo "sudo apt install golang-go   (or https://go.dev/dl)"
+      elif command -v dnf >/dev/null 2>&1; then echo "sudo dnf install golang   (or https://go.dev/dl)"
+      elif command -v pacman >/dev/null 2>&1; then echo "sudo pacman -S go"
+      elif command -v apk >/dev/null 2>&1; then echo "sudo apk add go"
+      else echo "https://go.dev/dl"
+      fi
+      ;;
+  esac
+}
+
+# Builds next to the running engine and swaps it in only when it works, so a broken update keeps the old engine.
+# A failure is remembered in bin/.build-failed (with the compiler's output), or every command would build again.
+build_go_engine() {
+  local bin_dir="${GO_ENGINE_BIN%/*}" suffix="" lock failed new started owner out rc=1
+  failed="${bin_dir}/.build-failed"
+  lock="${bin_dir}/.build.lock"
+  started="${bin_dir}/.build-start.$$"
+  [[ "${GO_ENGINE_BIN}" == *.exe ]] && suffix=".exe"
+  new="${GO_ENGINE_BIN%.exe}.new.$$${suffix}"
+  mkdir -p "${bin_dir}" 2>/dev/null
+  [[ -w "${bin_dir}" ]] || return 1
+
+  if [[ -f "${failed}" && -z "$(find "${SCRIPT_DIR}/cmd/syncalibur-engine" "${SCRIPT_DIR}/go.mod" -newer "${failed}" 2>/dev/null)" \
+    && -z "$(find "${failed}" -mmin +10 2>/dev/null)" ]]; then
+    return 1
+  fi
+
+  while ! (set -o noclobber; echo "$$" > "${lock}") 2>/dev/null; do
+    owner="$(cat "${lock}" 2>/dev/null)"
+    if [[ -n "$(find "${lock}" -mmin +10 2>/dev/null)" ]] || { [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2>/dev/null; }; then
+      rm -f "${lock}"
+      continue
+    fi
+    # Somebody else is building: the old engine will do until then
+    [[ -x "${GO_ENGINE_BIN}" ]] && return 0
+    sleep 1
+  done
+  if [[ -x "${GO_ENGINE_BIN}" ]] && ! engine_is_stale; then
+    rm -f "${lock}"
+    return 0
+  fi
+
+  : > "${started}"
+  # A caller's git variables (hooks) or a repository git distrusts must not break the build
+  if out="$(cd "${SCRIPT_DIR}" && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
+    && { go build -ldflags="-s -w" -o "${new}" ./cmd/syncalibur-engine 2>/dev/null \
+      || go build -buildvcs=false -ldflags="-s -w" -o "${new}" ./cmd/syncalibur-engine; } 2>&1)" \
+    && [[ -x "${new}" ]] && "${new}" version >/dev/null 2>&1; then
+    # Sources saved while the build ran have to count as newer
+    touch -r "${started}" "${new}" 2>/dev/null || true
+    # Windows can't replace a running program, but it can rename it
+    if mv -f "${new}" "${GO_ENGINE_BIN}" 2>/dev/null \
+      || { mv -f "${GO_ENGINE_BIN}" "${GO_ENGINE_BIN}.old" && mv -f "${new}" "${GO_ENGINE_BIN}"; } 2>/dev/null; then
+      rc=0
+      rm -f "${failed}"
+      ln -sf "${GO_ENGINE_BIN##*/}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || cp -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || true
+    fi
+  else
+    printf '%s\n' "${out:-the new engine did not start}" > "${failed}" 2>/dev/null || true
+  fi
+  rm -f "${new}" "${started}" "${lock}"
+  return "${rc}"
+}
+
+# The engine (secret scan, syntax check, cockpit) is built on this machine from cmd/syncalibur-engine.
+# 0 = there is an engine to use, possibly the previous one when the build failed.
 ensure_go_engine() {
-  if [[ -x "${GO_ENGINE_BIN}" ]]; then
-    if [[ ! -f "${GO_ENGINE_SRC}" ]] || (( $(file_mtime_epoch "${GO_ENGINE_BIN}") >= $(file_mtime_epoch "${GO_ENGINE_SRC}") )); then
-      [[ -e "${GO_ENGINE_COMPAT_BIN}" ]] || ln -sf "syncalibur" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || cp -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || true
-      return 0
-    fi
-  fi
-  if command -v go >/dev/null 2>&1 && [[ -f "${GO_ENGINE_SRC}" ]]; then
-    mkdir -p "$(dirname "${GO_ENGINE_BIN}")" 2>/dev/null || true
-    if (cd "${SCRIPT_DIR}" && go build -ldflags="-s -w" -o "${GO_ENGINE_BIN}" ./cmd/syncalibur-engine 2>/dev/null); then
-      ln -sf "syncalibur" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || cp -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || true
-      return 0
-    fi
-  fi
   if [[ ! -x "${GO_ENGINE_BIN}" && -x "${GO_ENGINE_COMPAT_BIN}" ]]; then
-    cp -f "${GO_ENGINE_COMPAT_BIN}" "${GO_ENGINE_BIN}" 2>/dev/null || true
+    cp -p "${GO_ENGINE_COMPAT_BIN}" "${GO_ENGINE_BIN}.tmp.$$" 2>/dev/null && mv -f "${GO_ENGINE_BIN}.tmp.$$" "${GO_ENGINE_BIN}" 2>/dev/null
+  fi
+  if [[ -f "${GO_ENGINE_SRC}" ]] && { [[ ! -x "${GO_ENGINE_BIN}" ]] || engine_is_stale; } && command -v go >/dev/null 2>&1; then
+    build_go_engine
   fi
   [[ -x "${GO_ENGINE_BIN}" ]]
 }
@@ -236,6 +330,7 @@ CONFIG_KEYS=" SYNCALIBUR_REPO_PATH SYNCALIBUR_REPO_DIR SYNCALIBUR_AUTO_CREATE_RE
   SYNCALIBUR_USE_FS_EVENTS SYNCALIBUR_FLEET_LIST
   SYNCALIBUR_SERVICE_NAME SYNCALIBUR_REMOTE SYNCALIBUR_POLL_INTERVAL
   SYNCALIBUR_DEBOUNCE_WAIT SYNCALIBUR_MAX_DEBOUNCE SYNCALIBUR_MAX_FILE_SIZE_MB SYNCALIBUR_SENSITIVE_PATTERNS
+  SYNCALIBUR_BINARY_PATTERNS
   SYNCALIBUR_PROTECT_SYNTAX SYNCALIBUR_SECRET_SHIELD SYNCALIBUR_DISABLE_SHIELDS SYNCALIBUR_SHIELD SYNCALIBUR_SMART_STAGING
   SYNCALIBUR_MODE SYNCALIBUR_BURST_COOLDOWN SYNCALIBUR_TIDY_THRESHOLD SYNCALIBUR_AUTO_TIDY SYNCALIBUR_AUTO_PR
   SYNCALIBUR_RETRY_BASE SYNCALIBUR_RETRY_MAX SYNCALIBUR_PUSH_TIMEOUT SYNCALIBUR_LOG_MAX_KB
@@ -244,42 +339,176 @@ CONFIG_KEYS=" SYNCALIBUR_REPO_PATH SYNCALIBUR_REPO_DIR SYNCALIBUR_AUTO_CREATE_RE
   AUTO_SYNC_DEBOUNCE_WAIT AUTO_SYNC_MAX_DEBOUNCE AUTO_SYNC_MAX_FILE_SIZE_MB AUTO_SYNC_SENSITIVE_PATTERNS
   AUTO_SYNC_RETRY_BASE AUTO_SYNC_RETRY_MAX AUTO_SYNC_PUSH_TIMEOUT AUTO_SYNC_LOG_MAX_KB "
 
+# What a repository's own .syncalibur may set. That file is synced and anyone who can push can change it, so it gets
+# preferences only: nothing that weakens the shields, sends data elsewhere, opens PRs or creates remotes.
+REPO_CONFIG_KEYS=" SYNCALIBUR_MODE SYNCALIBUR_BIDIRECTIONAL SYNCALIBUR_REMOTE
+  SYNCALIBUR_POLL_INTERVAL SYNCALIBUR_PULL_INTERVAL SYNCALIBUR_DEBOUNCE_WAIT SYNCALIBUR_MAX_DEBOUNCE SYNCALIBUR_BURST_COOLDOWN
+  SYNCALIBUR_SEMANTIC_COMMITS SYNCALIBUR_COMMIT_STYLE SYNCALIBUR_SMART_STAGING SYNCALIBUR_AUTO_TIDY SYNCALIBUR_TIDY_THRESHOLD "
+
+# Config warnings would show up in every shell prompt
+CONFIG_QUIET=0
+[[ "${1:-}" == "prompt" ]] && CONFIG_QUIET=1
+
+CONFIG_WARNED=""
+config_warn() {
+  (( CONFIG_QUIET )) && return 0
+  [[ $'\n'"${CONFIG_WARNED}"$'\n' == *$'\n'"$*"$'\n'* ]] && return 0
+  CONFIG_WARNED="${CONFIG_WARNED}"$'\n'"$*"
+  echo "▲  $*" >&2
+}
+
+# number_setting <variable> <setting name> <value> <default> <minimum>
+# A typo in a file that may have come from another machine must not stop the daemon: say so and use the default.
+number_setting() {
+  local value="$3"
+  if ! [[ "${value}" =~ ^[0-9]+$ ]] || (( ${#value} > 9 )); then
+    config_warn "$2='${value}' is not a usable whole number; using $4."
+    value="$4"
+  fi
+  value=$(( 10#${value} ))
+  if (( value < $5 )); then
+    config_warn "$2=${value} is too low; using $5."
+    value="$5"
+  fi
+  printf -v "$1" '%s' "${value}"
+}
+
+# A remote name ends up as a git argument, where "--receive-pack=<command>" would run a command and a URL would
+# send the notes to somebody else.
+is_known_remote() {
+  [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] || return 1
+  git -C "$2" remote 2>/dev/null | grep -Fx -- "$1" >/dev/null
+}
+
+# load_config <file> [1]: with 1 the file belongs to a repository; it wins, but only for REPO_CONFIG_KEYS.
 load_config() {
-  local file="$1" allow_override="${2:-0}" line key value n=0 is_set=0
+  local file="$1" from_repo="${2:-0}" line key value n=0 is_set=0 loaded=" "
+  local line_re='^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$'
+  local dquoted_re='^"([^"]*)"[[:space:]]*(#.*)?$' squoted_re="^'([^']*)'[[:space:]]*(#.*)?\$"
+  local short_re='^(MODE|BURST_COOLDOWN|TIDY_THRESHOLD|AUTO_TIDY|AUTO_PR|PROTECT_SYNTAX|SECRET_SHIELD|REMOTE|BIDIRECTIONAL|POLL_INTERVAL|PULL_INTERVAL|DEBOUNCE_WAIT|MAX_DEBOUNCE|SEMANTIC_COMMITS|COMMIT_STYLE|SMART_STAGING)$'
   [[ -f "${file}" ]] || return 0
   while IFS= read -r line || [[ -n "${line}" ]]; do
     n=$(( n + 1 ))
     line="${line%$'\r'}"
     [[ "${line}" =~ ^[[:space:]]*(#|$) ]] && continue
-    if ! [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
-      echo "▲  ${file}:${n}: ignoring malformed line: ${line}" >&2
+    if ! [[ "${line}" =~ ${line_re} ]]; then
+      config_warn "${file}:${n}: not a KEY=value line (ignored)."
       continue
     fi
     key="${BASH_REMATCH[2]}"
     value="${BASH_REMATCH[3]}"
-    if [[ "${key}" =~ ^(MODE|BURST_COOLDOWN|TIDY_THRESHOLD|AUTO_TIDY|AUTO_PR|PROTECT_SYNTAX|SECRET_SHIELD|REMOTE|BIDIRECTIONAL|POLL_INTERVAL)$ ]]; then
-      key="SYNCALIBUR_${key}"
-    fi
+    [[ "${key}" =~ ${short_re} ]] && key="SYNCALIBUR_${key}"
     if [[ "${CONFIG_KEYS}" != *[[:space:]]"${key}"[[:space:]]* ]]; then
-      echo "▲  ${file}:${n}: unknown key '${key}' (ignored)" >&2
+      config_warn "${file}:${n}: unknown key '${key}' (ignored)"
       continue
     fi
-    if [[ "${value}" =~ ^\"(.*)\"[[:space:]]*(#.*)?$ || "${value}" =~ ^\'(.*)\'[[:space:]]*(#.*)?$ ]]; then
+
+    if [[ "${value}" =~ ${dquoted_re} || "${value}" =~ ${squoted_re} ]]; then
       value="${BASH_REMATCH[1]}"
     else
+      [[ "${value}" == "#"* ]] && value=""
       value="${value%%[[:space:]]#*}"
       value="${value%"${value##*[![:space:]]}"}"
-    fi
-    if (( allow_override )); then
-      if [[ "${key}" =~ ^(SYNCALIBUR_SECRET_SHIELD|SYNCALIBUR_DISABLE_SHIELDS|SYNCALIBUR_SHIELD|SYNCALIBUR_PROTECT_SYNTAX|SYNCALIBUR_WEBHOOK_URL|SYNCALIBUR_TELEGRAM_BOT_TOKEN|SYNCALIBUR_TELEGRAM_CHAT_ID|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN)$ ]]; then
-        echo "▲  ${file}:${n}: security setting '${key}' cannot be overridden by repo-level config (ignored)" >&2
-        continue
+      # A path with a quote in it, written as "a"b"
+      if (( ${#value} >= 2 )) && [[ "${value}" == \"*\" || "${value}" == \'*\' ]]; then
+        value="${value:1:${#value}-2}"
       fi
     fi
-    eval "[[ -n \"\${${key}+x}\" ]] && is_set=1 || is_set=0"
-    (( is_set && ! allow_override )) && continue
+
+    if (( from_repo )); then
+      if [[ "${REPO_CONFIG_KEYS}" != *[[:space:]]"${key}"[[:space:]]* ]]; then
+        config_warn "${file}:${n}: '${key}' can only be set in your own syncalibur.env, not by a repository (ignored)."
+        continue
+      fi
+      if [[ "${key}" == "SYNCALIBUR_REMOTE" && -n "${value}" ]] && ! is_known_remote "${value}" "${file%/*}"; then
+        config_warn "${file}:${n}: REMOTE must be the name of a remote of this repository (ignored)."
+        continue
+      fi
+    else
+      # The environment wins over the file; inside the file the last line wins
+      eval "[[ -n \"\${${key}+x}\" ]] && is_set=1 || is_set=0"
+      (( is_set )) && [[ "${loaded}" != *" ${key} "* ]] && continue
+    fi
+    loaded="${loaded}${key} "
     printf -v "${key}" '%s' "${value}"
   done < "${file}"
+  (( from_repo )) && REPO_CONFIG_LOADED="${loaded}"
+  return 0
+}
+
+# The repository named in the config file itself, whatever the environment of this process says: the installed
+# service reads the file, a fleet daemon gets its repository through the environment.
+configured_repo_path() {
+  (
+    unset SYNCALIBUR_REPO_PATH SYNCALIBUR_REPO_DIR AUTO_SYNC_REPO_PATH
+    CONFIG_QUIET=1
+    load_config "${CONFIG_FILE}"
+    path="$(normalize_path_input "${SYNCALIBUR_REPO_PATH:-${SYNCALIBUR_REPO_DIR:-${AUTO_SYNC_REPO_PATH:-${SCRIPT_DIR}}}}")"
+    [[ "${path}" == /* ]] || path="$(dirname "${CONFIG_FILE:-${SCRIPT_PATH}}")/${path}"
+    printf '%s\n' "${path}"
+  )
+}
+
+# ------------------------------------------------------------------------------
+# Fleet list: one repository per line, "/path/to/repo [mode=manual] [remote=upstream]"
+# ------------------------------------------------------------------------------
+
+# Splits a line into FLEET_PATH, FLEET_MODE and FLEET_REMOTE. Paths may contain spaces, '#', '+' and brackets, so
+# only known attributes at the end of the line are taken off. Returns 1 for blank lines and comments.
+parse_fleet_line() {
+  local line="$1" attr_re='^(.*[^[:space:]])[[:space:]]+\[?(mode|remote|interval)=([^][:space:]]*)\]?$'
+  local word_re='^(.*[^[:space:]])[[:space:]]+(autopilot|manual|idle|sentinel|instant-push|instant|stream|continuous|commit-generator|commit-gen|developer|devops|pr)$'
+  local comment_re='^(.*[^[:space:]])[[:space:]]+#'
+  FLEET_PATH="" FLEET_MODE="" FLEET_REMOTE=""
+  line="${line%$'\r'}"
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  [[ -z "${line}" || "${line}" == "#"* ]] && return 1
+  # shellcheck disable=SC2088 # a literal ~ from the file
+  [[ "${line}" == "~" || "${line}" == "~/"* ]] && line="${HOME}${line:1}"
+  while true; do
+    while [[ "${line}" =~ ${attr_re} ]]; do
+      line="${BASH_REMATCH[1]}"
+      case "${BASH_REMATCH[2]}" in
+        mode) FLEET_MODE="${BASH_REMATCH[3]}" ;;
+        remote) FLEET_REMOTE="${BASH_REMATCH[3]}" ;;
+      esac
+    done
+    [[ -d "${line}" ]] && break
+    # Not a folder. Older lists have the mode as a bare word, and people write comments behind the path
+    if [[ "${line}" =~ ${word_re} ]] && [[ -d "${BASH_REMATCH[1]}" ]]; then
+      FLEET_MODE="${BASH_REMATCH[2]}"
+      line="${BASH_REMATCH[1]}"
+      break
+    fi
+    [[ "${line}" =~ ${comment_re} ]] || break
+    # Attributes seen so far were part of the comment
+    line="${BASH_REMATCH[1]}" FLEET_MODE="" FLEET_REMOTE=""
+  done
+  [[ "${line}" == "/" ]] || line="${line%/}"
+  FLEET_PATH="${line}"
+  case "${FLEET_MODE}" in
+    "") ;;
+    manual | idle | sentinel) FLEET_MODE="manual" ;;
+    *) FLEET_MODE="autopilot" ;;
+  esac
+  return 0
+}
+
+same_path() {
+  [[ "$1" == "$2" || "$1" -ef "$2" ]]
+}
+
+# Finds the entry for a repository and sets FLEET_PATH, FLEET_MODE and FLEET_REMOTE from it
+fleet_lookup() {
+  local line
+  if [[ -f "${FLEET_LIST_FILE}" ]]; then
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      parse_fleet_line "${line}" && same_path "${FLEET_PATH}" "$1" && return 0
+    done < "${FLEET_LIST_FILE}"
+  fi
+  FLEET_PATH="" FLEET_MODE="" FLEET_REMOTE=""
+  return 1
 }
 
 
@@ -287,25 +516,26 @@ DEFAULT_ENV_FILE="${SCRIPT_DIR}/syncalibur.env"
 EXAMPLE_ENV_FILE="${SCRIPT_DIR}/syncalibur.env.example"
 
 if [[ -z "${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-}}" && ! -f "${DEFAULT_ENV_FILE}" && -f "${EXAMPLE_ENV_FILE}" ]]; then
-  cp "${EXAMPLE_ENV_FILE}" "${DEFAULT_ENV_FILE}" 2>/dev/null || true
+  # It is going to hold tokens
+  cp "${EXAMPLE_ENV_FILE}" "${DEFAULT_ENV_FILE}" 2>/dev/null && chmod 600 "${DEFAULT_ENV_FILE}" 2>/dev/null || true
 fi
 
 CONFIG_FILE="${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-${DEFAULT_ENV_FILE}}}"
 
 save_repo_path_to_env() {
-  local target_path="$1"
+  local target_path="$1" updated
   local env_file="${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-${DEFAULT_ENV_FILE}}}"
   if [[ ! -f "${env_file}" && -f "${EXAMPLE_ENV_FILE}" ]]; then
-    cp "${EXAMPLE_ENV_FILE}" "${env_file}" 2>/dev/null || true
+    cp "${EXAMPLE_ENV_FILE}" "${env_file}" 2>/dev/null && chmod 600 "${env_file}" 2>/dev/null || true
   fi
   if [[ -f "${env_file}" ]]; then
-    local tmp
-    tmp="$(mktemp)"
-    awk -v new_path="${target_path}" '
+    # Through the environment, because awk -v would interpret backslashes in the path. Written in place, so that
+    # permissions and a symlinked config survive.
+    if ! updated="$(NEW_PATH="${target_path}" awk '
       BEGIN { replaced = 0 }
-      /^[[:space:]]*(export[[:space:]]+)?(SYNCALIBUR_REPO_PATH|AUTO_SYNC_REPO_PATH)=/ {
+      /^[[:space:]]*(export[[:space:]]+)?(SYNCALIBUR_REPO_PATH|AUTO_SYNC_REPO_PATH)[[:space:]]*=/ {
         if (!replaced) {
-          printf "SYNCALIBUR_REPO_PATH=\"%s\"\n", new_path
+          printf "SYNCALIBUR_REPO_PATH=\"%s\"\n", ENVIRON["NEW_PATH"]
           replaced = 1
         }
         next
@@ -313,11 +543,13 @@ save_repo_path_to_env() {
       { print }
       END {
         if (!replaced) {
-          printf "SYNCALIBUR_REPO_PATH=\"%s\"\n", new_path
+          printf "SYNCALIBUR_REPO_PATH=\"%s\"\n", ENVIRON["NEW_PATH"]
         }
       }
-    ' "${env_file}" > "${tmp}"
-    mv "${tmp}" "${env_file}"
+    ' "${env_file}")" || ! printf '%s\n' "${updated}" > "${env_file}"; then
+      echo "✕ Could not write '${env_file}'." >&2
+      exit 1
+    fi
   else
     cat > "${env_file}" << EOF
 # Syncalibur local configuration (gitignored)
@@ -334,15 +566,44 @@ EOF
   SYNCALIBUR_REPO_PATH="${target_path}"
 }
 
-if [[ "${1:-}" == "install" && -n "${2:-}" ]]; then
-  INSTALL_ARG_PATH="$(normalize_path_input "${2}")"
-  mkdir -p "${INSTALL_ARG_PATH}" 2>/dev/null || true
-  if [[ ! -d "${INSTALL_ARG_PATH}" ]]; then
-    echo "✕ Specified directory does not exist and could not be created: ${2}" >&2
-    exit 1
+# The home folder, / and folders above home hold keys, tokens and every other project
+is_too_broad_to_watch() {
+  local dir home
+  dir="$(resolve_path "$1")"
+  home="$(resolve_path "${HOME}")"
+  [[ "${dir}" == "/" || "${dir}" == "${home}" || "${home}" == "${dir%/}/"* ]]
+}
+
+refuse_too_broad() {
+  is_too_broad_to_watch "$1" || return 0
+  echo "✕ Not watching '$1': everything below it would be committed, private keys and other projects included." >&2
+  echo "  Choose one project: syncalibur install /path/to/repo   (if you are sure: add --force)" >&2
+  exit 1
+}
+
+INSTALL_FORCE=0
+if [[ "${1:-}" == "install" ]]; then
+  INSTALL_ARG_PATH="" INSTALL_HELP=0
+  for arg in "${@:2}"; do
+    case "${arg}" in
+      --force) INSTALL_FORCE=1 ;;
+      -h | --help) INSTALL_HELP=1 ;;
+      -*) echo "✕ Unknown option '${arg}'. Usage: syncalibur install [--force] [/path/to/repo]" >&2; exit 2 ;;
+      *) [[ -n "${INSTALL_ARG_PATH}" ]] || INSTALL_ARG_PATH="$(normalize_path_input "${arg}")" ;;
+    esac
+  done
+  if [[ -n "${INSTALL_ARG_PATH}" ]] && (( ! INSTALL_HELP )); then
+    if [[ ! -d "${INSTALL_ARG_PATH}" ]]; then
+      mkdir -p -- "${INSTALL_ARG_PATH}" 2>/dev/null || {
+        echo "✕ '${INSTALL_ARG_PATH}' does not exist and could not be created." >&2
+        exit 1
+      }
+      echo "✦ Created the folder '${INSTALL_ARG_PATH}'."
+    fi
+    INSTALL_ARG_PATH="$(resolve_path "${INSTALL_ARG_PATH}")"
+    (( INSTALL_FORCE )) || refuse_too_broad "${INSTALL_ARG_PATH}"
+    save_repo_path_to_env "${INSTALL_ARG_PATH}"
   fi
-  INSTALL_ARG_PATH="$(resolve_path "${INSTALL_ARG_PATH}")"
-  save_repo_path_to_env "${INSTALL_ARG_PATH}"
 fi
 
 if [[ -f "${CONFIG_FILE}" ]]; then
@@ -357,6 +618,7 @@ elif [[ -n "${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-}}" ]]; then
 else
   CONFIG_FILE=""
 fi
+[[ -n "${SYNCALIBUR_FLEET_LIST:-}" ]] && FLEET_LIST_FILE="$(normalize_path_input "${SYNCALIBUR_FLEET_LIST}")"
 
 # ==============================================================================
 # Repository & Scope Resolution
@@ -368,8 +630,7 @@ derive_settings() {
   REPO_VISIBILITY="${SYNCALIBUR_REPO_VISIBILITY:-private}"
   [[ "${REPO_VISIBILITY}" == "public" ]] || REPO_VISIBILITY="private"
   BIDIRECTIONAL_SYNC="${SYNCALIBUR_BIDIRECTIONAL:-true}"
-  PULL_INTERVAL="${SYNCALIBUR_PULL_INTERVAL:-45}"
-  [[ "${PULL_INTERVAL}" =~ ^[0-9]+$ ]] || PULL_INTERVAL=45
+  number_setting PULL_INTERVAL SYNCALIBUR_PULL_INTERVAL "${SYNCALIBUR_PULL_INTERVAL:-45}" 45 0
   SEMANTIC_COMMITS="${SYNCALIBUR_SEMANTIC_COMMITS:-true}"
   if [[ "${SYNCALIBUR_COMMIT_STYLE:-conventional}" == "simple" ]]; then
     SEMANTIC_COMMITS="false"
@@ -378,12 +639,9 @@ derive_settings() {
   SMART_STAGING="${SYNCALIBUR_SMART_STAGING:-true}"
   OLLAMA_MODEL="${SYNCALIBUR_OLLAMA_MODEL:-qwen2.5-coder:1.5b}"
   SELF_AUTO_UPDATE="${SYNCALIBUR_SELF_AUTO_UPDATE:-true}"
-  SELF_CHECK_INTERVAL="${SYNCALIBUR_SELF_CHECK_INTERVAL:-120}"
-  [[ "${SELF_CHECK_INTERVAL}" =~ ^[0-9]+$ ]] || SELF_CHECK_INTERVAL=120
-  (( SELF_CHECK_INTERVAL < 15 )) && SELF_CHECK_INTERVAL=15
+  number_setting SELF_CHECK_INTERVAL SYNCALIBUR_SELF_CHECK_INTERVAL "${SYNCALIBUR_SELF_CHECK_INTERVAL:-120}" 120 15
   ALERT_TERMINAL="${SYNCALIBUR_ALERT_TERMINAL:-true}"
-  ALERT_COOLDOWN="${SYNCALIBUR_ALERT_COOLDOWN:-600}"
-  [[ "${ALERT_COOLDOWN}" =~ ^[0-9]+$ ]] || ALERT_COOLDOWN=600
+  number_setting ALERT_COOLDOWN SYNCALIBUR_ALERT_COOLDOWN "${SYNCALIBUR_ALERT_COOLDOWN:-600}" 600 0
   TELEGRAM_BOT_TOKEN="${SYNCALIBUR_TELEGRAM_BOT_TOKEN:-}"
   TELEGRAM_CHAT_ID="${SYNCALIBUR_TELEGRAM_CHAT_ID:-}"
   WEBHOOK_URL="${SYNCALIBUR_WEBHOOK_URL:-}"
@@ -467,6 +725,29 @@ else
   WATCH_PATH="${SELF_REPO_ROOT:-${SCRIPT_DIR}}"
 fi
 
+# Until someone picks a repository, the configured path is the example's "." (Syncalibur's own folder)
+no_repo_chosen() {
+  [[ "${WATCH_PATH}" -ef "${SCRIPT_DIR}" ]] || return 1
+  case "${SYNCALIBUR_REPO_PATH:-${SYNCALIBUR_REPO_DIR:-${AUTO_SYNC_REPO_PATH:-}}}" in "" | . | ./) ;; *) return 1 ;; esac
+  # Someone who already syncs this folder keeps doing so
+  [[ ! -f "$(git -C "${SCRIPT_DIR}" rev-parse --absolute-git-dir 2>/dev/null)/syncalibur.log" ]]
+}
+case "${SYNCALIBUR_CMD}" in
+  install | start | restart)
+    if (( ! HELP_REQUESTED )) && no_repo_chosen; then
+      install_top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+      if [[ "${SYNCALIBUR_CMD}" == "install" && -n "${install_top}" ]] && ! [[ "${install_top}" -ef "${SCRIPT_DIR}" ]]; then
+        (( INSTALL_FORCE )) || refuse_too_broad "${install_top}"
+        WATCH_PATH="$(resolve_path "${install_top}")"
+        save_repo_path_to_env "${WATCH_PATH}"
+      else
+        echo "✕ No repository chosen yet. Run: syncalibur install /path/to/repo" >&2
+        exit 1
+      fi
+    fi
+    ;;
+esac
+
 # Commands that must work even when the configured repository is missing or not a git repository
 repo_is_optional() {
   (( HELP_REQUESTED )) && return 0
@@ -502,6 +783,7 @@ WATCH_PATH="$(resolve_path "${WATCH_PATH}")"
 
 if ! REPO_ROOT="$(git -C "${WATCH_PATH}" rev-parse --show-toplevel 2>/dev/null)"; then
   if [[ "${SYNCALIBUR_CMD}" == "install" ]] || { [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && ! repo_is_optional; }; then
+    (( INSTALL_FORCE )) || refuse_too_broad "${WATCH_PATH}"
     echo "✦  '${WATCH_PATH}' is not a git repository yet; initializing with 'git init -b main'..."
     git -C "${WATCH_PATH}" init -b main >/dev/null 2>&1 || {
       git -C "${WATCH_PATH}" init >/dev/null 2>&1
@@ -521,6 +803,7 @@ GIT_COMMON_DIR="$(git -C "${REPO_ROOT}" rev-parse --git-common-dir 2>/dev/null |
 [[ "${GIT_COMMON_DIR}" != /* ]] && GIT_COMMON_DIR="$(cd "${REPO_ROOT}/${GIT_COMMON_DIR}" 2>/dev/null && pwd || echo "${GIT_DIR}")"
 
 # Per-Repository Configuration (.syncalibur or syncalibur.env inside repo root)
+REPO_CONFIG_LOADED=" "
 for repo_cfg in "${REPO_ROOT}/.syncalibur" "${REPO_ROOT}/.syncalibur.env" "${REPO_ROOT}/syncalibur.env"; do
   if [[ -f "${repo_cfg}" ]]; then
     repo_cfg_resolved="$(resolve_path "${repo_cfg}")"
@@ -532,17 +815,28 @@ for repo_cfg in "${REPO_ROOT}/.syncalibur" "${REPO_ROOT}/.syncalibur.env" "${REP
   fi
 done
 
+# A fleet entry may name the remote: "/path/to/repo [remote=upstream]". The repository's own .syncalibur wins.
+if fleet_lookup "${REPO_ROOT}" && [[ -n "${FLEET_REMOTE}" ]] && [[ "${REPO_CONFIG_LOADED}" != *" SYNCALIBUR_REMOTE "* ]]; then
+  if is_known_remote "${FLEET_REMOTE}" "${REPO_ROOT}"; then
+    SYNCALIBUR_REMOTE="${FLEET_REMOTE}"
+  else
+    config_warn "${FLEET_LIST_FILE}: '${REPO_ROOT}' has no remote called '${FLEET_REMOTE}' (ignored)."
+  fi
+fi
+
 SCOPE="$(git -C "${WATCH_PATH}" rev-parse --show-prefix 2>/dev/null || true)"
 SCOPE="${SCOPE%/}"
 SCOPE="${SCOPE:-.}"
 
 PID_FILE="${GIT_DIR}/syncalibur.pid"
+DAEMON_FILE="${GIT_DIR}/syncalibur.daemon"
 LOCK_FILE="${GIT_DIR}/syncalibur.lock"
 LOG_FILE="${GIT_DIR}/syncalibur.log"
 AUTH_CACHE_FILE="${GIT_DIR}/syncalibur.auth"
 FAIL_REPORT_FILE="${GIT_DIR}/syncalibur.failure"
 OFFLINE_FLAG_FILE="${GIT_DIR}/syncalibur.offline"
 ALERT_STATE_FILE="${GIT_DIR}/syncalibur.alert_ts"
+ALERT_SENT_FILE="${GIT_DIR}/syncalibur.alert_sent"
 ALERT_LOCK_FILE="${GIT_DIR}/syncalibur.alert.lock"
 PAUSE_FILE="${GIT_DIR}/syncalibur.pause"
 SHIELD_DISABLE_FILE="${GIT_DIR}/syncalibur.noshield"
@@ -550,6 +844,12 @@ SYNC_TRIGGER_FILE="${GIT_DIR}/syncalibur.sync"
 UPD_TRIGGER_FILE="${GIT_DIR}/syncalibur.upd"
 LAST_PUSH_FILE="${GIT_DIR}/syncalibur.last_push"
 PUSH_STATE_FILE="${GIT_DIR}/syncalibur.push_state"
+
+# launchd services installed by older versions send the output to the log, which log() writes as well; systemd keeps
+# its own copy in the journal. Either way each line would be stored twice.
+if [[ "${SYNCALIBUR_CMD}" == "run" && ! -t 1 ]] && [[ /dev/stdout -ef "${LOG_FILE}" || -n "${JOURNAL_STREAM:-}" ]]; then
+  export SYNCALIBUR_BACKGROUND=1
+fi
 
 are_shields_disabled() {
   local target_repo="${1:-${REPO_ROOT:-.}}"
@@ -676,15 +976,19 @@ win_startup_vbs_path() {
 # Tunable Parameters & Filesystem Event Watcher Detection
 # ==============================================================================
 
-POLL_INTERVAL="${SYNCALIBUR_POLL_INTERVAL:-${AUTO_SYNC_POLL_INTERVAL:-3}}"
-DEBOUNCE_WAIT="${SYNCALIBUR_DEBOUNCE_WAIT:-${AUTO_SYNC_DEBOUNCE_WAIT:-5}}"
-MAX_DEBOUNCE="${SYNCALIBUR_MAX_DEBOUNCE:-${AUTO_SYNC_MAX_DEBOUNCE:-60}}"
-MAX_FILE_SIZE_MB="${SYNCALIBUR_MAX_FILE_SIZE_MB:-${AUTO_SYNC_MAX_FILE_SIZE_MB:-50}}"
-RETRY_BASE="${SYNCALIBUR_RETRY_BASE:-${AUTO_SYNC_RETRY_BASE:-30}}"
-RETRY_MAX="${SYNCALIBUR_RETRY_MAX:-${AUTO_SYNC_RETRY_MAX:-900}}"
-PUSH_TIMEOUT="${SYNCALIBUR_PUSH_TIMEOUT:-${AUTO_SYNC_PUSH_TIMEOUT:-120}}"
-LOG_MAX_KB="${SYNCALIBUR_LOG_MAX_KB:-${AUTO_SYNC_LOG_MAX_KB:-1024}}"
+number_setting POLL_INTERVAL SYNCALIBUR_POLL_INTERVAL "${SYNCALIBUR_POLL_INTERVAL:-${AUTO_SYNC_POLL_INTERVAL:-3}}" 3 1
+number_setting DEBOUNCE_WAIT SYNCALIBUR_DEBOUNCE_WAIT "${SYNCALIBUR_DEBOUNCE_WAIT:-${AUTO_SYNC_DEBOUNCE_WAIT:-5}}" 5 1
+number_setting MAX_DEBOUNCE SYNCALIBUR_MAX_DEBOUNCE "${SYNCALIBUR_MAX_DEBOUNCE:-${AUTO_SYNC_MAX_DEBOUNCE:-60}}" 60 1
+number_setting MAX_FILE_SIZE_MB SYNCALIBUR_MAX_FILE_SIZE_MB "${SYNCALIBUR_MAX_FILE_SIZE_MB:-${AUTO_SYNC_MAX_FILE_SIZE_MB:-50}}" 50 1
+number_setting RETRY_BASE SYNCALIBUR_RETRY_BASE "${SYNCALIBUR_RETRY_BASE:-${AUTO_SYNC_RETRY_BASE:-30}}" 30 1
+number_setting RETRY_MAX SYNCALIBUR_RETRY_MAX "${SYNCALIBUR_RETRY_MAX:-${AUTO_SYNC_RETRY_MAX:-900}}" 900 1
+number_setting PUSH_TIMEOUT SYNCALIBUR_PUSH_TIMEOUT "${SYNCALIBUR_PUSH_TIMEOUT:-${AUTO_SYNC_PUSH_TIMEOUT:-120}}" 120 1
+number_setting LOG_MAX_KB SYNCALIBUR_LOG_MAX_KB "${SYNCALIBUR_LOG_MAX_KB:-${AUTO_SYNC_LOG_MAX_KB:-1024}}" 1024 1
 REMOTE_OVERRIDE="${SYNCALIBUR_REMOTE:-${AUTO_SYNC_REMOTE:-}}"
+if [[ "${REMOTE_OVERRIDE}" == -* ]]; then
+  config_warn "SYNCALIBUR_REMOTE='${REMOTE_OVERRIDE}' is not a remote name (ignored)."
+  REMOTE_OVERRIDE=""
+fi
 
 # Syncalibur Architecture: Unified Zero-Data-Loss Autopilot & Sentinel
 MODE="${SYNCALIBUR_MODE:-autopilot}"
@@ -713,19 +1017,8 @@ DEFAULT_BINARY_PATTERNS='*.iso *.img *.vmdk *.qcow2 *.tar *.gz *.tgz *.bz2 *.xz 
 EFFECTIVE_BINARY="${SYNCALIBUR_BINARY_PATTERNS-${DEFAULT_BINARY_PATTERNS}}"
 read -r -a BINARY_PATTERNS <<< "${EFFECTIVE_BINARY}"
 
-for var in POLL_INTERVAL DEBOUNCE_WAIT MAX_DEBOUNCE MAX_FILE_SIZE_MB RETRY_BASE RETRY_MAX PUSH_TIMEOUT LOG_MAX_KB BURST_COOLDOWN TIDY_THRESHOLD; do
-  if ! [[ "${!var}" =~ ^[0-9]+$ ]]; then
-    echo "✕ ${var} must be a non-negative integer (got '${!var}')." >&2
-    exit 1
-  fi
-done
-if (( TIDY_THRESHOLD < 2 )); then
-  TIDY_THRESHOLD=2
-fi
-if (( POLL_INTERVAL < 1 || DEBOUNCE_WAIT < 1 || RETRY_BASE < 1 )); then
-  echo "✕ POLL_INTERVAL, DEBOUNCE_WAIT and RETRY_BASE must be at least 1 second." >&2
-  exit 1
-fi
+number_setting BURST_COOLDOWN SYNCALIBUR_BURST_COOLDOWN "${BURST_COOLDOWN}" 5 0
+number_setting TIDY_THRESHOLD SYNCALIBUR_TIDY_THRESHOLD "${TIDY_THRESHOLD}" 999 2
 MAX_FILE_BYTES=$(( MAX_FILE_SIZE_MB * 1024 * 1024 ))
 
 export GIT_TERMINAL_PROMPT=0
@@ -777,29 +1070,31 @@ parse_remote_url() {
   local url="$1"
   local proto="SSH" host="" path="" provider="" owner=""
 
-  if [[ "${url}" =~ ^https?://([^/]+)/(.+)$ ]]; then
+  if [[ "${url}" =~ ^(https?|git)://([^/]+)/(.+)$ ]]; then
     proto="HTTPS"
-    host="${BASH_REMATCH[1]}"
-    path="${BASH_REMATCH[2]}"
-    host="${host#*@}"
+    [[ "${BASH_REMATCH[1]}" == "http" ]] && proto="HTTP"
+    [[ "${BASH_REMATCH[1]}" == "git" ]] && proto="git"
+    host="${BASH_REMATCH[2]}"
+    path="${BASH_REMATCH[3]}"
+    host="${host##*@}"
   elif [[ "${url}" =~ ^ssh://([^/]+)/(.+)$ ]]; then
-    proto="SSH"
     host="${BASH_REMATCH[1]}"
     path="${BASH_REMATCH[2]}"
-    host="${host#*@}"
+    host="${host##*@}"
     host="${host%%:*}"
-  elif [[ "${url}" =~ ^[^@]+@([^:]+):(.+)$ ]]; then
-    proto="SSH"
-    host="${BASH_REMATCH[1]}"
-    path="${BASH_REMATCH[2]}"
+  # scp style, user@host:path or an alias from ~/.ssh/config; one letter before the colon is a Windows drive
+  elif [[ "${url}" =~ ^([^@/:]+@)?([^@/:][^@/:]+):(.+)$ && "${url}" != *://* ]]; then
+    host="${BASH_REMATCH[2]}"
+    path="${BASH_REMATCH[3]}"
   else
     proto="Local"
     host="local"
-    path="${url}"
+    path="${url#file://}"
+    [[ "${path}" == *://* ]] && path="$(mask_sensitive_text "${path}")"
   fi
 
   path="${path%.git}"
-  path="${path#/}"
+  [[ "${host}" == "local" ]] || path="${path#/}"
   owner="${path%%/*}"
 
   case "${host}" in
@@ -855,6 +1150,12 @@ detect_auth_credential() {
   echo "default"
 }
 
+# Is this host behind one of the remotes (SSH aliases like github-work included), or about to get a new repository?
+provider_in_use() {
+  [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && return 0
+  git -C "${REPO_ROOT}" config --get-regexp '^remote\..*\.(push)?url$' 2>/dev/null | grep -i "$1" >/dev/null
+}
+
 probe_provider_auth() {
   local now mtime
   now="$(date +%s)"
@@ -867,49 +1168,54 @@ probe_provider_auth() {
   fi
 
   local gh_user="" gh_via="" gl_user="" gl_via="" out
+  # Runs before the daemon's first log line and before each dashboard: every probe has a limit of its own, and
+  # hosts this repository doesn't use are not contacted at all.
+  if provider_in_use github; then
+    if command -v gh >/dev/null 2>&1; then
+      out="$(run_with_timeout 5 gh auth status 2>&1 </dev/null || true)"
+      if [[ "${out}" =~ account[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
+        gh_user="${BASH_REMATCH[1]}"
+        gh_via="gh+SSH"
+      fi
+    fi
+    if [[ -z "${gh_user}" && -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]] && command -v curl >/dev/null 2>&1; then
+      local _ght="${GH_TOKEN:-${GITHUB_TOKEN}}"
+      out="$(printf 'header = "Authorization: token %s"\n' "${_ght}" | curl -fsSL -m 4 -K - https://api.github.com/user 2>/dev/null || true)"
+      if [[ "${out}" =~ \"login\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+        gh_user="${BASH_REMATCH[1]}"
+        gh_via="token"
+      fi
+    fi
+    if [[ -z "${gh_user}" ]] && command -v ssh >/dev/null 2>&1; then
+      out="$(run_with_timeout 6 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 git@github.com 2>&1 </dev/null || true)"
+      if [[ "${out}" =~ Hi[[:space:]]+([^!]+)! ]]; then
+        gh_user="${BASH_REMATCH[1]}"
+        gh_via="SSH"
+      fi
+    fi
+  fi
 
-  if command -v gh >/dev/null 2>&1; then
-    out="$(run_with_timeout 5 gh auth status 2>&1 || true)"
-    if [[ "${out}" =~ account[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
-      gh_user="${BASH_REMATCH[1]}"
-      gh_via="gh+SSH"
+  if provider_in_use gitlab; then
+    if command -v glab >/dev/null 2>&1; then
+      out="$(run_with_timeout 5 glab auth status 2>&1 </dev/null || true)"
+      if [[ "${out}" =~ Logged[[:space:]]+in[[:space:]]+to[[:space:]]+[^[:space:]]+[[:space:]]+as[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
+        gl_user="${BASH_REMATCH[1]}"
+        gl_via="glab"
+      fi
     fi
-  fi
-  if [[ -z "${gh_user}" && -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]] && command -v curl >/dev/null 2>&1; then
-    local _ght="${GH_TOKEN:-${GITHUB_TOKEN}}"
-    out="$(printf 'header = "Authorization: token %s"\n' "${_ght}" | curl -fsSL -m 4 -K - https://api.github.com/user 2>/dev/null || true)"
-    if [[ "${out}" =~ \"login\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
-      gh_user="${BASH_REMATCH[1]}"
-      gh_via="token"
+    if [[ -z "${gl_user}" && -n "${GITLAB_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
+      out="$(printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" | curl -fsSL -m 4 -K - https://gitlab.com/api/v4/user 2>/dev/null || true)"
+      if [[ "${out}" =~ \"username\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+        gl_user="${BASH_REMATCH[1]}"
+        gl_via="token"
+      fi
     fi
-  fi
-  if [[ -z "${gh_user}" ]] && command -v ssh >/dev/null 2>&1; then
-    out="$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 git@github.com 2>&1 || true)"
-    if [[ "${out}" =~ Hi[[:space:]]+([^!]+)! ]]; then
-      gh_user="${BASH_REMATCH[1]}"
-      gh_via="SSH"
-    fi
-  fi
-
-  if command -v glab >/dev/null 2>&1; then
-    out="$(run_with_timeout 5 glab auth status 2>&1 || true)"
-    if [[ "${out}" =~ Logged[[:space:]]+in[[:space:]]+to[[:space:]]+[^[:space:]]+[[:space:]]+as[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
-      gl_user="${BASH_REMATCH[1]}"
-      gl_via="glab"
-    fi
-  fi
-  if [[ -z "${gl_user}" && -n "${GITLAB_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
-    out="$(printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" | curl -fsSL -m 4 -K - https://gitlab.com/api/v4/user 2>/dev/null || true)"
-    if [[ "${out}" =~ \"username\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
-      gl_user="${BASH_REMATCH[1]}"
-      gl_via="token"
-    fi
-  fi
-  if [[ -z "${gl_user}" ]] && command -v ssh >/dev/null 2>&1; then
-    out="$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 git@gitlab.com 2>&1 || true)"
-    if [[ "${out}" =~ Welcome[[:space:]]+to[[:space:]]+GitLab,[[:space:]]*@([A-Za-z0-9_.-]+)! ]]; then
-      gl_user="${BASH_REMATCH[1]}"
-      gl_via="SSH"
+    if [[ -z "${gl_user}" ]] && command -v ssh >/dev/null 2>&1; then
+      out="$(run_with_timeout 6 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 git@gitlab.com 2>&1 </dev/null || true)"
+      if [[ "${out}" =~ Welcome[[:space:]]+to[[:space:]]+GitLab,[[:space:]]*@([A-Za-z0-9_.-]+)! ]]; then
+        gl_user="${BASH_REMATCH[1]}"
+        gl_via="SSH"
+      fi
     fi
   fi
 
@@ -918,36 +1224,27 @@ probe_provider_auth() {
   printf '%s\n' "${line}"
 }
 
+# Prints name|email|user@host|key|github user|via|gitlab user|via. Looking never changes the repository; only the
+# daemon sets an identity, and only when git would refuse to commit without one.
 detect_user_identity() {
-  local git_name git_email sys_user sys_host ssh_key auth_line gh_user gh_via gl_user gl_via
-  git_name="$(git -C "${REPO_ROOT}" config --get user.name 2>/dev/null || true)"
-  git_email="$(git -C "${REPO_ROOT}" config --get user.email 2>/dev/null || true)"
+  local ident git_name="" git_email="" sys_user sys_host ssh_key auth_line gh_user gh_via gl_user gl_via
   sys_user="${USER:-$(id -un 2>/dev/null || echo user)}"
   sys_host="$(hostname -s 2>/dev/null || uname -n 2>/dev/null || echo localhost)"
   ssh_key="$(detect_auth_credential)"
   auth_line="$(probe_provider_auth)"
   IFS='|' read -r gh_user gh_via gl_user gl_via <<< "${auth_line}"
 
-  if [[ -z "${git_name}" ]]; then
-    if [[ -n "${gh_user}" ]]; then
-      git_name="${gh_user}"
-    elif [[ -n "${gl_user}" ]]; then
-      git_name="${gl_user}"
-    elif [[ "${git_email}" =~ ^[0-9]+\+([^@]+)@users\.noreply\.github\.com$ ]]; then
-      git_name="${BASH_REMATCH[1]}"
-    elif [[ "${git_email}" =~ ^([^@]+)@ ]]; then
-      git_name="${BASH_REMATCH[1]}"
-    else
-      git_name="${sys_user}"
-    fi
+  if ! ident="$(git -C "${REPO_ROOT}" var GIT_AUTHOR_IDENT 2>/dev/null)" && [[ "${SYNCALIBUR_CMD}" == "run" ]]; then
+    git -C "${REPO_ROOT}" config --get user.name >/dev/null 2>&1 \
+      || git -C "${REPO_ROOT}" config user.name "${gh_user:-${gl_user:-${sys_user}}}" 2>/dev/null || true
+    # Not <name>@users.noreply.github.com: that address belongs to whoever has this name on GitHub
+    git -C "${REPO_ROOT}" config --get user.email >/dev/null 2>&1 \
+      || git -C "${REPO_ROOT}" config user.email "${sys_user}@${sys_host}" 2>/dev/null || true
+    ident="$(git -C "${REPO_ROOT}" var GIT_AUTHOR_IDENT 2>/dev/null)"
   fi
-
-  if [[ -z "$(git -C "${REPO_ROOT}" config --get user.name 2>/dev/null || true)" ]]; then
-    git -C "${REPO_ROOT}" config user.name "${git_name}" 2>/dev/null || true
-  fi
-  if [[ -z "${git_email}" ]]; then
-    git_email="${git_name}@users.noreply.github.com"
-    git -C "${REPO_ROOT}" config user.email "${git_email}" 2>/dev/null || true
+  if [[ "${ident}" =~ ^(.*)\ \<([^\>]*)\>\ [0-9]+\ [-+0-9]+$ ]]; then
+    git_name="${BASH_REMATCH[1]//|/ }"
+    git_email="${BASH_REMATCH[2]//|/ }"
   fi
 
   printf '%s|%s|%s@%s|%s|%s|%s|%s|%s\n' \
@@ -960,7 +1257,8 @@ auto_create_or_bind_remote() {
 
   local target_slug="${1:-}" target_provider="${2:-}"
   local repo_name auth_line gh_user gh_via gl_user gl_via is_private="true"
-  repo_name="$(basename "${REPO_ROOT}")"
+  # Both hosts allow only these characters, and the name goes into JSON and a URL below
+  repo_name="$(basename "${REPO_ROOT}" | tr -c 'A-Za-z0-9._\n-' '-')"
   [[ "${REPO_VISIBILITY}" == "public" ]] && is_private="false"
 
   auth_line="$(probe_provider_auth)"
@@ -970,8 +1268,15 @@ auto_create_or_bind_remote() {
     local slug="${target_slug:-${gh_user}/${repo_name}}"
     local name_only="${slug#*/}"
     if command -v gh >/dev/null 2>&1 && [[ -n "${gh_user}" ]]; then
-      log "✦ Creating ${REPO_VISIBILITY} GitHub repository '${slug}' via GitHub CLI..."
-      if gh repo view "${slug}" >/dev/null 2>&1 || gh repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1; then
+      local existing
+      existing="$(run_with_timeout 15 gh repo view "${slug}" --json isEmpty,isPrivate -q '"\(.isEmpty) \(.isPrivate)"' 2>/dev/null </dev/null || true)"
+      if [[ -n "${existing}" && "${existing}" != "true ${is_private}" ]]; then
+        # Same folder name, different project: pushing there would mix or publish it
+        notice "▲ GitHub repository '${slug}' already exists and is not an empty ${REPO_VISIBILITY} one, so nothing is pushed there. If it is the right one: git remote add origin git@github.com:${slug}.git"
+        return 1
+      fi
+      [[ -n "${existing}" ]] || log "✦ Creating ${REPO_VISIBILITY} GitHub repository '${slug}' via GitHub CLI..."
+      if [[ -n "${existing}" ]] || run_with_timeout 30 gh repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1 </dev/null; then
         if ! git -C "${REPO_ROOT}" remote get-url origin >/dev/null 2>&1; then
           git -C "${REPO_ROOT}" remote add origin "git@github.com:${slug}.git" 2>/dev/null || true
         fi
@@ -998,7 +1303,7 @@ auto_create_or_bind_remote() {
     local name_only="${slug#*/}"
     if command -v glab >/dev/null 2>&1 && [[ -n "${gl_user}" ]]; then
       log "✦ Creating ${REPO_VISIBILITY} GitLab project '${slug}' via GitLab CLI..."
-      glab repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1 || true
+      run_with_timeout 30 glab repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1 </dev/null || true
     elif [[ -n "${GITLAB_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
       log "✦ Creating ${REPO_VISIBILITY} GitLab project '${slug}' via GitLab API..."
       printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" | \
