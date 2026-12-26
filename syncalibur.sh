@@ -4290,120 +4290,372 @@ cmd_sync() {
   echo -e "${C_CYAN}✦  Asked the daemon to sync ${name} now.${C_RESET}"
 }
 
-cmd_abort() {
-  local target_repo=""
-  if [[ -n "${1:-}" && -d "${1:-}" ]]; then
-    target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
-  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    target_repo="${cur_repo}"
-  else
-    target_repo="${REPO_ROOT}"
-  fi
-
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || echo "${target_repo}/.git")"
-
-  local aborted=0
-  if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-    git -C "${target_repo}" merge --abort >/dev/null 2>&1 && aborted=1
-  elif [[ -d "${g_dir}/rebase-merge" || -d "${g_dir}/rebase-apply" ]]; then
-    git -C "${target_repo}" rebase --abort >/dev/null 2>&1 && aborted=1
-  elif [[ -f "${g_dir}/CHERRY_PICK_HEAD" ]]; then
-    git -C "${target_repo}" cherry-pick --abort >/dev/null 2>&1 && aborted=1
-  elif [[ -f "${g_dir}/REVERT_HEAD" ]]; then
-    git -C "${target_repo}" revert --abort >/dev/null 2>&1 && aborted=1
-  fi
-
-  rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-
-  if (( aborted )); then
-    echo -e "${C_GREEN}✓ Cleanly aborted active git conflict/merge in $(basename "${target_repo}"). Working tree restored.${C_RESET}"
-  else
-    echo -e "${C_CYAN}ℹ No active merge or rebase in $(basename "${target_repo}"). Conflict locks cleared.${C_RESET}"
+# The git operation that is in progress here; empty when there is none. Rebase comes first: it leaves
+# CHERRY_PICK_HEAD or MERGE_HEAD behind as well.
+operation_in_progress() {
+  if [[ -f "${GIT_DIR}/rebase-apply/applying" ]]; then echo "am"
+  elif [[ -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" ]]; then echo "rebase"
+  elif [[ -f "${GIT_DIR}/MERGE_HEAD" ]]; then echo "merge"
+  elif [[ -f "${GIT_DIR}/CHERRY_PICK_HEAD" ]]; then echo "cherry-pick"
+  elif [[ -f "${GIT_DIR}/REVERT_HEAD" ]]; then echo "revert"
+  elif [[ -d "${GIT_DIR}/sequencer" ]]; then
+    if grep -qs '^revert' "${GIT_DIR}/sequencer/todo"; then echo "revert"; else echo "cherry-pick"; fi
+  elif [[ -f "${GIT_DIR}/BISECT_LOG" ]]; then echo "bisect"
   fi
 }
 
-cmd_resolve() {
-  local target_repo=""
-  local strategy="auto"
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --ours | ours) strategy="ours"; shift ;;
-      --theirs | theirs) strategy="theirs"; shift ;;
-      --abort | abort) cmd_abort "$@"; return $? ;;
-      *)
-        if [[ -d "$1" ]]; then
-          target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
-        fi
-        shift
-        ;;
-    esac
-  done
+clear_conflict_state() {
+  clear_sync_failure
+  rm -f "${PUSH_STATE_FILE}"
+}
 
-  if [[ -z "${target_repo}" ]]; then
-    if cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-      target_repo="${cur_repo}"
-    else
-      target_repo="${REPO_ROOT}"
-    fi
-  fi
-
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || echo "${target_repo}/.git")"
-
-  # First, try config conflict auto-resolution
-  if auto_resolve_config_conflicts "${target_repo}"; then
-    echo -e "${C_GREEN}✓ Configuration conflict auto-resolved and committed cleanly in $(basename "${target_repo}").${C_RESET}"
-    return 0
-  fi
-
-  local unmerged
-  unmerged="$(git -C "${target_repo}" diff --name-only --diff-filter=U 2>/dev/null || true)"
-  if [[ -z "${unmerged}" ]]; then
-    if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-      git -C "${target_repo}" commit --no-edit -m "chore(sync): resolve merge conflicts" 2>/dev/null || \
-        git -C "${target_repo}" commit -m "chore(sync): resolve merge conflicts" 2>/dev/null || true
-      rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-      echo -e "${C_GREEN}✓ Merge committed and conflict locks cleared.${C_RESET}"
+cmd_abort() {
+  only_repo_args abort "$@" || return $?
+  cd "${REPO_ROOT}" || return 1
+  local op out name upstream
+  name="$(basename "${REPO_ROOT}")"
+  op="$(operation_in_progress)"
+  case "${op}" in
+    "")
+      if upstream="$(upstream_ref)" && ! git merge-base --is-ancestor "${upstream}" HEAD 2>/dev/null \
+        && ! git merge-base --is-ancestor HEAD "${upstream}" 2>/dev/null; then
+        echo -e "${C_CYAN}ℹ Nothing to abort in ${name}: a sync stops before it changes your files.${C_RESET}"
+        echo "  Your branch and the remote both have new commits. 'syncalibur resolve' shows what is in the way."
+      else
+        echo -e "${C_CYAN}ℹ Nothing to abort: no merge or rebase is in progress in ${name}.${C_RESET}"
+      fi
       return 0
-    else
-      echo -e "${C_GREEN}✓ No unmerged conflicts found in $(basename "${target_repo}").${C_RESET}"
-      rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-      return 0
-    fi
-  fi
-
-  if [[ "${strategy}" == "ours" ]]; then
-    echo -e "${C_CYAN}Resolving conflicts using local version (--ours)...${C_RESET}"
-    git -C "${target_repo}" checkout --ours -- ${unmerged}
-    git -C "${target_repo}" add ${unmerged}
-    if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-      git -C "${target_repo}" commit -m "chore(sync): resolve conflicts using local (ours)"
-    fi
-    rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-    echo -e "${C_GREEN}✓ Conflicts resolved with --ours and committed.${C_RESET}"
-    return 0
-  elif [[ "${strategy}" == "theirs" ]]; then
-    echo -e "${C_CYAN}Resolving conflicts using remote version (--theirs)...${C_RESET}"
-    git -C "${target_repo}" checkout --theirs -- ${unmerged}
-    git -C "${target_repo}" add ${unmerged}
-    if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-      git -C "${target_repo}" commit -m "chore(sync): resolve conflicts using remote (theirs)"
-    fi
-    rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-    echo -e "${C_GREEN}✓ Conflicts resolved with --theirs and committed.${C_RESET}"
-    return 0
-  else
-    echo -e "${C_AMBER}▲ Unmerged files detected in $(basename "${target_repo}"):${C_RESET}"
-    for f in ${unmerged}; do
-      echo -e "    ${C_RED}✕ ${f}${C_RESET}"
-    done
-    echo ""
-    echo -e "  Run '${C_BOLD}syncalibur resolve --ours${C_RESET}' to keep local changes."
-    echo -e "  Run '${C_BOLD}syncalibur resolve --theirs${C_RESET}' to accept remote changes."
-    echo -e "  Run '${C_BOLD}syncalibur abort${C_RESET}' to cancel the merge/rebase."
+      ;;
+    bisect)
+      echo -e "${C_AMBER}▲ A 'git bisect' is running in ${name}; Syncalibur waits until it is over.${C_RESET}"
+      echo "  End it with: git bisect reset"
+      return 1
+      ;;
+  esac
+  if ! out="$(git "${op}" --abort 2>&1)" || [[ "$(operation_in_progress)" == "${op}" ]]; then
+    printf '%s\n' "${out}" >&2
+    echo -e "${C_RED}✕ Git could not abort the ${op} (see above). It is still in progress.${C_RESET}" >&2
     return 1
   fi
+  clear_conflict_state
+  echo -e "${C_GREEN}✓ The ${op} in ${name} was aborted; your files are as they were before it.${C_RESET}"
+}
+
+# Unmerged paths, NUL-terminated, each once
+unmerged_paths() {
+  local entry path last=""
+  while IFS= read -r -d '' entry; do
+    path="${entry#*$'\t'}"
+    [[ "${path}" == "${last}" ]] && continue
+    last="${path}"
+    printf '%s\0' "${path}"
+  done < <(git ls-files --full-name -u -z)
+}
+
+has_unmerged() { [[ -n "$(git ls-files -u | head -n 1)" ]]; }
+
+# In a rebase git replays your commits onto the remote's, so there "ours" is the remote's side
+stage_of_side() {
+  local op="$1" side="$2"
+  if [[ "${op}" == "rebase" ]]; then
+    if [[ "${side}" == "ours" ]]; then echo 3; else echo 2; fi
+  else
+    if [[ "${side}" == "ours" ]]; then echo 2; else echo 3; fi
+  fi
+}
+
+# take_side <stage>: every unmerged path gets that stage's version, or goes away if that side has none. Works on the
+# index entries, because 'git checkout --ours' fails for all files at once when one of them has no such side.
+take_side() {
+  local stage="$1" entry meta path mode sha entry_stage
+  local -a paths=()
+  local -a entries=()
+  while IFS= read -r -d '' path; do paths+=("${path}"); done < <(unmerged_paths)
+  while IFS= read -r -d '' entry; do entries+=("${entry}"); done < <(git ls-files --full-name -u -z)
+
+  for path in ${paths[@]+"${paths[@]}"}; do
+    mode=""
+    for entry in "${entries[@]}"; do
+      [[ "${entry#*$'\t'}" == "${path}" ]] || continue
+      meta="${entry%%$'\t'*}"
+      read -r meta sha entry_stage <<< "${meta}"
+      [[ "${entry_stage}" == "${stage}" ]] || continue
+      mode="${meta}"
+      break
+    done
+    if [[ -z "${mode}" ]]; then
+      git --literal-pathspecs rm -q -f --cached -- "${path}" >/dev/null || return 1
+      # Submodule folders stay: they can hold work that is nowhere else
+      if [[ -L "${path}" || ! -d "${path}" ]]; then rm -f -- "${path}" || return 1; fi
+      printf '    %s• %s (deleted)%s\n' "${C_SLATE}" "${path}" "${C_RESET}"
+      continue
+    fi
+    printf '%s %s 0\t%s\0' "${mode}" "${sha}" "${path}" | git update-index -z --index-info || return 1
+    if [[ "${mode}" != "160000" ]]; then
+      printf '%s\0' "${path}" | git checkout-index -q -f -z --stdin || return 1
+      git --literal-pathspecs update-index -q --refresh -- "${path}" >/dev/null 2>&1 || true
+    fi
+    printf '    %s• %s%s\n' "${C_SLATE}" "${path}" "${C_RESET}"
+  done
+  ! has_unmerged
+}
+
+# Staged files that still have conflict markers (all of them, so a line of ======= in a text is fine)
+files_with_markers() {
+  local path
+  while IFS= read -r -d '' path; do
+    git show ":${path}" 2>/dev/null \
+      | awk '/^<<<<<<< /{a=1} a && /^=======$/{b=1} b && /^>>>>>>> /{found=1; exit} END{exit !found}' && printf '%s\n' "${path}"
+  done < <(git diff --cached --name-only -z --no-renames --diff-filter=d)
+}
+
+side_name() { if [[ "$1" == "ours" ]]; then echo "your version"; else echo "the remote's version"; fi; }
+
+# Lists the unmerged files with what happened on each side
+print_unmerged() {
+  local op="$1" path stages mine theirs what
+  mine="$(stage_of_side "${op}" ours)"
+  theirs="$(stage_of_side "${op}" theirs)"
+  while IFS= read -r -d '' path; do
+    stages=" $(git --literal-pathspecs ls-files -u -- "${path}" | sed 's/^[^ ]* [^ ]* \([123]\).*/\1/' | tr '\n' ' ')"
+    what="changed on both sides"
+    [[ "${stages}" == *" ${mine} "* ]] || what="deleted or renamed by you, changed on the other side"
+    [[ "${stages}" == *" ${theirs} "* ]] || what="changed by you, deleted or renamed on the other side"
+    printf '    %s✕ %s%s (%s)\n' "${C_RED}" "${path}" "${C_RESET}" "${what}"
+  done < <(unmerged_paths)
+}
+
+print_resolve_choices() {
+  echo ""
+  echo "  syncalibur resolve --ours     keep your version of these files"
+  echo "  syncalibur resolve --theirs   take the remote's version of these files"
+  echo "  Changes in all other files are kept from both sides, and the version you don't take stays in the history."
+}
+
+# Files that a merge of HEAD and $1 cannot combine, one per line; returns 1 when there are none
+clashing_files() {
+  local upstream="$1" out rc=0 base
+  out="$(git -c core.quotePath=false merge-tree --write-tree --name-only --no-messages HEAD "${upstream}" 2>/dev/null)" || rc=$?
+  if (( rc == 0 )); then
+    return 1
+  elif (( rc == 1 )); then
+    printf '%s\n' "${out}" | sed 1d | sort -u
+    return 0
+  fi
+  # git < 2.38 cannot tell without merging: name everything both sides touched
+  base="$(git merge-base HEAD "${upstream}" 2>/dev/null)" || return 1
+  out="$(comm -12 \
+    <(git -c core.quotePath=false diff --no-renames --name-only "${base}" HEAD | sort) \
+    <(git -c core.quotePath=false diff --no-renames --name-only "${base}" "${upstream}" | sort))"
+  [[ -n "${out}" ]] || return 1
+  printf '%s\n' "${out}"
+}
+
+# Finishes the operation in progress. With a side, further conflicts on the way get the same answer.
+finish_operation() {
+  local op="$1" side="$2" out markers
+  while true; do
+    if has_unmerged; then
+      [[ -n "${side}" ]] || return 1
+      if ! take_side "$(stage_of_side "${op}" "${side}")"; then
+        echo -e "  ${C_RED}✕ Git could not put that version in place (see above). The ${op} is still in progress.${C_RESET}" >&2
+        return 1
+      fi
+    fi
+    markers="$(files_with_markers)"
+    if [[ -n "${markers}" ]]; then
+      echo -e "  ${C_RED}✕ These files still have conflict markers (<<<<<<<). Edit them, run 'git add', then 'syncalibur resolve' again:${C_RESET}" >&2
+      printf '%s\n' "${markers}" | sed 's/^/    /' >&2
+      return 1
+    fi
+    if [[ "${op}" == "merge" ]]; then
+      if ! out="$(git commit --no-edit --cleanup=strip 2>&1)"; then
+        printf '%s\n' "${out}" >&2
+        echo -e "  ${C_RED}✕ Git could not commit the merge (see above). It is still in progress.${C_RESET}" >&2
+        return 1
+      fi
+      return 0
+    fi
+    if ! out="$(GIT_EDITOR=true git "${op}" --continue 2>&1)"; then
+      if has_unmerged; then
+        [[ -n "${side}" ]] || return 1
+        continue
+      fi
+      # The chosen side made this commit empty: there is nothing left of it to apply
+      if [[ -n "$(operation_in_progress)" ]] && git diff --cached --quiet && git diff --quiet; then
+        if out="$(GIT_EDITOR=true git "${op}" --skip 2>&1)"; then
+          [[ -z "$(operation_in_progress)" ]] && return 0
+          continue
+        fi
+        has_unmerged && [[ -n "${side}" ]] && continue
+      fi
+      printf '%s\n' "${out}" >&2
+      echo -e "  ${C_RED}✕ Git could not finish the ${op} (see above). It is still in progress.${C_RESET}" >&2
+      return 1
+    fi
+    grep -i 'stash' <<< "${out}" | sed 's/^/  /'
+    [[ -z "$(operation_in_progress)" ]] && return 0
+    # An interactive rebase that stops on purpose (edit, break) is the user's to continue
+    has_unmerged || {
+      echo -e "  ${C_AMBER}▲ The ${op} stopped again without a conflict. Continue it with: git ${op} --continue${C_RESET}"
+      return 1
+    }
+  done
+}
+
+cmd_resolve() {
+  local side="" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --ours | ours) [[ "${side}" == "theirs" ]] && { usage_error "Choose one: --ours or --theirs."; return 2; }; side="ours" ;;
+      --theirs | theirs) [[ "${side}" == "ours" ]] && { usage_error "Choose one: --ours or --theirs."; return 2; }; side="theirs" ;;
+      --abort | abort) cmd_abort; return $? ;;
+      *) is_repo_arg "${arg}" || { usage_error "'resolve' does not know '${arg}' (--ours, --theirs, --abort)."; return 2; } ;;
+    esac
+  done
+  cd "${REPO_ROOT}" || return 1
+
+  local op name
+  name="$(basename "${REPO_ROOT}")"
+  op="$(operation_in_progress)"
+  case "${op}" in
+    "")
+      if has_unmerged; then
+        op="merge" # left over from 'git stash pop' or 'git checkout -m': same sides, no commit to make
+        echo -e "${C_AMBER}▲ Unmerged files in ${name}, but no merge in progress (from 'git stash pop'?):${C_RESET}"
+        print_unmerged "${op}"
+        echo "  Edit them and run 'git add', or 'git checkout HEAD -- <file>' for the committed version."
+        return 1
+      fi
+      resolve_diverged "${side}"
+      return $?
+      ;;
+    am | bisect)
+      echo -e "${C_AMBER}▲ A 'git ${op}' is in progress in ${name}. Finish or abort it with git first.${C_RESET}"
+      return 1
+      ;;
+  esac
+
+  if [[ -z "${side}" ]] && has_unmerged && auto_resolve_config_conflicts "${REPO_ROOT}" >/dev/null 2>&1 && [[ -z "$(operation_in_progress)" ]]; then
+    clear_conflict_state
+    echo -e "${C_GREEN}✓ Only .syncalibur was in conflict; the two versions were combined.${C_RESET}"
+    return 0
+  fi
+
+  if [[ -z "${side}" ]] && has_unmerged; then
+    echo -e "${C_AMBER}▲ A ${op} is in progress in ${name}, and these files are in conflict:${C_RESET}"
+    print_unmerged "${op}"
+    print_resolve_choices
+    echo "  syncalibur abort              cancel the ${op}"
+    echo "  Or edit the files yourself, run 'git add' on them, then 'syncalibur resolve'."
+    return 1
+  fi
+
+  local start backup=""
+  start="$(cat "${GIT_DIR}/rebase-merge/orig-head" 2>/dev/null || cat "${GIT_DIR}/rebase-apply/orig-head" 2>/dev/null || git rev-parse HEAD)"
+  backup="$(create_backup_ref "refs/syncalibur/backup-resolve-" "${start}")" || backup=""
+  [[ -n "${side}" ]] && has_unmerged && echo -e "${C_CYAN}Keeping $(side_name "${side}") of:${C_RESET}"
+  if ! finish_operation "${op}" "${side}"; then
+    if [[ -z "${side}" ]] && has_unmerged; then
+      echo -e "${C_AMBER}▲ The next commit of the ${op} has conflicts too:${C_RESET}"
+      print_unmerged "${op}"
+      print_resolve_choices
+    fi
+    return 1
+  fi
+  if has_unmerged || [[ -n "$(operation_in_progress)" ]]; then
+    echo -e "${C_RED}✕ Not everything is resolved yet; see 'git status'.${C_RESET}" >&2
+    return 1
+  fi
+  clear_conflict_state
+  echo -e "${C_GREEN}✓ The ${op} is finished.${C_RESET}"
+  [[ -n "${backup}" ]] && echo -e "  ${C_SLATE}Your commits from before are kept: git show ${backup}${C_RESET}"
+  if [[ -f "${PAUSE_FILE}" ]] || ! daemon_pid >/dev/null; then
+    echo "  'syncalibur save' pushes the result."
+  fi
+  return 0
+}
+
+# After the Clash Shield stopped a sync nothing is in progress in git: the branch and the remote just both have
+# commits that touch the same lines. Merge them here, with the chosen side for the files that clash.
+resolve_diverged() {
+  local side="$1" name remote branch upstream files out backup
+  name="$(basename "${REPO_ROOT}")"
+  if ! branch="$(get_branch)"; then
+    echo -e "${C_RED}✕ No branch is checked out in ${name} (detached HEAD).${C_RESET}" >&2
+    return 1
+  fi
+  remote="$(sync_remote)"
+  if [[ -z "${remote}" ]]; then
+    echo -e "${C_GREEN}✓ Nothing to resolve: ${name} has no remote and no merge in progress.${C_RESET}"
+    return 0
+  fi
+  if ! out="$(run_with_timeout 30 git fetch -q "${remote}" 2>&1)"; then
+    printf '%s\n' "${out}" >&2
+    echo -e "${C_RED}✕ Could not reach '${remote}', so there is nothing to compare with. Try again when it is back.${C_RESET}" >&2
+    return 1
+  fi
+  if ! upstream="$(upstream_ref)" || git merge-base --is-ancestor "${upstream}" HEAD; then
+    # A report about something else, like a refused login, is still true
+    grep -qs '^BLOCKED_CONFLICT|' "${PUSH_STATE_FILE}" && clear_conflict_state
+    echo -e "${C_GREEN}✓ Nothing to resolve: '${branch}' already has everything that is on '${remote}'.${C_RESET}"
+    return 0
+  fi
+
+  if [[ -z "${side}" ]]; then
+    if files="$(clashing_files "${upstream}")"; then
+      echo -e "${C_AMBER}▲ '${branch}' and '${remote}/${branch}' both changed these files, in ways that don't fit together:${C_RESET}"
+      printf '%s\n' "${files}" | while IFS= read -r out; do printf '    %s✕ %s%s\n' "${C_RED}" "${out}" "${C_RESET}"; done
+      print_resolve_choices
+      echo "  Or combine them by hand: git merge ${remote}/${branch}, edit the files, 'git add' them, then 'syncalibur resolve'."
+    else
+      echo -e "${C_CYAN}ℹ The committed changes on both sides fit together; 'syncalibur pull' combines them.${C_RESET}"
+      echo "  If that stops because of a file you have not committed: commit it, move it or add it to .gitignore."
+    fi
+    return 1
+  fi
+
+  # Edits that are not committed yet are part of "your version"
+  reattach_undone || true
+  commit_for_user
+  if [[ "${COMMIT_RESULT}" == "failed" ]]; then
+    echo -e "${C_RED}✕ Your uncommitted changes could not be committed first. Nothing was merged. Details: ${LOG_FILE}${C_RESET}" >&2
+    return 1
+  fi
+  if ! backup="$(create_backup_ref "refs/syncalibur/backup-resolve-" HEAD)"; then
+    echo -e "${C_RED}✕ Could not save a backup of your commits. Nothing was merged.${C_RESET}" >&2
+    return 1
+  fi
+  echo -e "${C_CYAN}Combining '${branch}' with '${remote}/${branch}', $(side_name "${side}") wins where they clash...${C_RESET}"
+  if ! out="$(git -c rerere.enabled=false merge --no-edit "${upstream}" 2>&1)"; then
+    if [[ "$(operation_in_progress)" != "merge" ]]; then
+      printf '%s\n' "${out}" >&2
+      echo -e "${C_RED}✕ Git could not start the merge (see above). Nothing was changed.${C_RESET}" >&2
+      return 1
+    fi
+    echo "  $(side_name "${side}") of:"
+    # --no-verify: every file comes from a commit that exists already, so a hook has nothing new to judge
+    if ! take_side "$(stage_of_side merge "${side}")" || ! out="$(git commit --no-verify --no-edit --cleanup=strip 2>&1)"; then
+      printf '%s\n' "${out}" >&2
+      if git merge --abort 2>/dev/null; then
+        echo -e "${C_RED}✕ The merge did not work out and was taken back. Your files are as before.${C_RESET}" >&2
+      else
+        echo -e "${C_RED}✕ The merge did not work out and is still in progress. 'syncalibur abort' cancels it.${C_RESET}" >&2
+      fi
+      return 1
+    fi
+  fi
+  clear_conflict_state
+  echo -e "${C_GREEN}✓ Combined in commit $(git rev-parse --short HEAD).${C_RESET}"
+  echo -e "  ${C_SLATE}Both versions stay in the history. Yours: git show ${backup}:<file>   The remote's: git show $(git rev-parse --short "${upstream}"):<file>${C_RESET}"
+
+  if push_changes "$(get_remote)" "${branch}"; then
+    record_synced_state "$(describe_push_targets_inline "$(get_remote)")"
+    echo -e "${C_GREEN}✓ Pushed; the other machines get it with their next sync.${C_RESET}"
+    return 0
+  fi
+  echo -e "${C_AMBER}▲ The conflict is solved, but the push failed. 'syncalibur save' tries again.${C_RESET}"
+  return 1
 }
 
 # ==============================================================================
