@@ -23,7 +23,6 @@ set -uo pipefail
 export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/c/Program Files/Go/bin:/c/Go/bin:${PATH}"
 SYNCALIBUR_PLATFORM_VERSION="v2.28.2"
 export GIT_TERMINAL_PROMPT=0
-export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new}"
 
 # ==============================================================================
 # Cross-platform portability helpers (Linux, macOS Bash 3.2+, Windows Git Bash)
@@ -797,6 +796,33 @@ MAX_FILE_BYTES=$(( MAX_FILE_SIZE_MB * 1024 * 1024 ))
 export GIT_TERMINAL_PROMPT=0
 export GCM_INTERACTIVE=never
 
+# GIT_SSH_COMMAND wins over core.sshCommand, so build it from the repository's own setting (often another key).
+# Prints nothing when git should be left alone: a wrapper or plink may not know these options.
+ssh_command_for() {
+  local base first
+  base="$(git -C "$1" config --get core.sshCommand 2>/dev/null || true)"
+  [[ -n "${base}" || -n "${GIT_SSH:-}" ]] || base="ssh"
+  first="${base%% *}"
+  first="${first//[\"\']/}"
+  case "${first##*[/\\]}" in
+    ssh | ssh.exe)
+      printf '%s\n' "${base} -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new"
+      ;;
+  esac
+}
+
+# A value we exported ourselves (fleet start, reload) belongs to another repository or an older config
+if [[ -n "${SYNCALIBUR_SSH_COMMAND:-}" && "${GIT_SSH_COMMAND:-}" == "${SYNCALIBUR_SSH_COMMAND}" ]]; then
+  unset GIT_SSH_COMMAND
+fi
+unset SYNCALIBUR_SSH_COMMAND
+if [[ -z "${GIT_SSH_COMMAND:-}" ]]; then
+  SYNCALIBUR_SSH_COMMAND="$(ssh_command_for "${REPO_ROOT}")"
+  if [[ -n "${SYNCALIBUR_SSH_COMMAND}" ]]; then
+    export SYNCALIBUR_SSH_COMMAND GIT_SSH_COMMAND="${SYNCALIBUR_SSH_COMMAND}"
+  fi
+fi
+
 detect_fs_watcher() {
   if [[ "${USE_FS_EVENTS}" == "false" ]]; then
     echo "polling"
@@ -816,16 +842,23 @@ FS_WATCHER="$(detect_fs_watcher)"
 # ==============================================================================
 
 get_remote() {
-  local target_repo="${1:-${REPO_ROOT}}"
-  if [[ -n "${REMOTE_OVERRIDE}" ]]; then
-    echo "${REMOTE_OVERRIDE}"
-  elif git -C "${target_repo}" remote 2>/dev/null | grep -qx "all"; then
-    echo "all"
-  elif git -C "${target_repo}" remote 2>/dev/null | grep -qx "origin"; then
-    echo "origin"
-  else
-    git -C "${target_repo}" remote 2>/dev/null | head -n 1
+  local target_repo="${1:-${REPO_ROOT}}" remotes
+  remotes=$'\n'"$(git -C "${target_repo}" remote 2>/dev/null)"$'\n'
+  # The name becomes a git argument: never one that git would read as an option, and a URL is not a remote either
+  if [[ -n "${REMOTE_OVERRIDE}" && "${REMOTE_OVERRIDE}" != -* ]]; then
+    if [[ "${remotes}" == *$'\n'"${REMOTE_OVERRIDE}"$'\n'* || "${REMOTE_OVERRIDE}" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]]; then
+      echo "${REMOTE_OVERRIDE}"
+      return 0
+    fi
   fi
+  case "${remotes}" in
+    *$'\nall\n'*)    echo "all" ;;
+    *$'\norigin\n'*) echo "origin" ;;
+    *)
+      remotes="${remotes#$'\n'}"
+      echo "${remotes%%$'\n'*}"
+      ;;
+  esac
 }
 
 get_branch() {
@@ -882,7 +915,8 @@ parse_remote_url() {
 
 get_push_urls() {
   local remote="$1"
-  git -C "${REPO_ROOT}" remote get-url --push --all "${remote}" 2>/dev/null \
+  [[ -n "${remote}" ]] || return 1
+  git -C "${REPO_ROOT}" remote get-url --push --all -- "${remote}" 2>/dev/null \
     || git -C "${REPO_ROOT}" config --get-all "remote.${remote}.pushurl" 2>/dev/null \
     || git -C "${REPO_ROOT}" config --get-all "remote.${remote}.url" 2>/dev/null
 }
