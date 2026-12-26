@@ -20,7 +20,23 @@ set -uo pipefail
 # NOTE: `set -e` is intentionally omitted. The daemon loop must survive
 # transient git/network errors rather than exiting unexpectedly.
 
+# macOS ships bash 3.2. Everything here also runs on that, but a newer bash is used when one is installed.
+if (( ${BASH_VERSINFO[0]:-0} < 4 )); then
+  for newer_bash in /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash "${HOME}/.local/bin/bash" \
+    "${HOME}/.nix-profile/bin/bash" /run/current-system/sw/bin/bash; do
+    if [[ -x "${newer_bash}" ]] && "${newer_bash}" -c '(( BASH_VERSINFO[0] >= 4 ))' 2>/dev/null; then
+      exec "${newer_bash}" "${BASH_SOURCE[0]}" "$@"
+    fi
+  done
+fi
+
+# With CDPATH set, `cd` prints the folder it picked, which would end up in captured paths
+unset CDPATH
 export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/c/Program Files/Go/bin:/c/Go/bin:${PATH}"
+# A service or cron job does not read ~/.profile, where Go's installer adds its folder
+for go_bin_dir in /usr/local/go/bin "${HOME}/go/bin" "${HOME}/.local/go/bin" "${HOME}"/sdk/go*/bin /snap/bin; do
+  [[ -d "${go_bin_dir}" && ":${PATH}:" != *":${go_bin_dir}:"* ]] && PATH="${PATH}:${go_bin_dir}"
+done
 SYNCALIBUR_PLATFORM_VERSION="v2.28.2"
 export GIT_TERMINAL_PROMPT=0
 
@@ -41,22 +57,21 @@ normalize_path_input() {
 }
 
 resolve_path() {
-  local target="$1"
+  local target="$1" link dir base hops=0
+  # A chain of links (package managers, dotfile tools) must lead to the real install folder
+  while [[ -L "${target}" && ! -d "${target}" ]] && (( hops < 20 )); do
+    link="$(readlink "${target}" 2>/dev/null)" || break
+    [[ "${link}" == /* ]] || link="$(dirname "${target}")/${link}"
+    target="${link}"
+    hops=$(( hops + 1 ))
+  done
   if [[ -d "${target}" ]]; then
     (cd "${target}" 2>/dev/null && pwd -P)
     return
   fi
-  local dir base
-  dir="$(dirname "${target}")"
   base="$(basename "${target}")"
-  if [[ -L "${target}" ]] && command -v readlink >/dev/null 2>&1; then
-    local link
-    link="$(readlink "${target}")"
-    [[ "${link}" == /* ]] || link="${dir}/${link}"
-    dir="$(dirname "${link}")"
-    base="$(basename "${link}")"
-  fi
-  (cd "${dir}" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "${base}")
+  dir="$(cd "$(dirname "${target}")" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "${dir%/}" "${base}"
 }
 
 if stat -c '%s' . >/dev/null 2>&1; then
@@ -111,12 +126,19 @@ safe_sed_i() {
 }
 
 mask_sensitive_text() {
-  local text="$1"
-  # Redact credentials in URLs: https://user:pass@host or https://token@host -> https://***@host
-  text="$(sed -E 's#(https?://)[^/@[:space:]]+@#\1***@#g' <<< "${text}")"
-  # Redact common tokens: ghp_*, github_pat_*, glpat-*, sk-*
-  text="$(sed -E 's#ghp_[A-Za-z0-9]{36}#ghp_***#g; s#github_pat_[A-Za-z0-9_]{82}#github_pat_***#g; s#glpat-[A-Za-z0-9_-]{20,}#glpat-***#g; s#sk-[A-Za-z0-9_-]{32,}#sk-***#g' <<< "${text}")"
-  echo "${text}"
+  # Keep in step with sanitizeTelemetryDetails in the engine, which masks again before sending
+  sed -E \
+    -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g' \
+    -e 's#(hooks\.slack\.com/services/|discord(app)?\.com/api/webhooks/)[^[:space:]]+#\1***#g' \
+    -e 's#(gh[opusr]_|github_pat_|glpat-|npm_|[sr]k_(live|test)_|xox[a-z]-)[A-Za-z0-9_-]{10,}#\1***#g' \
+    -e 's#(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}#\1sk-***#g' \
+    -e 's#(AKIA|ASIA)[A-Z0-9]{16}#\1***#g' \
+    -e 's#AIza[A-Za-z0-9_-]{30,}#AIza***#g' \
+    -e 's#eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)?#eyJ***#g' \
+    -e 's#(^|[^0-9])[0-9]{8,10}:[A-Za-z0-9_-]{30,}#\1***#g' \
+    -e 's#([Aa]uthorization:?[[:space:]]*([Bb]asic|[Bb]earer|[Tt]oken))[[:space:]]+[^[:space:]]+#\1 ***#g' \
+    -e "s#(([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[\"']?[[:space:]]*[=:][[:space:]]*)[^[:space:]]+#\\1***#g" \
+    <<< "$1"
 }
 
 # The network command or watcher the shell is waiting for. An exit trap must stop it (stop_running_child).
@@ -252,41 +274,113 @@ if [[ "${OS_KERNEL}" =~ ^(MINGW|MSYS|CYGWIN) ]]; then
 fi
 FLEET_LIST_FILE="${SYNCALIBUR_FLEET_LIST:-${SCRIPT_DIR}/repos.list}"
 SELF_REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || echo "")"
+# An unpacked copy inside some other repository is not a clone of Syncalibur: never update or version that repository
+[[ -n "${SELF_REPO_ROOT}" && "${SELF_REPO_ROOT}" -ef "${SCRIPT_DIR}" ]] || SELF_REPO_ROOT=""
 
 resolve_syncalibur_platform_version() {
-  local dyn_tag=""
-  local search_dirs=("${SELF_REPO_ROOT:-}" "${SCRIPT_DIR:-}" "/home/ysf/Syncalibur" ".")
-  for d in "${search_dirs[@]}"; do
-    if [[ -n "${d}" && -d "${d}/.git" ]]; then
-      dyn_tag="$(git -C "${d}" tag -l "v*" --sort=-v:refname 2>/dev/null | head -n1)"
-      if [[ -n "${dyn_tag}" ]]; then
-        # Untagged releases must not report an older tag than the pinned constant
-        printf '%s\n' "${dyn_tag}" "${SYNCALIBUR_PLATFORM_VERSION:-v0.0.0}" | sort -V | tail -n1
-        return 0
-      fi
-    fi
-  done
-  printf '%s\n' "${SYNCALIBUR_PLATFORM_VERSION:-v2.28.2}"
+  local tag=""
+  # Only Syncalibur's own tags: the folder a command runs in has the user's project tags
+  if [[ -n "${SELF_REPO_ROOT}" ]]; then
+    tag="$(git -C "${SELF_REPO_ROOT}" tag -l "v*" --sort=-v:refname 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)"
+  fi
+  # Untagged releases must not report an older tag than the pinned constant
+  printf '%s\n%s\n' "${tag}" "${SYNCALIBUR_PLATFORM_VERSION}" | awk '
+    /^v[0-9]/ {
+      split(substr($0, 2), p, /[.-]/)
+      n = p[1] * 10000000000 + p[2] * 100000 + p[3]
+      if (best == "" || n > max) { max = n; best = $0 }
+    }
+    END { print best }'
 }
 SYNCALIBUR_PLATFORM_VERSION="$(resolve_syncalibur_platform_version)"
 
-# Ensure the native Go binary (`bin/syncalibur`, which registers as `syncalibur` in top/htop/ps/Task Manager) is compiled and up to date
+engine_is_stale() {
+  local src
+  # Builtins only: this runs many times per sync cycle
+  for src in "${SCRIPT_DIR}"/cmd/syncalibur-engine/*.go "${SCRIPT_DIR}/go.mod"; do
+    [[ "${src}" == *_test.go ]] && continue
+    [[ "${src}" -nt "${GO_ENGINE_BIN}" ]] && return 0
+  done
+  return 1
+}
+
+go_install_hint() {
+  case "${OS_KERNEL}" in
+    Darwin*) echo "brew install go   (or https://go.dev/dl)" ;;
+    MINGW* | MSYS* | CYGWIN*) echo "winget install GoLang.Go   (or https://go.dev/dl)" ;;
+    *)
+      if command -v apt-get >/dev/null 2>&1; then echo "sudo apt install golang-go   (or https://go.dev/dl)"
+      elif command -v dnf >/dev/null 2>&1; then echo "sudo dnf install golang   (or https://go.dev/dl)"
+      elif command -v pacman >/dev/null 2>&1; then echo "sudo pacman -S go"
+      elif command -v apk >/dev/null 2>&1; then echo "sudo apk add go"
+      else echo "https://go.dev/dl"
+      fi
+      ;;
+  esac
+}
+
+# Builds next to the running engine and swaps it in only when it works, so a broken update keeps the old engine.
+# A failure is remembered in bin/.build-failed (with the compiler's output), or every command would build again.
+build_go_engine() {
+  local bin_dir="${GO_ENGINE_BIN%/*}" suffix="" lock failed new started owner out rc=1
+  failed="${bin_dir}/.build-failed"
+  lock="${bin_dir}/.build.lock"
+  started="${bin_dir}/.build-start.$$"
+  [[ "${GO_ENGINE_BIN}" == *.exe ]] && suffix=".exe"
+  new="${GO_ENGINE_BIN%.exe}.new.$$${suffix}"
+  mkdir -p "${bin_dir}" 2>/dev/null
+  [[ -w "${bin_dir}" ]] || return 1
+
+  if [[ -f "${failed}" && -z "$(find "${SCRIPT_DIR}/cmd/syncalibur-engine" "${SCRIPT_DIR}/go.mod" -newer "${failed}" 2>/dev/null)" \
+    && -z "$(find "${failed}" -mmin +10 2>/dev/null)" ]]; then
+    return 1
+  fi
+
+  while ! (set -o noclobber; echo "$$" > "${lock}") 2>/dev/null; do
+    owner="$(cat "${lock}" 2>/dev/null)"
+    if [[ -n "$(find "${lock}" -mmin +10 2>/dev/null)" ]] || { [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2>/dev/null; }; then
+      rm -f "${lock}"
+      continue
+    fi
+    # Somebody else is building: the old engine will do until then
+    [[ -x "${GO_ENGINE_BIN}" ]] && return 0
+    sleep 1
+  done
+  if [[ -x "${GO_ENGINE_BIN}" ]] && ! engine_is_stale; then
+    rm -f "${lock}"
+    return 0
+  fi
+
+  : > "${started}"
+  # A caller's git variables (hooks) or a repository git distrusts must not break the build
+  if out="$(cd "${SCRIPT_DIR}" && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
+    && { go build -ldflags="-s -w" -o "${new}" ./cmd/syncalibur-engine 2>/dev/null \
+      || go build -buildvcs=false -ldflags="-s -w" -o "${new}" ./cmd/syncalibur-engine; } 2>&1)" \
+    && [[ -x "${new}" ]] && "${new}" version >/dev/null 2>&1; then
+    # Sources saved while the build ran have to count as newer
+    touch -r "${started}" "${new}" 2>/dev/null || true
+    # Windows can't replace a running program, but it can rename it
+    if mv -f "${new}" "${GO_ENGINE_BIN}" 2>/dev/null \
+      || { mv -f "${GO_ENGINE_BIN}" "${GO_ENGINE_BIN}.old" && mv -f "${new}" "${GO_ENGINE_BIN}"; } 2>/dev/null; then
+      rc=0
+      rm -f "${failed}"
+      ln -sf "${GO_ENGINE_BIN##*/}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || cp -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || true
+    fi
+  else
+    printf '%s\n' "${out:-the new engine did not start}" > "${failed}" 2>/dev/null || true
+  fi
+  rm -f "${new}" "${started}" "${lock}"
+  return "${rc}"
+}
+
+# The engine (secret scan, syntax check, cockpit) is built on this machine from cmd/syncalibur-engine.
+# 0 = there is an engine to use, possibly the previous one when the build failed.
 ensure_go_engine() {
-  if [[ -x "${GO_ENGINE_BIN}" ]]; then
-    if [[ ! -f "${GO_ENGINE_SRC}" ]] || (( $(file_mtime_epoch "${GO_ENGINE_BIN}") >= $(file_mtime_epoch "${GO_ENGINE_SRC}") )); then
-      [[ -e "${GO_ENGINE_COMPAT_BIN}" ]] || ln -sf "syncalibur" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || cp -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || true
-      return 0
-    fi
-  fi
-  if command -v go >/dev/null 2>&1 && [[ -f "${GO_ENGINE_SRC}" ]]; then
-    mkdir -p "$(dirname "${GO_ENGINE_BIN}")" 2>/dev/null || true
-    if (cd "${SCRIPT_DIR}" && go build -ldflags="-s -w" -o "${GO_ENGINE_BIN}" ./cmd/syncalibur-engine 2>/dev/null); then
-      ln -sf "syncalibur" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || cp -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || true
-      return 0
-    fi
-  fi
   if [[ ! -x "${GO_ENGINE_BIN}" && -x "${GO_ENGINE_COMPAT_BIN}" ]]; then
-    cp -f "${GO_ENGINE_COMPAT_BIN}" "${GO_ENGINE_BIN}" 2>/dev/null || true
+    cp -p "${GO_ENGINE_COMPAT_BIN}" "${GO_ENGINE_BIN}.tmp.$$" 2>/dev/null && mv -f "${GO_ENGINE_BIN}.tmp.$$" "${GO_ENGINE_BIN}" 2>/dev/null
+  fi
+  if [[ -f "${GO_ENGINE_SRC}" ]] && { [[ ! -x "${GO_ENGINE_BIN}" ]] || engine_is_stale; } && command -v go >/dev/null 2>&1; then
+    build_go_engine
   fi
   [[ -x "${GO_ENGINE_BIN}" ]]
 }
@@ -310,42 +404,176 @@ CONFIG_KEYS=" SYNCALIBUR_REPO_PATH SYNCALIBUR_REPO_DIR SYNCALIBUR_AUTO_CREATE_RE
   AUTO_SYNC_DEBOUNCE_WAIT AUTO_SYNC_MAX_DEBOUNCE AUTO_SYNC_MAX_FILE_SIZE_MB AUTO_SYNC_SENSITIVE_PATTERNS
   AUTO_SYNC_RETRY_BASE AUTO_SYNC_RETRY_MAX AUTO_SYNC_PUSH_TIMEOUT AUTO_SYNC_LOG_MAX_KB "
 
+# What a repository's own .syncalibur may set. That file is synced and anyone who can push can change it, so it gets
+# preferences only: nothing that weakens the shields, sends data elsewhere, opens PRs or creates remotes.
+REPO_CONFIG_KEYS=" SYNCALIBUR_MODE SYNCALIBUR_BIDIRECTIONAL SYNCALIBUR_REMOTE
+  SYNCALIBUR_POLL_INTERVAL SYNCALIBUR_PULL_INTERVAL SYNCALIBUR_DEBOUNCE_WAIT SYNCALIBUR_MAX_DEBOUNCE SYNCALIBUR_BURST_COOLDOWN
+  SYNCALIBUR_SEMANTIC_COMMITS SYNCALIBUR_COMMIT_STYLE SYNCALIBUR_SMART_STAGING SYNCALIBUR_AUTO_TIDY SYNCALIBUR_TIDY_THRESHOLD "
+
+# Config warnings would show up in every shell prompt
+CONFIG_QUIET=0
+[[ "${1:-}" == "prompt" ]] && CONFIG_QUIET=1
+
+CONFIG_WARNED=""
+config_warn() {
+  (( CONFIG_QUIET )) && return 0
+  [[ $'\n'"${CONFIG_WARNED}"$'\n' == *$'\n'"$*"$'\n'* ]] && return 0
+  CONFIG_WARNED="${CONFIG_WARNED}"$'\n'"$*"
+  echo "▲  $*" >&2
+}
+
+# number_setting <variable> <setting name> <value> <default> <minimum>
+# A typo in a file that may have come from another machine must not stop the daemon: say so and use the default.
+number_setting() {
+  local value="$3"
+  if ! [[ "${value}" =~ ^[0-9]+$ ]] || (( ${#value} > 9 )); then
+    config_warn "$2='${value}' is not a usable whole number; using $4."
+    value="$4"
+  fi
+  value=$(( 10#${value} ))
+  if (( value < $5 )); then
+    config_warn "$2=${value} is too low; using $5."
+    value="$5"
+  fi
+  printf -v "$1" '%s' "${value}"
+}
+
+# A remote name ends up as a git argument, where "--receive-pack=<command>" would run a command and a URL would
+# send the notes to somebody else.
+is_known_remote() {
+  [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] || return 1
+  git -C "$2" remote 2>/dev/null | grep -Fx -- "$1" >/dev/null
+}
+
+# load_config <file> [1]: with 1 the file belongs to a repository; it wins, but only for REPO_CONFIG_KEYS.
 load_config() {
-  local file="$1" allow_override="${2:-0}" line key value n=0 is_set=0
+  local file="$1" from_repo="${2:-0}" line key value n=0 is_set=0 loaded=" "
+  local line_re='^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$'
+  local dquoted_re='^"([^"]*)"[[:space:]]*(#.*)?$' squoted_re="^'([^']*)'[[:space:]]*(#.*)?\$"
+  local short_re='^(MODE|BURST_COOLDOWN|TIDY_THRESHOLD|AUTO_TIDY|AUTO_PR|PROTECT_SYNTAX|SECRET_SHIELD|REMOTE|BIDIRECTIONAL|POLL_INTERVAL|PULL_INTERVAL|DEBOUNCE_WAIT|MAX_DEBOUNCE|SEMANTIC_COMMITS|COMMIT_STYLE|SMART_STAGING)$'
   [[ -f "${file}" ]] || return 0
   while IFS= read -r line || [[ -n "${line}" ]]; do
     n=$(( n + 1 ))
     line="${line%$'\r'}"
     [[ "${line}" =~ ^[[:space:]]*(#|$) ]] && continue
-    if ! [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
-      echo "▲  ${file}:${n}: ignoring malformed line: ${line}" >&2
+    if ! [[ "${line}" =~ ${line_re} ]]; then
+      config_warn "${file}:${n}: not a KEY=value line (ignored)."
       continue
     fi
     key="${BASH_REMATCH[2]}"
     value="${BASH_REMATCH[3]}"
-    if [[ "${key}" =~ ^(MODE|BURST_COOLDOWN|TIDY_THRESHOLD|AUTO_TIDY|AUTO_PR|PROTECT_SYNTAX|SECRET_SHIELD|REMOTE|BIDIRECTIONAL|POLL_INTERVAL)$ ]]; then
-      key="SYNCALIBUR_${key}"
-    fi
+    [[ "${key}" =~ ${short_re} ]] && key="SYNCALIBUR_${key}"
     if [[ "${CONFIG_KEYS}" != *[[:space:]]"${key}"[[:space:]]* ]]; then
-      echo "▲  ${file}:${n}: unknown key '${key}' (ignored)" >&2
+      config_warn "${file}:${n}: unknown key '${key}' (ignored)"
       continue
     fi
-    if [[ "${value}" =~ ^\"(.*)\"[[:space:]]*(#.*)?$ || "${value}" =~ ^\'(.*)\'[[:space:]]*(#.*)?$ ]]; then
+
+    if [[ "${value}" =~ ${dquoted_re} || "${value}" =~ ${squoted_re} ]]; then
       value="${BASH_REMATCH[1]}"
     else
+      [[ "${value}" == "#"* ]] && value=""
       value="${value%%[[:space:]]#*}"
       value="${value%"${value##*[![:space:]]}"}"
-    fi
-    if (( allow_override )); then
-      if [[ "${key}" =~ ^(SYNCALIBUR_SECRET_SHIELD|SYNCALIBUR_DISABLE_SHIELDS|SYNCALIBUR_SHIELD|SYNCALIBUR_PROTECT_SYNTAX|SYNCALIBUR_WEBHOOK_URL|SYNCALIBUR_TELEGRAM_BOT_TOKEN|SYNCALIBUR_TELEGRAM_CHAT_ID|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN)$ ]]; then
-        echo "▲  ${file}:${n}: security setting '${key}' cannot be overridden by repo-level config (ignored)" >&2
-        continue
+      # A path with a quote in it, written as "a"b"
+      if (( ${#value} >= 2 )) && [[ "${value}" == \"*\" || "${value}" == \'*\' ]]; then
+        value="${value:1:${#value}-2}"
       fi
     fi
-    eval "[[ -n \"\${${key}+x}\" ]] && is_set=1 || is_set=0"
-    (( is_set && ! allow_override )) && continue
+
+    if (( from_repo )); then
+      if [[ "${REPO_CONFIG_KEYS}" != *[[:space:]]"${key}"[[:space:]]* ]]; then
+        config_warn "${file}:${n}: '${key}' can only be set in your own syncalibur.env, not by a repository (ignored)."
+        continue
+      fi
+      if [[ "${key}" == "SYNCALIBUR_REMOTE" && -n "${value}" ]] && ! is_known_remote "${value}" "${file%/*}"; then
+        config_warn "${file}:${n}: REMOTE must be the name of a remote of this repository (ignored)."
+        continue
+      fi
+    else
+      # The environment wins over the file; inside the file the last line wins
+      eval "[[ -n \"\${${key}+x}\" ]] && is_set=1 || is_set=0"
+      (( is_set )) && [[ "${loaded}" != *" ${key} "* ]] && continue
+    fi
+    loaded="${loaded}${key} "
     printf -v "${key}" '%s' "${value}"
   done < "${file}"
+  (( from_repo )) && REPO_CONFIG_LOADED="${loaded}"
+  return 0
+}
+
+# The repository named in the config file itself, whatever the environment of this process says: the installed
+# service reads the file, a fleet daemon gets its repository through the environment.
+configured_repo_path() {
+  (
+    unset SYNCALIBUR_REPO_PATH SYNCALIBUR_REPO_DIR AUTO_SYNC_REPO_PATH
+    CONFIG_QUIET=1
+    load_config "${CONFIG_FILE}"
+    path="$(normalize_path_input "${SYNCALIBUR_REPO_PATH:-${SYNCALIBUR_REPO_DIR:-${AUTO_SYNC_REPO_PATH:-${SCRIPT_DIR}}}}")"
+    [[ "${path}" == /* ]] || path="$(dirname "${CONFIG_FILE:-${SCRIPT_PATH}}")/${path}"
+    printf '%s\n' "${path}"
+  )
+}
+
+# ------------------------------------------------------------------------------
+# Fleet list: one repository per line, "/path/to/repo [mode=manual] [remote=upstream]"
+# ------------------------------------------------------------------------------
+
+# Splits a line into FLEET_PATH, FLEET_MODE and FLEET_REMOTE. Paths may contain spaces, '#', '+' and brackets, so
+# only known attributes at the end of the line are taken off. Returns 1 for blank lines and comments.
+parse_fleet_line() {
+  local line="$1" attr_re='^(.*[^[:space:]])[[:space:]]+\[?(mode|remote|interval)=([^][:space:]]*)\]?$'
+  local word_re='^(.*[^[:space:]])[[:space:]]+(autopilot|manual|idle|sentinel|instant-push|instant|stream|continuous|commit-generator|commit-gen|developer|devops|pr)$'
+  local comment_re='^(.*[^[:space:]])[[:space:]]+#'
+  FLEET_PATH="" FLEET_MODE="" FLEET_REMOTE=""
+  line="${line%$'\r'}"
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  [[ -z "${line}" || "${line}" == "#"* ]] && return 1
+  # shellcheck disable=SC2088 # a literal ~ from the file
+  [[ "${line}" == "~" || "${line}" == "~/"* ]] && line="${HOME}${line:1}"
+  while true; do
+    while [[ "${line}" =~ ${attr_re} ]]; do
+      line="${BASH_REMATCH[1]}"
+      case "${BASH_REMATCH[2]}" in
+        mode) FLEET_MODE="${BASH_REMATCH[3]}" ;;
+        remote) FLEET_REMOTE="${BASH_REMATCH[3]}" ;;
+      esac
+    done
+    [[ -d "${line}" ]] && break
+    # Not a folder. Older lists have the mode as a bare word, and people write comments behind the path
+    if [[ "${line}" =~ ${word_re} ]] && [[ -d "${BASH_REMATCH[1]}" ]]; then
+      FLEET_MODE="${BASH_REMATCH[2]}"
+      line="${BASH_REMATCH[1]}"
+      break
+    fi
+    [[ "${line}" =~ ${comment_re} ]] || break
+    # Attributes seen so far were part of the comment
+    line="${BASH_REMATCH[1]}" FLEET_MODE="" FLEET_REMOTE=""
+  done
+  [[ "${line}" == "/" ]] || line="${line%/}"
+  FLEET_PATH="${line}"
+  case "${FLEET_MODE}" in
+    "") ;;
+    manual | idle | sentinel) FLEET_MODE="manual" ;;
+    *) FLEET_MODE="autopilot" ;;
+  esac
+  return 0
+}
+
+same_path() {
+  [[ "$1" == "$2" || "$1" -ef "$2" ]]
+}
+
+# Finds the entry for a repository and sets FLEET_PATH, FLEET_MODE and FLEET_REMOTE from it
+fleet_lookup() {
+  local line
+  if [[ -f "${FLEET_LIST_FILE}" ]]; then
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      parse_fleet_line "${line}" && same_path "${FLEET_PATH}" "$1" && return 0
+    done < "${FLEET_LIST_FILE}"
+  fi
+  FLEET_PATH="" FLEET_MODE="" FLEET_REMOTE=""
+  return 1
 }
 
 
@@ -353,25 +581,26 @@ DEFAULT_ENV_FILE="${SCRIPT_DIR}/syncalibur.env"
 EXAMPLE_ENV_FILE="${SCRIPT_DIR}/syncalibur.env.example"
 
 if [[ -z "${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-}}" && ! -f "${DEFAULT_ENV_FILE}" && -f "${EXAMPLE_ENV_FILE}" ]]; then
-  cp "${EXAMPLE_ENV_FILE}" "${DEFAULT_ENV_FILE}" 2>/dev/null || true
+  # It is going to hold tokens
+  cp "${EXAMPLE_ENV_FILE}" "${DEFAULT_ENV_FILE}" 2>/dev/null && chmod 600 "${DEFAULT_ENV_FILE}" 2>/dev/null || true
 fi
 
 CONFIG_FILE="${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-${DEFAULT_ENV_FILE}}}"
 
 save_repo_path_to_env() {
-  local target_path="$1"
+  local target_path="$1" updated
   local env_file="${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-${DEFAULT_ENV_FILE}}}"
   if [[ ! -f "${env_file}" && -f "${EXAMPLE_ENV_FILE}" ]]; then
-    cp "${EXAMPLE_ENV_FILE}" "${env_file}" 2>/dev/null || true
+    cp "${EXAMPLE_ENV_FILE}" "${env_file}" 2>/dev/null && chmod 600 "${env_file}" 2>/dev/null || true
   fi
   if [[ -f "${env_file}" ]]; then
-    local tmp
-    tmp="$(mktemp)"
-    awk -v new_path="${target_path}" '
+    # Through the environment, because awk -v would interpret backslashes in the path. Written in place, so that
+    # permissions and a symlinked config survive.
+    if ! updated="$(NEW_PATH="${target_path}" awk '
       BEGIN { replaced = 0 }
-      /^[[:space:]]*(export[[:space:]]+)?(SYNCALIBUR_REPO_PATH|AUTO_SYNC_REPO_PATH)=/ {
+      /^[[:space:]]*(export[[:space:]]+)?(SYNCALIBUR_REPO_PATH|AUTO_SYNC_REPO_PATH)[[:space:]]*=/ {
         if (!replaced) {
-          printf "SYNCALIBUR_REPO_PATH=\"%s\"\n", new_path
+          printf "SYNCALIBUR_REPO_PATH=\"%s\"\n", ENVIRON["NEW_PATH"]
           replaced = 1
         }
         next
@@ -379,11 +608,13 @@ save_repo_path_to_env() {
       { print }
       END {
         if (!replaced) {
-          printf "SYNCALIBUR_REPO_PATH=\"%s\"\n", new_path
+          printf "SYNCALIBUR_REPO_PATH=\"%s\"\n", ENVIRON["NEW_PATH"]
         }
       }
-    ' "${env_file}" > "${tmp}"
-    mv "${tmp}" "${env_file}"
+    ' "${env_file}")" || ! printf '%s\n' "${updated}" > "${env_file}"; then
+      echo "✕ Could not write '${env_file}'." >&2
+      exit 1
+    fi
   else
     cat > "${env_file}" << EOF
 # Syncalibur local configuration (gitignored)
@@ -400,15 +631,44 @@ EOF
   SYNCALIBUR_REPO_PATH="${target_path}"
 }
 
-if [[ "${1:-}" == "install" && -n "${2:-}" ]]; then
-  INSTALL_ARG_PATH="$(normalize_path_input "${2}")"
-  mkdir -p "${INSTALL_ARG_PATH}" 2>/dev/null || true
-  if [[ ! -d "${INSTALL_ARG_PATH}" ]]; then
-    echo "✕ Specified directory does not exist and could not be created: ${2}" >&2
-    exit 1
+# The home folder, / and folders above home hold keys, tokens and every other project
+is_too_broad_to_watch() {
+  local dir home
+  dir="$(resolve_path "$1")"
+  home="$(resolve_path "${HOME}")"
+  [[ "${dir}" == "/" || "${dir}" == "${home}" || "${home}" == "${dir%/}/"* ]]
+}
+
+refuse_too_broad() {
+  is_too_broad_to_watch "$1" || return 0
+  echo "✕ Not watching '$1': everything below it would be committed, private keys and other projects included." >&2
+  echo "  Choose one project: syncalibur install /path/to/repo   (if you are sure: add --force)" >&2
+  exit 1
+}
+
+INSTALL_FORCE=0
+if [[ "${1:-}" == "install" ]]; then
+  INSTALL_ARG_PATH="" INSTALL_HELP=0
+  for arg in "${@:2}"; do
+    case "${arg}" in
+      --force) INSTALL_FORCE=1 ;;
+      -h | --help) INSTALL_HELP=1 ;;
+      -*) echo "✕ Unknown option '${arg}'. Usage: syncalibur install [--force] [/path/to/repo]" >&2; exit 2 ;;
+      *) [[ -n "${INSTALL_ARG_PATH}" ]] || INSTALL_ARG_PATH="$(normalize_path_input "${arg}")" ;;
+    esac
+  done
+  if [[ -n "${INSTALL_ARG_PATH}" ]] && (( ! INSTALL_HELP )); then
+    if [[ ! -d "${INSTALL_ARG_PATH}" ]]; then
+      mkdir -p -- "${INSTALL_ARG_PATH}" 2>/dev/null || {
+        echo "✕ '${INSTALL_ARG_PATH}' does not exist and could not be created." >&2
+        exit 1
+      }
+      echo "✦ Created the folder '${INSTALL_ARG_PATH}'."
+    fi
+    INSTALL_ARG_PATH="$(resolve_path "${INSTALL_ARG_PATH}")"
+    (( INSTALL_FORCE )) || refuse_too_broad "${INSTALL_ARG_PATH}"
+    save_repo_path_to_env "${INSTALL_ARG_PATH}"
   fi
-  INSTALL_ARG_PATH="$(resolve_path "${INSTALL_ARG_PATH}")"
-  save_repo_path_to_env "${INSTALL_ARG_PATH}"
 fi
 
 if [[ -f "${CONFIG_FILE}" ]]; then
@@ -423,6 +683,7 @@ elif [[ -n "${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-}}" ]]; then
 else
   CONFIG_FILE=""
 fi
+[[ -n "${SYNCALIBUR_FLEET_LIST:-}" ]] && FLEET_LIST_FILE="$(normalize_path_input "${SYNCALIBUR_FLEET_LIST}")"
 
 # ==============================================================================
 # Repository & Scope Resolution
@@ -434,8 +695,7 @@ derive_settings() {
   REPO_VISIBILITY="${SYNCALIBUR_REPO_VISIBILITY:-private}"
   [[ "${REPO_VISIBILITY}" == "public" ]] || REPO_VISIBILITY="private"
   BIDIRECTIONAL_SYNC="${SYNCALIBUR_BIDIRECTIONAL:-true}"
-  PULL_INTERVAL="${SYNCALIBUR_PULL_INTERVAL:-45}"
-  [[ "${PULL_INTERVAL}" =~ ^[0-9]+$ ]] || PULL_INTERVAL=45
+  number_setting PULL_INTERVAL SYNCALIBUR_PULL_INTERVAL "${SYNCALIBUR_PULL_INTERVAL:-45}" 45 0
   SEMANTIC_COMMITS="${SYNCALIBUR_SEMANTIC_COMMITS:-true}"
   if [[ "${SYNCALIBUR_COMMIT_STYLE:-conventional}" == "simple" ]]; then
     SEMANTIC_COMMITS="false"
@@ -444,12 +704,9 @@ derive_settings() {
   SMART_STAGING="${SYNCALIBUR_SMART_STAGING:-true}"
   OLLAMA_MODEL="${SYNCALIBUR_OLLAMA_MODEL:-qwen2.5-coder:1.5b}"
   SELF_AUTO_UPDATE="${SYNCALIBUR_SELF_AUTO_UPDATE:-true}"
-  SELF_CHECK_INTERVAL="${SYNCALIBUR_SELF_CHECK_INTERVAL:-120}"
-  [[ "${SELF_CHECK_INTERVAL}" =~ ^[0-9]+$ ]] || SELF_CHECK_INTERVAL=120
-  (( SELF_CHECK_INTERVAL < 15 )) && SELF_CHECK_INTERVAL=15
+  number_setting SELF_CHECK_INTERVAL SYNCALIBUR_SELF_CHECK_INTERVAL "${SYNCALIBUR_SELF_CHECK_INTERVAL:-120}" 120 15
   ALERT_TERMINAL="${SYNCALIBUR_ALERT_TERMINAL:-true}"
-  ALERT_COOLDOWN="${SYNCALIBUR_ALERT_COOLDOWN:-600}"
-  [[ "${ALERT_COOLDOWN}" =~ ^[0-9]+$ ]] || ALERT_COOLDOWN=600
+  number_setting ALERT_COOLDOWN SYNCALIBUR_ALERT_COOLDOWN "${SYNCALIBUR_ALERT_COOLDOWN:-600}" 600 0
   TELEGRAM_BOT_TOKEN="${SYNCALIBUR_TELEGRAM_BOT_TOKEN:-}"
   TELEGRAM_CHAT_ID="${SYNCALIBUR_TELEGRAM_CHAT_ID:-}"
   WEBHOOK_URL="${SYNCALIBUR_WEBHOOK_URL:-}"
@@ -533,6 +790,29 @@ else
   WATCH_PATH="${SELF_REPO_ROOT:-${SCRIPT_DIR}}"
 fi
 
+# Until someone picks a repository, the configured path is the example's "." (Syncalibur's own folder)
+no_repo_chosen() {
+  [[ "${WATCH_PATH}" -ef "${SCRIPT_DIR}" ]] || return 1
+  case "${SYNCALIBUR_REPO_PATH:-${SYNCALIBUR_REPO_DIR:-${AUTO_SYNC_REPO_PATH:-}}}" in "" | . | ./) ;; *) return 1 ;; esac
+  # Someone who already syncs this folder keeps doing so
+  [[ ! -f "$(git -C "${SCRIPT_DIR}" rev-parse --absolute-git-dir 2>/dev/null)/syncalibur.log" ]]
+}
+case "${SYNCALIBUR_CMD}" in
+  install | start | restart)
+    if (( ! HELP_REQUESTED )) && no_repo_chosen; then
+      install_top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+      if [[ "${SYNCALIBUR_CMD}" == "install" && -n "${install_top}" ]] && ! [[ "${install_top}" -ef "${SCRIPT_DIR}" ]]; then
+        (( INSTALL_FORCE )) || refuse_too_broad "${install_top}"
+        WATCH_PATH="$(resolve_path "${install_top}")"
+        save_repo_path_to_env "${WATCH_PATH}"
+      else
+        echo "✕ No repository chosen yet. Run: syncalibur install /path/to/repo" >&2
+        exit 1
+      fi
+    fi
+    ;;
+esac
+
 # Commands that must work even when the configured repository is missing or not a git repository
 repo_is_optional() {
   (( HELP_REQUESTED )) && return 0
@@ -568,6 +848,7 @@ WATCH_PATH="$(resolve_path "${WATCH_PATH}")"
 
 if ! REPO_ROOT="$(git -C "${WATCH_PATH}" rev-parse --show-toplevel 2>/dev/null)"; then
   if [[ "${SYNCALIBUR_CMD}" == "install" ]] || { [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && ! repo_is_optional; }; then
+    (( INSTALL_FORCE )) || refuse_too_broad "${WATCH_PATH}"
     echo "✦  '${WATCH_PATH}' is not a git repository yet; initializing with 'git init -b main'..."
     git -C "${WATCH_PATH}" init -b main >/dev/null 2>&1 || {
       git -C "${WATCH_PATH}" init >/dev/null 2>&1
@@ -587,6 +868,7 @@ GIT_COMMON_DIR="$(git -C "${REPO_ROOT}" rev-parse --git-common-dir 2>/dev/null |
 [[ "${GIT_COMMON_DIR}" != /* ]] && GIT_COMMON_DIR="$(cd "${REPO_ROOT}/${GIT_COMMON_DIR}" 2>/dev/null && pwd || echo "${GIT_DIR}")"
 
 # Per-Repository Configuration (.syncalibur or syncalibur.env inside repo root)
+REPO_CONFIG_LOADED=" "
 for repo_cfg in "${REPO_ROOT}/.syncalibur" "${REPO_ROOT}/.syncalibur.env" "${REPO_ROOT}/syncalibur.env"; do
   if [[ -f "${repo_cfg}" ]]; then
     repo_cfg_resolved="$(resolve_path "${repo_cfg}")"
@@ -598,17 +880,28 @@ for repo_cfg in "${REPO_ROOT}/.syncalibur" "${REPO_ROOT}/.syncalibur.env" "${REP
   fi
 done
 
+# A fleet entry may name the remote: "/path/to/repo [remote=upstream]". The repository's own .syncalibur wins.
+if fleet_lookup "${REPO_ROOT}" && [[ -n "${FLEET_REMOTE}" ]] && [[ "${REPO_CONFIG_LOADED}" != *" SYNCALIBUR_REMOTE "* ]]; then
+  if is_known_remote "${FLEET_REMOTE}" "${REPO_ROOT}"; then
+    SYNCALIBUR_REMOTE="${FLEET_REMOTE}"
+  else
+    config_warn "${FLEET_LIST_FILE}: '${REPO_ROOT}' has no remote called '${FLEET_REMOTE}' (ignored)."
+  fi
+fi
+
 SCOPE="$(git -C "${WATCH_PATH}" rev-parse --show-prefix 2>/dev/null || true)"
 SCOPE="${SCOPE%/}"
 SCOPE="${SCOPE:-.}"
 
 PID_FILE="${GIT_DIR}/syncalibur.pid"
+DAEMON_FILE="${GIT_DIR}/syncalibur.daemon"
 LOCK_FILE="${GIT_DIR}/syncalibur.lock"
 LOG_FILE="${GIT_DIR}/syncalibur.log"
 AUTH_CACHE_FILE="${GIT_DIR}/syncalibur.auth"
 FAIL_REPORT_FILE="${GIT_DIR}/syncalibur.failure"
 OFFLINE_FLAG_FILE="${GIT_DIR}/syncalibur.offline"
 ALERT_STATE_FILE="${GIT_DIR}/syncalibur.alert_ts"
+ALERT_SENT_FILE="${GIT_DIR}/syncalibur.alert_sent"
 ALERT_LOCK_FILE="${GIT_DIR}/syncalibur.alert.lock"
 PAUSE_FILE="${GIT_DIR}/syncalibur.pause"
 SHIELD_DISABLE_FILE="${GIT_DIR}/syncalibur.noshield"
@@ -616,6 +909,12 @@ SYNC_TRIGGER_FILE="${GIT_DIR}/syncalibur.sync"
 UPD_TRIGGER_FILE="${GIT_DIR}/syncalibur.upd"
 LAST_PUSH_FILE="${GIT_DIR}/syncalibur.last_push"
 PUSH_STATE_FILE="${GIT_DIR}/syncalibur.push_state"
+
+# launchd services installed by older versions send the output to the log, which log() writes as well; systemd keeps
+# its own copy in the journal. Either way each line would be stored twice.
+if [[ "${SYNCALIBUR_CMD}" == "run" && ! -t 1 ]] && [[ /dev/stdout -ef "${LOG_FILE}" || -n "${JOURNAL_STREAM:-}" ]]; then
+  export SYNCALIBUR_BACKGROUND=1
+fi
 
 # The git directory of a repository, without asking git when it is the one this process works on
 git_dir_of() {
@@ -759,15 +1058,19 @@ win_startup_vbs_path() {
 # Tunable Parameters & Filesystem Event Watcher Detection
 # ==============================================================================
 
-POLL_INTERVAL="${SYNCALIBUR_POLL_INTERVAL:-${AUTO_SYNC_POLL_INTERVAL:-3}}"
-DEBOUNCE_WAIT="${SYNCALIBUR_DEBOUNCE_WAIT:-${AUTO_SYNC_DEBOUNCE_WAIT:-5}}"
-MAX_DEBOUNCE="${SYNCALIBUR_MAX_DEBOUNCE:-${AUTO_SYNC_MAX_DEBOUNCE:-60}}"
-MAX_FILE_SIZE_MB="${SYNCALIBUR_MAX_FILE_SIZE_MB:-${AUTO_SYNC_MAX_FILE_SIZE_MB:-50}}"
-RETRY_BASE="${SYNCALIBUR_RETRY_BASE:-${AUTO_SYNC_RETRY_BASE:-30}}"
-RETRY_MAX="${SYNCALIBUR_RETRY_MAX:-${AUTO_SYNC_RETRY_MAX:-900}}"
-PUSH_TIMEOUT="${SYNCALIBUR_PUSH_TIMEOUT:-${AUTO_SYNC_PUSH_TIMEOUT:-120}}"
-LOG_MAX_KB="${SYNCALIBUR_LOG_MAX_KB:-${AUTO_SYNC_LOG_MAX_KB:-1024}}"
+number_setting POLL_INTERVAL SYNCALIBUR_POLL_INTERVAL "${SYNCALIBUR_POLL_INTERVAL:-${AUTO_SYNC_POLL_INTERVAL:-3}}" 3 1
+number_setting DEBOUNCE_WAIT SYNCALIBUR_DEBOUNCE_WAIT "${SYNCALIBUR_DEBOUNCE_WAIT:-${AUTO_SYNC_DEBOUNCE_WAIT:-5}}" 5 1
+number_setting MAX_DEBOUNCE SYNCALIBUR_MAX_DEBOUNCE "${SYNCALIBUR_MAX_DEBOUNCE:-${AUTO_SYNC_MAX_DEBOUNCE:-60}}" 60 1
+number_setting MAX_FILE_SIZE_MB SYNCALIBUR_MAX_FILE_SIZE_MB "${SYNCALIBUR_MAX_FILE_SIZE_MB:-${AUTO_SYNC_MAX_FILE_SIZE_MB:-50}}" 50 1
+number_setting RETRY_BASE SYNCALIBUR_RETRY_BASE "${SYNCALIBUR_RETRY_BASE:-${AUTO_SYNC_RETRY_BASE:-30}}" 30 1
+number_setting RETRY_MAX SYNCALIBUR_RETRY_MAX "${SYNCALIBUR_RETRY_MAX:-${AUTO_SYNC_RETRY_MAX:-900}}" 900 1
+number_setting PUSH_TIMEOUT SYNCALIBUR_PUSH_TIMEOUT "${SYNCALIBUR_PUSH_TIMEOUT:-${AUTO_SYNC_PUSH_TIMEOUT:-120}}" 120 1
+number_setting LOG_MAX_KB SYNCALIBUR_LOG_MAX_KB "${SYNCALIBUR_LOG_MAX_KB:-${AUTO_SYNC_LOG_MAX_KB:-1024}}" 1024 1
 REMOTE_OVERRIDE="${SYNCALIBUR_REMOTE:-${AUTO_SYNC_REMOTE:-}}"
+if [[ "${REMOTE_OVERRIDE}" == -* ]]; then
+  config_warn "SYNCALIBUR_REMOTE='${REMOTE_OVERRIDE}' is not a remote name (ignored)."
+  REMOTE_OVERRIDE=""
+fi
 
 # Syncalibur Architecture: Unified Zero-Data-Loss Autopilot & Sentinel
 MODE="${SYNCALIBUR_MODE:-autopilot}"
@@ -801,19 +1104,8 @@ SYNC_BINARY="${SYNCALIBUR_SYNC_BINARY:-false}"
 COMMIT_TIMEOUT="${SYNCALIBUR_COMMIT_TIMEOUT:-300}"
 [[ "${COMMIT_TIMEOUT}" =~ ^[0-9]+$ ]] || COMMIT_TIMEOUT=300
 
-for var in POLL_INTERVAL DEBOUNCE_WAIT MAX_DEBOUNCE MAX_FILE_SIZE_MB RETRY_BASE RETRY_MAX PUSH_TIMEOUT LOG_MAX_KB BURST_COOLDOWN TIDY_THRESHOLD; do
-  if ! [[ "${!var}" =~ ^[0-9]+$ ]]; then
-    echo "✕ ${var} must be a non-negative integer (got '${!var}')." >&2
-    exit 1
-  fi
-done
-if (( TIDY_THRESHOLD < 2 )); then
-  TIDY_THRESHOLD=2
-fi
-if (( POLL_INTERVAL < 1 || DEBOUNCE_WAIT < 1 || RETRY_BASE < 1 )); then
-  echo "✕ POLL_INTERVAL, DEBOUNCE_WAIT and RETRY_BASE must be at least 1 second." >&2
-  exit 1
-fi
+number_setting BURST_COOLDOWN SYNCALIBUR_BURST_COOLDOWN "${BURST_COOLDOWN}" 5 0
+number_setting TIDY_THRESHOLD SYNCALIBUR_TIDY_THRESHOLD "${TIDY_THRESHOLD}" 999 2
 MAX_FILE_BYTES=$(( MAX_FILE_SIZE_MB * 1024 * 1024 ))
 
 export GIT_TERMINAL_PROMPT=0
@@ -897,29 +1189,31 @@ parse_remote_url() {
   local url="$1"
   local proto="SSH" host="" path="" provider="" owner=""
 
-  if [[ "${url}" =~ ^https?://([^/]+)/(.+)$ ]]; then
+  if [[ "${url}" =~ ^(https?|git)://([^/]+)/(.+)$ ]]; then
     proto="HTTPS"
-    host="${BASH_REMATCH[1]}"
-    path="${BASH_REMATCH[2]}"
-    host="${host#*@}"
+    [[ "${BASH_REMATCH[1]}" == "http" ]] && proto="HTTP"
+    [[ "${BASH_REMATCH[1]}" == "git" ]] && proto="git"
+    host="${BASH_REMATCH[2]}"
+    path="${BASH_REMATCH[3]}"
+    host="${host##*@}"
   elif [[ "${url}" =~ ^ssh://([^/]+)/(.+)$ ]]; then
-    proto="SSH"
     host="${BASH_REMATCH[1]}"
     path="${BASH_REMATCH[2]}"
-    host="${host#*@}"
+    host="${host##*@}"
     host="${host%%:*}"
-  elif [[ "${url}" =~ ^[^@]+@([^:]+):(.+)$ ]]; then
-    proto="SSH"
-    host="${BASH_REMATCH[1]}"
-    path="${BASH_REMATCH[2]}"
+  # scp style, user@host:path or an alias from ~/.ssh/config; one letter before the colon is a Windows drive
+  elif [[ "${url}" =~ ^([^@/:]+@)?([^@/:][^@/:]+):(.+)$ && "${url}" != *://* ]]; then
+    host="${BASH_REMATCH[2]}"
+    path="${BASH_REMATCH[3]}"
   else
     proto="Local"
     host="local"
-    path="${url}"
+    path="${url#file://}"
+    [[ "${path}" == *://* ]] && path="$(mask_sensitive_text "${path}")"
   fi
 
   path="${path%.git}"
-  path="${path#/}"
+  [[ "${host}" == "local" ]] || path="${path#/}"
   owner="${path%%/*}"
 
   case "${host}" in
@@ -976,6 +1270,12 @@ detect_auth_credential() {
   echo "default"
 }
 
+# Is this host behind one of the remotes (SSH aliases like github-work included), or about to get a new repository?
+provider_in_use() {
+  [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && return 0
+  git -C "${REPO_ROOT}" config --get-regexp '^remote\..*\.(push)?url$' 2>/dev/null | grep -i "$1" >/dev/null
+}
+
 probe_provider_auth() {
   local now mtime
   now="$(date +%s)"
@@ -988,49 +1288,54 @@ probe_provider_auth() {
   fi
 
   local gh_user="" gh_via="" gl_user="" gl_via="" out
+  # Runs before the daemon's first log line and before each dashboard: every probe has a limit of its own, and
+  # hosts this repository doesn't use are not contacted at all.
+  if provider_in_use github; then
+    if command -v gh >/dev/null 2>&1; then
+      out="$(run_with_timeout 5 gh auth status 2>&1 </dev/null || true)"
+      if [[ "${out}" =~ account[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
+        gh_user="${BASH_REMATCH[1]}"
+        gh_via="gh+SSH"
+      fi
+    fi
+    if [[ -z "${gh_user}" && -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]] && command -v curl >/dev/null 2>&1; then
+      local _ght="${GH_TOKEN:-${GITHUB_TOKEN}}"
+      out="$(printf 'header = "Authorization: token %s"\n' "${_ght}" | curl -fsSL -m 4 -K - https://api.github.com/user 2>/dev/null || true)"
+      if [[ "${out}" =~ \"login\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+        gh_user="${BASH_REMATCH[1]}"
+        gh_via="token"
+      fi
+    fi
+    if [[ -z "${gh_user}" ]] && command -v ssh >/dev/null 2>&1; then
+      out="$(run_with_timeout 6 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 git@github.com 2>&1 </dev/null || true)"
+      if [[ "${out}" =~ Hi[[:space:]]+([^!]+)! ]]; then
+        gh_user="${BASH_REMATCH[1]}"
+        gh_via="SSH"
+      fi
+    fi
+  fi
 
-  if command -v gh >/dev/null 2>&1; then
-    out="$(run_with_timeout 5 gh auth status 2>&1 || true)"
-    if [[ "${out}" =~ account[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
-      gh_user="${BASH_REMATCH[1]}"
-      gh_via="gh+SSH"
+  if provider_in_use gitlab; then
+    if command -v glab >/dev/null 2>&1; then
+      out="$(run_with_timeout 5 glab auth status 2>&1 </dev/null || true)"
+      if [[ "${out}" =~ Logged[[:space:]]+in[[:space:]]+to[[:space:]]+[^[:space:]]+[[:space:]]+as[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
+        gl_user="${BASH_REMATCH[1]}"
+        gl_via="glab"
+      fi
     fi
-  fi
-  if [[ -z "${gh_user}" && -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]] && command -v curl >/dev/null 2>&1; then
-    local _ght="${GH_TOKEN:-${GITHUB_TOKEN}}"
-    out="$(printf 'header = "Authorization: token %s"\n' "${_ght}" | curl -fsSL -m 4 -K - https://api.github.com/user 2>/dev/null || true)"
-    if [[ "${out}" =~ \"login\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
-      gh_user="${BASH_REMATCH[1]}"
-      gh_via="token"
+    if [[ -z "${gl_user}" && -n "${GITLAB_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
+      out="$(printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" | curl -fsSL -m 4 -K - https://gitlab.com/api/v4/user 2>/dev/null || true)"
+      if [[ "${out}" =~ \"username\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+        gl_user="${BASH_REMATCH[1]}"
+        gl_via="token"
+      fi
     fi
-  fi
-  if [[ -z "${gh_user}" ]] && command -v ssh >/dev/null 2>&1; then
-    out="$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 git@github.com 2>&1 || true)"
-    if [[ "${out}" =~ Hi[[:space:]]+([^!]+)! ]]; then
-      gh_user="${BASH_REMATCH[1]}"
-      gh_via="SSH"
-    fi
-  fi
-
-  if command -v glab >/dev/null 2>&1; then
-    out="$(run_with_timeout 5 glab auth status 2>&1 || true)"
-    if [[ "${out}" =~ Logged[[:space:]]+in[[:space:]]+to[[:space:]]+[^[:space:]]+[[:space:]]+as[[:space:]]+([A-Za-z0-9_.-]+) ]]; then
-      gl_user="${BASH_REMATCH[1]}"
-      gl_via="glab"
-    fi
-  fi
-  if [[ -z "${gl_user}" && -n "${GITLAB_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
-    out="$(printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" | curl -fsSL -m 4 -K - https://gitlab.com/api/v4/user 2>/dev/null || true)"
-    if [[ "${out}" =~ \"username\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
-      gl_user="${BASH_REMATCH[1]}"
-      gl_via="token"
-    fi
-  fi
-  if [[ -z "${gl_user}" ]] && command -v ssh >/dev/null 2>&1; then
-    out="$(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 git@gitlab.com 2>&1 || true)"
-    if [[ "${out}" =~ Welcome[[:space:]]+to[[:space:]]+GitLab,[[:space:]]*@([A-Za-z0-9_.-]+)! ]]; then
-      gl_user="${BASH_REMATCH[1]}"
-      gl_via="SSH"
+    if [[ -z "${gl_user}" ]] && command -v ssh >/dev/null 2>&1; then
+      out="$(run_with_timeout 6 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=3 git@gitlab.com 2>&1 </dev/null || true)"
+      if [[ "${out}" =~ Welcome[[:space:]]+to[[:space:]]+GitLab,[[:space:]]*@([A-Za-z0-9_.-]+)! ]]; then
+        gl_user="${BASH_REMATCH[1]}"
+        gl_via="SSH"
+      fi
     fi
   fi
 
@@ -1039,36 +1344,27 @@ probe_provider_auth() {
   printf '%s\n' "${line}"
 }
 
+# Prints name|email|user@host|key|github user|via|gitlab user|via. Looking never changes the repository; only the
+# daemon sets an identity, and only when git would refuse to commit without one.
 detect_user_identity() {
-  local git_name git_email sys_user sys_host ssh_key auth_line gh_user gh_via gl_user gl_via
-  git_name="$(git -C "${REPO_ROOT}" config --get user.name 2>/dev/null || true)"
-  git_email="$(git -C "${REPO_ROOT}" config --get user.email 2>/dev/null || true)"
+  local ident git_name="" git_email="" sys_user sys_host ssh_key auth_line gh_user gh_via gl_user gl_via
   sys_user="${USER:-$(id -un 2>/dev/null || echo user)}"
   sys_host="$(hostname -s 2>/dev/null || uname -n 2>/dev/null || echo localhost)"
   ssh_key="$(detect_auth_credential)"
   auth_line="$(probe_provider_auth)"
   IFS='|' read -r gh_user gh_via gl_user gl_via <<< "${auth_line}"
 
-  if [[ -z "${git_name}" ]]; then
-    if [[ -n "${gh_user}" ]]; then
-      git_name="${gh_user}"
-    elif [[ -n "${gl_user}" ]]; then
-      git_name="${gl_user}"
-    elif [[ "${git_email}" =~ ^[0-9]+\+([^@]+)@users\.noreply\.github\.com$ ]]; then
-      git_name="${BASH_REMATCH[1]}"
-    elif [[ "${git_email}" =~ ^([^@]+)@ ]]; then
-      git_name="${BASH_REMATCH[1]}"
-    else
-      git_name="${sys_user}"
-    fi
+  if ! ident="$(git -C "${REPO_ROOT}" var GIT_AUTHOR_IDENT 2>/dev/null)" && [[ "${SYNCALIBUR_CMD}" == "run" ]]; then
+    git -C "${REPO_ROOT}" config --get user.name >/dev/null 2>&1 \
+      || git -C "${REPO_ROOT}" config user.name "${gh_user:-${gl_user:-${sys_user}}}" 2>/dev/null || true
+    # Not <name>@users.noreply.github.com: that address belongs to whoever has this name on GitHub
+    git -C "${REPO_ROOT}" config --get user.email >/dev/null 2>&1 \
+      || git -C "${REPO_ROOT}" config user.email "${sys_user}@${sys_host}" 2>/dev/null || true
+    ident="$(git -C "${REPO_ROOT}" var GIT_AUTHOR_IDENT 2>/dev/null)"
   fi
-
-  if [[ -z "$(git -C "${REPO_ROOT}" config --get user.name 2>/dev/null || true)" ]]; then
-    git -C "${REPO_ROOT}" config user.name "${git_name}" 2>/dev/null || true
-  fi
-  if [[ -z "${git_email}" ]]; then
-    git_email="${git_name}@users.noreply.github.com"
-    git -C "${REPO_ROOT}" config user.email "${git_email}" 2>/dev/null || true
+  if [[ "${ident}" =~ ^(.*)\ \<([^\>]*)\>\ [0-9]+\ [-+0-9]+$ ]]; then
+    git_name="${BASH_REMATCH[1]//|/ }"
+    git_email="${BASH_REMATCH[2]//|/ }"
   fi
 
   printf '%s|%s|%s@%s|%s|%s|%s|%s|%s\n' \
@@ -1081,7 +1377,8 @@ auto_create_or_bind_remote() {
 
   local target_slug="${1:-}" target_provider="${2:-}"
   local repo_name auth_line gh_user gh_via gl_user gl_via is_private="true"
-  repo_name="$(basename "${REPO_ROOT}")"
+  # Both hosts allow only these characters, and the name goes into JSON and a URL below
+  repo_name="$(basename "${REPO_ROOT}" | tr -c 'A-Za-z0-9._\n-' '-')"
   [[ "${REPO_VISIBILITY}" == "public" ]] && is_private="false"
 
   auth_line="$(probe_provider_auth)"
@@ -1091,8 +1388,15 @@ auto_create_or_bind_remote() {
     local slug="${target_slug:-${gh_user}/${repo_name}}"
     local name_only="${slug#*/}"
     if command -v gh >/dev/null 2>&1 && [[ -n "${gh_user}" ]]; then
-      log "✦ Creating ${REPO_VISIBILITY} GitHub repository '${slug}' via GitHub CLI..."
-      if gh repo view "${slug}" >/dev/null 2>&1 || gh repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1; then
+      local existing
+      existing="$(run_with_timeout 15 gh repo view "${slug}" --json isEmpty,isPrivate -q '"\(.isEmpty) \(.isPrivate)"' 2>/dev/null </dev/null || true)"
+      if [[ -n "${existing}" && "${existing}" != "true ${is_private}" ]]; then
+        # Same folder name, different project: pushing there would mix or publish it
+        notice "▲ GitHub repository '${slug}' already exists and is not an empty ${REPO_VISIBILITY} one, so nothing is pushed there. If it is the right one: git remote add origin git@github.com:${slug}.git"
+        return 1
+      fi
+      [[ -n "${existing}" ]] || log "✦ Creating ${REPO_VISIBILITY} GitHub repository '${slug}' via GitHub CLI..."
+      if [[ -n "${existing}" ]] || run_with_timeout 30 gh repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1 </dev/null; then
         if ! git -C "${REPO_ROOT}" remote get-url origin >/dev/null 2>&1; then
           git -C "${REPO_ROOT}" remote add origin "git@github.com:${slug}.git" 2>/dev/null || true
         fi
@@ -1119,7 +1423,7 @@ auto_create_or_bind_remote() {
     local name_only="${slug#*/}"
     if command -v glab >/dev/null 2>&1 && [[ -n "${gl_user}" ]]; then
       log "✦ Creating ${REPO_VISIBILITY} GitLab project '${slug}' via GitLab CLI..."
-      glab repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1 || true
+      run_with_timeout 30 glab repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1 </dev/null || true
     elif [[ -n "${GITLAB_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
       log "✦ Creating ${REPO_VISIBILITY} GitLab project '${slug}' via GitLab API..."
       printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" | \
@@ -1248,7 +1552,8 @@ render_sparkline() {
 }
 
 format_log_line() {
-  local raw="$1"
+  # Git's progress output has escape sequences and carriage returns in it
+  local raw="${1//[[:cntrl:]]/}"
   if [[ "${raw}" =~ ^\[([0-9]{4}-[0-9]{2}-[0-9]{2})\ ([0-9]{2}:[0-9]{2}:[0-9]{2})\]\ (.*)$ ]]; then
     local ts="${BASH_REMATCH[2]}"
     local msg="${BASH_REMATCH[3]}"
@@ -1306,7 +1611,8 @@ describe_notify_channels() {
     ch+=("${C_CYAN}✓ Telegram Bot${C_RESET}")
   fi
   if [[ -n "${WEBHOOK_URL}" ]]; then
-    local lurl="${WEBHOOK_URL,,}"
+    local lurl
+    lurl="$(tr '[:upper:]' '[:lower:]' <<< "${WEBHOOK_URL}")"
     if [[ "${lurl}" == *"discord"* ]]; then
       ch+=("${C_CYAN}✓ Discord Webhook${C_RESET}")
     elif [[ "${lurl}" == *"slack.com"* ]]; then
@@ -1317,12 +1623,16 @@ describe_notify_channels() {
       ch+=("${C_CYAN}✓ Custom Webhook${C_RESET}")
     fi
   fi
+  [[ "${ALERT_TERMINAL}" == "true" ]] && ch+=("${C_CYAN}✓ Alert Popup${C_RESET}")
   if (( ${#ch[@]} == 0 )); then
-    printf '%s' "${C_CYAN}✓ Alert Popup${C_RESET}"
-  else
-    local IFS=" ${C_SLATE}•${C_RESET} "
-    printf '%s' "${ch[*]} ${C_SLATE}•${C_RESET} ${C_CYAN}✓ Alert Popup${C_RESET}"
+    printf '%s' "${C_AMBER}○ No failure alerts${C_RESET}"
+    return 0
   fi
+  local out="${ch[0]}" i
+  for (( i = 1; i < ${#ch[@]}; i++ )); do
+    out="${out} ${C_SLATE}•${C_RESET} ${ch[$i]}"
+  done
+  printf '%s' "${out}"
 }
 
 daemon_resource_badge() {
@@ -1345,13 +1655,15 @@ print_syncalibur_dashboard() {
   ensure_logo_ansi
 
   local pid state_str autostart_str branch remote unpushed_str cfg_short watch_short self_str engine_badge res_badge=""
-  if [[ -f "${PAUSE_FILE}" ]]; then
-    state_str="${C_AMBER}${C_BOLD}▲ PAUSED${C_RESET} ${C_SLATE}(resume via 'syncalibur resume' or [p] in status)${C_RESET}"
-  elif pid="$(daemon_pid)"; then
+  pid="$(daemon_pid || true)"
+  if [[ -f "${PAUSE_FILE}" && -n "${pid}" ]]; then
+    state_str="${C_AMBER}${C_BOLD}▲ PAUSED${C_RESET} ${C_SLATE}(PID ${pid} • continue with 'syncalibur resume')${C_RESET}"
+  elif [[ -n "${pid}" ]]; then
     res_badge="$(daemon_resource_badge "${pid}")"
     state_str="${C_GREEN}${C_BOLD}● ONLINE${C_RESET} ${C_SLATE}(PID ${pid})${C_RESET} ${res_badge}"
   else
-    state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET}"
+    state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET} ${C_SLATE}(start with 'syncalibur start')${C_RESET}"
+    [[ -f "${PAUSE_FILE}" ]] && state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET} ${C_SLATE}(and paused)${C_RESET}"
   fi
 
   if is_service_installed; then
@@ -1375,7 +1687,9 @@ print_syncalibur_dashboard() {
   elif [[ "${branch}" != "detached" ]]; then
     local up_cnt
     up_cnt="$(cd "${REPO_ROOT}" && unpushed_count "${remote}" "${branch}")"
-    if (( up_cnt == 0 )); then
+    if [[ -z "$(get_push_urls "${remote}")" ]]; then
+      unpushed_str="${C_AMBER}○ local only, no remote${C_RESET}  ${C_SLATE}•${C_RESET}  $(render_sparkline)"
+    elif (( up_cnt == 0 )); then
       unpushed_str="${C_GREEN}✓ 0 unpushed commits (in sync)${C_RESET}  ${C_SLATE}•${C_RESET}  $(render_sparkline)"
     else
       unpushed_str="${C_AMBER}● ${up_cnt} commit(s) queued${C_RESET}  ${C_SLATE}•${C_RESET}  $(render_sparkline)"
@@ -1387,6 +1701,10 @@ print_syncalibur_dashboard() {
   local id_raw git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via
   id_raw="$(detect_user_identity)"
   IFS='|' read -r git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via <<< "${id_raw}"
+  local author_str="${C_WHITE}${C_BOLD}${git_user}${C_RESET} ${C_SLATE}<${git_email}> (${sys_ident})${C_RESET}"
+  if [[ -z "${git_email}" ]]; then
+    author_str="${C_AMBER}not set — run: git config --global user.email you@example.com${C_RESET}"
+  fi
 
   local auth_badges=""
   if [[ -n "${gh_user}" ]]; then
@@ -1396,7 +1714,7 @@ print_syncalibur_dashboard() {
     [[ -n "${auth_badges}" ]] && auth_badges="${auth_badges}  ${C_SLATE}•${C_RESET}  "
     auth_badges="${auth_badges}${C_GREEN}✓ GitLab: @${gl_user}${C_RESET} ${C_SLATE}(${gl_via})${C_RESET}"
   fi
-  [[ -z "${auth_badges}" ]] && auth_badges="${C_AMBER}SSH key (${ssh_cred})${C_RESET}"
+  [[ -z "${auth_badges}" ]] && auth_badges="${C_SLATE}no GitHub/GitLab login checked (credential: ${ssh_cred})${C_RESET}"
 
   local -a dest_lines=()
   local url parsed provider slug proto owner idx=0
@@ -1412,7 +1730,9 @@ print_syncalibur_dashboard() {
   done < <(get_push_urls "${remote}")
 
   if (( ${#dest_lines[@]} == 0 )); then
-    dest_lines+=("  ${C_GOLD}◈${C_RESET} ${C_BOLD}Push Dest :${C_RESET} ${C_AMBER}None yet — will auto-create ${REPO_VISIBILITY} repo on first push${C_RESET}")
+    local dest_str="None — commits stay on this machine (add one: git remote add origin <url>)"
+    [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && dest_str="None yet — a ${REPO_VISIBILITY} repo is created on first push"
+    dest_lines+=("  ${C_GOLD}◈${C_RESET} ${C_BOLD}Push Dest :${C_RESET} ${C_AMBER}${dest_str}${C_RESET}")
   fi
 
   if [[ "${SELF_AUTO_UPDATE}" == "true" && -n "${SELF_REPO_ROOT}" ]]; then
@@ -1426,7 +1746,20 @@ print_syncalibur_dashboard() {
 
   local notify_str
   notify_str="$(describe_notify_channels)"
-  local autorepo_str="${C_GREEN}✓ Bi-Sync${C_RESET} ${C_SLATE}•${C_RESET} ${C_GREEN}✓ Semantic Commits${C_RESET} ${C_SLATE}•${C_RESET} ${C_GREEN}✓ Auto-Repo (${REPO_VISIBILITY})${C_RESET} ${C_SLATE}•${C_RESET} ${notify_str}"
+  local autorepo_str="${C_GREEN}✓ Two-way sync${C_RESET}"
+  [[ "${BIDIRECTIONAL_SYNC}" == "false" ]] && autorepo_str="${C_SLATE}○ One-way (push only)${C_RESET}"
+  if [[ "${SEMANTIC_COMMITS}" == "false" ]]; then
+    autorepo_str="${autorepo_str} ${C_SLATE}• ○ Simple commit messages${C_RESET}"
+  else
+    autorepo_str="${autorepo_str} ${C_SLATE}•${C_RESET} ${C_GREEN}✓ Semantic Commits${C_RESET}"
+  fi
+  [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && autorepo_str="${autorepo_str} ${C_SLATE}•${C_RESET} ${C_GREEN}✓ Auto-Repo (${REPO_VISIBILITY})${C_RESET}"
+  autorepo_str="${autorepo_str} ${C_SLATE}•${C_RESET} ${notify_str}"
+
+  local mode_str="${C_CYAN}${C_BOLD}⚡ autopilot${C_RESET} ${C_SLATE}(commits ${DEBOUNCE_WAIT}s after the last edit, then pushes)${C_RESET}"
+  if [[ "$(resolve_current_repo_mode "${REPO_ROOT}")" == "manual" ]]; then
+    mode_str="${C_AMBER}${C_BOLD}⏸ manual${C_RESET} ${C_SLATE}(nothing is committed or pushed until 'syncalibur save')${C_RESET}"
+  fi
 
   local total_commits today_commits
   total_commits="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || echo "0")"
@@ -1450,12 +1783,12 @@ print_syncalibur_dashboard() {
     "${C_GOLD}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Status    :${C_RESET} ${state_str}  ${C_SLATE}•${C_RESET}  ${engine_badge}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}OS / Svc  :${C_RESET} ${C_WHITE}${OS_KERNEL} (${SERVICE_BACKEND})${C_RESET}  ${C_SLATE}•${C_RESET}  ${autostart_str}"
-    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Sync Mode :${C_RESET} ${C_CYAN}${C_BOLD}⚡ autopilot${C_RESET} ${C_SLATE}(5s cognitive debounce • zero-data-loss sentinel active)${C_RESET}"
-    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Author    :${C_RESET} ${C_WHITE}${C_BOLD}${git_user}${C_RESET} ${C_SLATE}<${git_email}> (${sys_ident})${C_RESET}"
+    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Sync Mode :${C_RESET} ${mode_str}"
+    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Author    :${C_RESET} ${author_str}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Verified  :${C_RESET} ${auth_badges}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Watching  :${C_RESET} ${C_WHITE}${watch_short}${C_RESET} ${C_SLATE}(scope: ${SCOPE})${C_RESET}"
-    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Config    :${C_RESET} ${C_SLATE}${cfg_short} (gitignored)${C_RESET}"
-    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Remote    :${C_RESET} ${C_CYAN}${remote}${C_RESET} ${C_SLATE}(${idx} target(s) • branch '${branch}')${C_RESET}"
+    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Config    :${C_RESET} ${C_SLATE}${cfg_short}${C_RESET}"
+    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Remote    :${C_RESET} ${C_CYAN}${remote:-none}${C_RESET} ${C_SLATE}(${idx} target(s) • branch '${branch}')${C_RESET}"
   )
 
   local d_idx=0
@@ -1465,8 +1798,11 @@ print_syncalibur_dashboard() {
   done
 
   local shield_desc="${C_SLATE}Poll ${POLL_INTERVAL}s • Debounce ${DEBOUNCE_WAIT}s • ≤ ${MAX_FILE_SIZE_MB} MiB & Secret Guard${C_RESET}"
+  if ! ensure_go_engine; then
+    shield_desc="${C_RED}${C_BOLD}✕ No secret scan: engine missing${C_RESET} ${C_AMBER}(commits are held; install Go: $(go_install_hint))${C_RESET}"
+  fi
   if are_shields_disabled; then
-    shield_desc="${C_AMBER}⚠ DISABLED (Test Mode • Passwords & Secrets Allowed)${C_RESET}"
+    shield_desc="${C_AMBER}⚠ DISABLED (Test Mode • Secrets Are Not Held Back)${C_RESET}"
   fi
 
   local push_state_desc
@@ -1520,52 +1856,79 @@ has_notification_channel() {
   [[ -n "${WEBHOOK_URL}" ]] || [[ -n "${TELEGRAM_BOT_TOKEN}" && -n "${TELEGRAM_CHAT_ID}" ]]
 }
 
+json_string() {
+  local text="${1//\\/\\\\}"
+  text="${text//\"/\\\"}"
+  text="${text//$'\n'/\\n}"
+  text="${text//$'\t'/ }"
+  printf '"%s"' "${text//[[:cntrl:]]/}"
+}
+
+# Without the engine: plain messages with curl. $1 is the text; returns 1 unless every configured channel took it.
+send_with_curl() {
+  local text="$1" event_type="$2" repo_name="$3" rc=0 body lurl
+  command -v curl >/dev/null 2>&1 || return 1
+  # URLs and the bot token go through stdin (-K -), so they don't show up in the process list
+  if [[ -n "${TELEGRAM_BOT_TOKEN}" && -n "${TELEGRAM_CHAT_ID}" ]]; then
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "${TELEGRAM_BOT_TOKEN#bot}" \
+      | curl -fsSL -m 8 -K - --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${text}" >/dev/null 2>&1 || rc=1
+  fi
+  if [[ -n "${WEBHOOK_URL}" ]]; then
+    lurl="$(tr '[:upper:]' '[:lower:]' <<< "${WEBHOOK_URL}")"
+    case "${lurl}" in
+      *discord*) body="{\"content\":$(json_string "${text}")}" ;;
+      *slack.com* | *api.telegram.org*) body="{\"text\":$(json_string "${text}")}" ;;
+      *) body="{\"event\":$(json_string "${event_type}"),\"repository\":$(json_string "${repo_name}"),\"text\":$(json_string "${text}")}" ;;
+    esac
+    printf 'url = "%s"\n' "${WEBHOOK_URL}" \
+      | curl -fsSL -m 8 -K - -H 'Content-Type: application/json' --data-raw "${body}" >/dev/null 2>&1 || rc=1
+  fi
+  return "${rc}"
+}
+
+# 0 = sent ("sync") or handed to a background process ("async"), 1 = could not be sent, 3 = nothing to send it to
 send_webhook_notification() {
-  local event_type="$1" title="$2" message="$3" details="${4:-}" sync_flag="${5:-async}"
-  has_notification_channel || return 0
+  local event_type="$1" title message details sync_flag="${5:-async}"
+  has_notification_channel || return 3
 
   if [[ "${event_type}" != "test" ]]; then
     if [[ "${event_type}" == "success" ]]; then
       if [[ "${WEBHOOK_ON_SUCCESS}" != "true" && ",${WEBHOOK_EVENTS}," != *",success,"* && "${WEBHOOK_EVENTS}" != "all" ]]; then
-        return 0
+        return 3
       fi
     elif [[ ",${WEBHOOK_EVENTS}," != *",${event_type},"* && "${WEBHOOK_EVENTS}" != "all" ]]; then
-      return 0
+      return 3
     fi
   fi
 
   local repo_name branch_name
+  title="$(mask_sensitive_text "$2")"
+  message="$(mask_sensitive_text "$3")"
+  details="$(mask_sensitive_text "${4:-}")"
   repo_name="$(basename "${REPO_ROOT}")"
   branch_name="$(get_branch || echo main)"
 
+  # Background jobs without a ( ) wrapper: a waiting subshell would keep the daemon lock open
   if ensure_go_engine; then
     if [[ "${sync_flag}" == "sync" ]]; then
       SYNCALIBUR_TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" \
       SYNCALIBUR_TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
         "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}"
       return $?
-    else
-      # No ( ) wrapper: a waiting subshell would keep the daemon lock open
-      SYNCALIBUR_TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" \
-      SYNCALIBUR_TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
-        "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}" >/dev/null 2>&1 &
-      return 0
     fi
+    SYNCALIBUR_TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" \
+    SYNCALIBUR_TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
+      "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}" >/dev/null 2>&1 &
+    return 0
   fi
 
-  # Pure-Bash curl fallback when Go binary is unavailable
-  if command -v curl >/dev/null 2>&1 && [[ -n "${TELEGRAM_BOT_TOKEN}" && -n "${TELEGRAM_CHAT_ID}" ]]; then
-    local tg_bot="${TELEGRAM_BOT_TOKEN#bot}"
-    local tg_text="◈ ${title} — ${message} [${repo_name} (${branch_name})]"
-    local tg_cfg
-    tg_cfg="$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "${tg_bot}")"
-    if [[ "${sync_flag}" == "sync" ]]; then
-      printf '%s\n' "${tg_cfg}" | curl -fsSL -m 8 -K - -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${tg_text}" >/dev/null 2>&1
-      return $?
-    else
-      (printf '%s\n' "${tg_cfg}" | curl -fsSL -m 8 -K - -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${tg_text}" >/dev/null 2>&1 &)
-    fi
+  local text="${title} — ${message} [${repo_name} (${branch_name})]"
+  if [[ "${sync_flag}" == "sync" ]]; then
+    send_with_curl "${text}" "${event_type}" "${repo_name}"
+    return
   fi
+  command -v curl >/dev/null 2>&1 || return 1
+  send_with_curl "${text}" "${event_type}" "${repo_name}" 9>&- >/dev/null 2>&1 &
   return 0
 }
 
@@ -1586,7 +1949,7 @@ cmd_notify() {
 
   printf '  %s✦ Dispatching notification for %s (%s)...%s\n' "${C_CYAN}" "${repo_name}" "${branch_name}" "${C_RESET}"
   if send_webhook_notification "test" "Syncalibur Notification (${repo_name})" "${custom_msg}" "Triggered via: syncalibur notify" "sync"; then
-    printf '  %s✓ Notification delivered successfully!%s\n' "${C_GREEN}${C_BOLD}" "${C_RESET}"
+    printf '  %s✓ Notification delivered.%s\n' "${C_GREEN}${C_BOLD}" "${C_RESET}"
     return 0
   else
     printf '  %s✕ Failed to deliver notification. Check your token/chat_id or webhook URL in %s.%s\n' "${C_RED}${C_BOLD}" "${CONFIG_FILE:-syncalibur.env}" "${C_RESET}" >&2
@@ -1631,39 +1994,105 @@ record_sync_failure() {
   hint="$(diagnose_failure_hint "${details} ${reason}")"
 
   mkdir -p "$(dirname "${FAIL_REPORT_FILE}")" 2>/dev/null || true
+  # Line 4 is the reason: one line, whatever git printed
   {
     printf '%s\n' "${ts}"
     printf '%s\n' "${stage}"
     printf '%s (%s)\n' "${targets}" "${branch}"
-    printf '%s\n' "${reason}"
+    printf '%s\n' "$(mask_sensitive_text "${reason}" | tr '\n' ' ')"
     printf '%s\n' "${hint}"
-    printf '%s\n' "${details}"
+    printf '%s\n' "$(mask_sensitive_text "${details}")"
   } > "${FAIL_REPORT_FILE}" 2>/dev/null || true
 }
 
+# What has been sent, one line per failure: epoch|open or closed|key|stage. Without it a conflict that waits
+# overnight sends a message on every pull cycle.
+ALERT_REPEAT_AFTER=21600
+
+alert_key() {
+  local stage="$1" reason="$2"
+  # Leave out what differs between two attempts at the same problem, like the position of a syntax error
+  case "${stage}" in
+    SYNTAX*) reason="${reason%%: *}" ;;
+    "GIT COMMIT"* | "GIT STAGE"*) reason="" ;; # quotes the generated commit message
+    "GIT PUSH"*) reason="$(tr -d '0-9' <<< "${reason}")" ;;
+  esac
+  printf '%s\n%s\n' "${stage}" "${reason}" | cksum | tr ' ' '-'
+}
+
+# alert_is_new <key>: not sent yet, sent more than 6 hours ago, or back after a recovery that is not just flapping
+alert_is_new() {
+  local at state key _ now
+  now="$(date +%s)"
+  [[ -f "${ALERT_SENT_FILE}" ]] || return 0
+  while IFS='|' read -r at state key _; do
+    [[ "${key}" == "$1" && "${at}" =~ ^[0-9]+$ ]] || continue
+    if [[ "${state}" == "open" ]]; then
+      (( now - at < ALERT_REPEAT_AFTER )) && return 1
+    else
+      (( now - at < ALERT_COOLDOWN )) && return 1
+    fi
+  done < "${ALERT_SENT_FILE}"
+  return 0
+}
+
+mark_alert_sent() {
+  local now old
+  now="$(date +%s)"
+  old="$(grep -vF "|$1|" "${ALERT_SENT_FILE}" 2>/dev/null | awk -F'|' -v now="${now}" '$1 + 86400 > now' || true)"
+  atomic_write_file "${ALERT_SENT_FILE}" "${old:+${old}$'\n'}${now}|open|$1|$2"
+}
+
+# Is this kind of failure still going on, although something else just worked?
+alert_still_holds() {
+  case "$1" in
+    "SECRET SHIELD"*) [[ -n "${QUARANTINED[*]-}" ]] ;;
+    "SYNTAX HOLD"*) [[ -n "${HELD[*]-}" ]] ;;
+    # A push that works says nothing about the self-update; its own success path clears with "all"
+    "SELF-UPDATE"*) [[ "$2" != "all" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+# clear_sync_failure [all]: something works again. Sends one recovery message, and only if a failure was sent.
+# shellcheck disable=SC2120
 clear_sync_failure() {
-  # Pushing the other files does not resolve a quarantine: keep its report and the alert cooldown
-  (( ${#QUARANTINED[@]} > 0 )) && grep -qs '^SECRET SHIELD' "${FAIL_REPORT_FILE}" && return 0
+  local scope="${1:-}" at state key stage lines="" recovered=0 report_stage
   if [[ -f "${FAIL_REPORT_FILE}" ]]; then
-    send_webhook_notification "recovery" "✓ Syncalibur Recovered ($(basename "${REPO_ROOT}"))" "Synchronization restored after previous error." "All remotes in sync."
+    report_stage="$(sed -n '2p' "${FAIL_REPORT_FILE}" 2>/dev/null)"
+    # Pushing the other files does not resolve a quarantine: keep its report
+    alert_still_holds "${report_stage}" "${scope}" || rm -f "${FAIL_REPORT_FILE}" "${ALERT_STATE_FILE}" 2>/dev/null
   fi
-  rm -f "${FAIL_REPORT_FILE}" "${ALERT_STATE_FILE}" 2>/dev/null || true
+  [[ -f "${ALERT_SENT_FILE}" ]] || return 0
+  while IFS='|' read -r at state key stage; do
+    [[ -n "${key}" ]] || continue
+    if [[ "${state}" == "open" ]] && ! alert_still_holds "${stage}" "${scope}"; then
+      state="closed"
+      recovered=1
+    fi
+    lines="${lines}${lines:+$'\n'}${at}|${state}|${key}|${stage}"
+  done < "${ALERT_SENT_FILE}"
+  (( recovered )) || return 0
+  atomic_write_file "${ALERT_SENT_FILE}" "${lines}"
+  send_webhook_notification "recovery" "✓ Syncalibur Recovered ($(basename "${REPO_ROOT}"))" "Synchronization restored after previous error." "" || true
 }
 
 send_desktop_alert() {
-  local title="$1" body="$2"
+  # File names from the repository end up in here; they must not become script code
+  local q="'"
+  local title="${1//[\"\\]/${q}}" body="${2//[\"\\]/${q}}"
   case "${OS_KERNEL}" in
     Darwin*)
-      command -v osascript >/dev/null 2>&1 && osascript -e "display notification \"${body//\"/\'}\" with title \"${title//\"/\'}\" sound name \"Basso\"" >/dev/null 2>&1 || true
+      command -v osascript >/dev/null 2>&1 && osascript -e "display notification \"${body}\" with title \"${title}\" sound name \"Basso\"" >/dev/null 2>&1
       ;;
     MINGW*|MSYS*|CYGWIN*)
-      command -v powershell.exe >/dev/null 2>&1 && powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \
-        "[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms'); [System.Windows.Forms.MessageBox]::Show('${body//\'/}', '${title//\'/}', 'OK', 'Warning')" >/dev/null 2>&1 &
+      command -v powershell.exe >/dev/null 2>&1 || return 1
+      # shellcheck disable=SC2016 # PowerShell variables
+      ALERT_TITLE="${title}" ALERT_BODY="${body}" powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \
+        '[void][System.Reflection.Assembly]::LoadWithPartialName("System.Windows.Forms"); [System.Windows.Forms.MessageBox]::Show($env:ALERT_BODY, $env:ALERT_TITLE, "OK", "Warning")' >/dev/null 2>&1 &
       ;;
     *)
-      if command -v notify-send >/dev/null 2>&1; then
-        notify-send -u critical -i "${LOGO_PNG_FILE}" "${title}" "${body}" >/dev/null 2>&1 || true
-      fi
+      command -v notify-send >/dev/null 2>&1 && notify-send -u critical -i "${LOGO_PNG_FILE}" -- "${title}" "${body}" >/dev/null 2>&1
       ;;
   esac
 }
@@ -1682,7 +2111,19 @@ trigger_failure_alert() {
   fi
 
   record_sync_failure "${stage}" "${reason}" "${safe_details}" "${remote}" "${branch}"
-  send_webhook_notification "failure" "✕ Syncalibur Alert — ${stage}" "${reason}" "${safe_details}"
+
+  local key
+  key="$(alert_key "${stage}" "${reason}")"
+  alert_is_new "${key}" || return 0
+
+  # What leaves this machine: names and git's transport messages. Parser and hook output quote the user's files.
+  local public_reason="${reason%%$'\n'*}" public_details=""
+  case "${stage}" in
+    SYNTAX*) public_reason="${public_reason%%: *}" ;;
+    "GIT PUSH"* | "BIDIRECTIONAL SYNC"* | "SELF-UPDATE"*) public_details="${safe_details}" ;;
+  esac
+  send_webhook_notification "failure" "✕ Syncalibur Alert — ${stage}" "${public_reason}" \
+    "${public_details:-Run 'syncalibur alert' on this computer for details.}" && mark_alert_sent "${key}" "${stage}"
 
   [[ "${ALERT_TERMINAL}" == "true" ]] || return 0
 
@@ -1697,7 +2138,9 @@ trigger_failure_alert() {
   fi
   printf '%s\n' "${now}" > "${ALERT_STATE_FILE}" 2>/dev/null || true
 
-  send_desktop_alert "Syncalibur — Issue Detected ($(basename "${REPO_ROOT}"))" "${reason}"
+  mark_alert_sent "${key}" "${stage}"
+
+  send_desktop_alert "Syncalibur — Issue Detected ($(basename "${REPO_ROOT}"))" "$(mask_sensitive_text "${public_reason}")" || true
 
   if [[ "${SYNCALIBUR_BACKGROUND:-0}" != "1" && -t 1 ]]; then
     return 0
@@ -1708,13 +2151,16 @@ trigger_failure_alert() {
     return 0
   fi
 
-  local alert_cmd="SYNCALIBUR_CONFIG=\"${CONFIG_FILE}\" \"${SCRIPT_PATH}\" alert --wait"
+  # The window is about this repository, not about the configured one
+  local alert_cmd osa_cmd
+  printf -v alert_cmd 'SYNCALIBUR_CONFIG=%q %q alert --wait %q' "${CONFIG_FILE}" "${SCRIPT_PATH}" "${REPO_ROOT}"
 
   case "${OS_KERNEL}" in
     Darwin*)
       if command -v osascript >/dev/null 2>&1; then
+        osa_cmd="${alert_cmd//\\/\\\\}"
         osascript -e "tell application \"Terminal\" to activate" \
-                  -e "tell application \"Terminal\" to do script \"${alert_cmd//\"/\\\"}\"" >/dev/null 2>&1 &
+                  -e "tell application \"Terminal\" to do script \"${osa_cmd//\"/\\\"}\"" >/dev/null 2>&1 &
       fi
       ;;
     MINGW*|MSYS*|CYGWIN*)
@@ -1722,7 +2168,7 @@ trigger_failure_alert() {
         local bash_win script_win
         bash_win="$(cygpath -w "$(command -v bash)")"
         script_win="$(cygpath -w "${SCRIPT_PATH}")"
-        cmd.exe //c start "Syncalibur Status & Diagnostic Alert" "${bash_win}" "${script_win}" alert --wait >/dev/null 2>&1 &
+        cmd.exe //c start "Syncalibur Status & Diagnostic Alert" "${bash_win}" "${script_win}" alert --wait "$(cygpath -w "${REPO_ROOT}")" >/dev/null 2>&1 &
       fi
       ;;
     *)
@@ -1750,7 +2196,7 @@ trigger_failure_alert() {
       elif command -v wezterm >/dev/null 2>&1; then
         wezterm start -- bash -c "${alert_cmd}" >/dev/null 2>&1 &
       elif command -v tilix >/dev/null 2>&1; then
-        tilix -t "Syncalibur Status & Diagnostic Alert" -e "bash -c '${alert_cmd}'" >/dev/null 2>&1 &
+        tilix -t "Syncalibur Status & Diagnostic Alert" -e "bash -c $(printf '%q' "${alert_cmd}")" >/dev/null 2>&1 &
       elif command -v mate-terminal >/dev/null 2>&1; then
         mate-terminal --title="Syncalibur Status & Diagnostic Alert" -x bash -c "${alert_cmd}" >/dev/null 2>&1 &
       elif command -v x-terminal-emulator >/dev/null 2>&1; then
@@ -1842,14 +2288,14 @@ cmd_alert() {
     exec 8>&-
     if [[ "${reply}" =~ ^[Xx]$ ]]; then
       cmd_shield off "${REPO_ROOT}"
-      clear_sync_failure
+      rm -f "${FAIL_REPORT_FILE}"
       echo -e "\n  ${C_GREEN}✓ Syncalibur Shields DISABLED for $(basename "${REPO_ROOT}") (Test Mode Active)!${C_RESET}"
       echo -e "  ${C_CYAN}Retrying push now...${C_RESET}\n"
       cmd_push "${REPO_ROOT}" || true
     elif [[ "${reply}" =~ ^[Ll]$ ]]; then
       cmd_logs
     elif [[ "${reply}" =~ ^[Rr]$ ]]; then
-      clear_sync_failure
+      rm -f "${FAIL_REPORT_FILE}"
       cmd_push "${REPO_ROOT}" || cmd_restart
     fi
   fi
@@ -5107,11 +5553,7 @@ resolve_current_repo_mode() {
 
   # 2. Check repos.list (fleet entry with mode=...)
   if [[ -z "${m}" && -f "${FLEET_LIST_FILE}" ]]; then
-    local fleet_line
-    fleet_line="$(grep -E "^[[:space:]]*${target_repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null | head -n1 || true)"
-    if [[ "${fleet_line}" =~ mode=([a-zA-Z0-9_-]+) ]]; then
-      m="${BASH_REMATCH[1]}"
-    fi
+    fleet_lookup "${target_repo}" && m="${FLEET_MODE}"
   fi
 
   # 3. Check environment variable
@@ -5473,115 +5915,219 @@ cmd_resolve() {
 # Domain 1.1: Multi-Repository Fleet Supervisor (`syncalibur fleet`)
 # ==============================================================================
 
-cmd_fleet() {
-  local subcmd="${1:-status}"
-  local arg="${2:-}"
+fleet_usage() {
+  cat << 'EOF'
+Usage: syncalibur fleet <command>
+  status                                             show all repositories (default)
+  add <path> [--mode=autopilot|manual] [--remote=NAME]
+  remove <path>
+  scan [folder]                                      add every git repository below a folder
+  start | stop                                       start or stop the daemon of each repository
+EOF
+}
 
+# The path as the list stores it; also works for a folder that no longer exists, so that it can be removed
+fleet_target() {
+  local path
+  path="$(normalize_path_input "$1")"
+  resolve_path "${path}" 2>/dev/null && return 0
+  [[ "${path}" == /* ]] || path="${PWD}/${path}"
+  printf '%s\n' "${path%/}"
+}
+
+# Rewrites one entry ($2 = new line, empty = drop it). Comments, order and file permissions stay.
+fleet_rewrite() {
+  local target="$1" entry="$2" line text="" done_once=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if parse_fleet_line "${line}" && same_path "${FLEET_PATH}" "${target}"; then
+      (( done_once )) && continue
+      done_once=1
+      [[ -n "${entry}" ]] || continue
+      line="${entry}"
+    fi
+    text="${text}${line}"$'\n'
+  done < "${FLEET_LIST_FILE}"
+  printf '%s' "${text}" > "${FLEET_LIST_FILE}"
+}
+
+fleet_append() {
+  # The last line may lack its newline
+  if [[ -s "${FLEET_LIST_FILE}" && -n "$(tail -c 1 "${FLEET_LIST_FILE}")" ]]; then
+    printf '\n' >> "${FLEET_LIST_FILE}" || return 1
+  fi
+  printf '%s\n' "$1" >> "${FLEET_LIST_FILE}"
+}
+
+fleet_add() {
+  local path="" target mode="" remote="" entry old_mode old_remote known=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --mode=*) mode="${1#*=}" ;;
+      --remote=*) remote="${1#*=}" ;;
+      --mode | --remote)
+        [[ -n "${2:-}" ]] || { echo "✕ $1 needs a value." >&2; return 2; }
+        [[ "$1" == "--mode" ]] && mode="$2" || remote="$2"
+        shift
+        ;;
+      -*) echo "✕ Unknown option '$1'." >&2; fleet_usage >&2; return 2 ;;
+      *) if [[ -z "${path}" ]]; then path="$1"; else mode="$1"; fi ;;
+    esac
+    shift
+  done
+  [[ -n "${path}" ]] || { fleet_usage >&2; return 2; }
+  case "${mode}" in
+    "" | autopilot | manual) ;;
+    idle | sentinel) mode="manual" ;;
+    # Names from older versions
+    instant-push | instant | stream | continuous | commit-generator | commit-gen | developer | pro | team | devops | infra | k8s | iac | pr | review) mode="autopilot" ;;
+    *) echo "✕ Unknown mode '${mode}': use autopilot or manual." >&2; return 2 ;;
+  esac
+
+  target="$(fleet_target "${path}")"
+  if [[ ! -d "${target}" ]]; then
+    echo "✕ '${path}' does not exist. Nothing was added." >&2
+    return 1
+  fi
+  if is_too_broad_to_watch "${target}"; then
+    echo "✕ Not adding '${target}': everything below it would be committed. Add single projects instead." >&2
+    return 1
+  fi
+  if ! git -C "${target}" rev-parse --show-toplevel >/dev/null 2>&1; then
+    git -C "${target}" init -b main >/dev/null 2>&1 || git -C "${target}" init >/dev/null 2>&1 \
+      || { echo "✕ '${target}' is not a git repository and 'git init' failed there." >&2; return 1; }
+    echo "✦ '${target}' was not a git repository; ran 'git init'."
+  fi
+  if [[ -n "${remote}" ]] && ! is_known_remote "${remote}" "${target}"; then
+    echo "✕ '${target}' has no remote called '${remote}'." >&2
+    return 1
+  fi
+
+  fleet_lookup "${target}" && known=1
+  old_mode="${FLEET_MODE}" old_remote="${FLEET_REMOTE}"
+  mode="${mode:-${old_mode}}"
+  remote="${remote:-${old_remote}}"
+  entry="${target}${mode:+ [mode=${mode}]}${remote:+ [remote=${remote}]}"
+  if ! parse_fleet_line "${entry}" || [[ "${FLEET_PATH}" != "${target}" || "${entry}" == *$'\n'* ]]; then
+    echo "✕ The fleet list can't store this path: ${target}" >&2
+    return 1
+  fi
+  if (( known )); then
+    if [[ "${mode}${remote}" == "${old_mode}${old_remote}" ]]; then
+      echo "✓ '${target}' is already in the fleet${mode:+ (${mode})}."
+      return 0
+    fi
+    fleet_rewrite "${target}" "${entry}" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
+    echo "✓ Updated: ${entry}"
+  else
+    fleet_append "${entry}" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
+    echo "✓ Added: ${entry}"
+    echo "  Start it with: syncalibur fleet start"
+  fi
+}
+
+fleet_scan() {
+  local scan_dir="$1" count=0 repo
+  scan_dir="$(resolve_path "$(normalize_path_input "${scan_dir}")")"
+  [[ -d "${scan_dir}" ]] || { echo "✕ '$1' is not a folder." >&2; return 1; }
+  echo "◇ Looking for git repositories in '${scan_dir}'..."
+  while IFS= read -r repo; do
+    [[ -n "${repo}" ]] || continue
+    # Syncalibur's own clone updates itself; as a synced project it would commit your local changes to it
+    [[ -n "${SELF_REPO_ROOT}" && "${repo}" -ef "${SELF_REPO_ROOT}" ]] && continue
+    is_too_broad_to_watch "${repo}" && continue
+    fleet_lookup "${repo}" && continue
+    parse_fleet_line "${repo}" && [[ "${FLEET_PATH}" == "${repo}" ]] || continue
+    fleet_append "${repo}" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
+    echo "  + ${repo}"
+    count=$(( count + 1 ))
+  done < <(
+    if ensure_go_engine; then
+      "${GO_ENGINE_BIN}" fleet-scan "${scan_dir}"
+    else
+      find "${scan_dir}" -maxdepth 4 -name ".git" -type d -prune 2>/dev/null | sed 's#/\.git$##'
+    fi
+  )
+  if (( count )); then
+    echo "✓ Added ${count} to the fleet. Remove what you don't want synced (syncalibur fleet remove <path>), then: syncalibur fleet start"
+  else
+    echo "✓ No new repositories found."
+  fi
+}
+
+# Runs 'syncalibur start' or 'stop' for each repository; each one decides itself whether the installed service or a
+# daemon of its own is meant.
+fleet_each() {
+  local action="$1" line ok=0 failed=0 i
+  local -a repos=()
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    parse_fleet_line "${line}" && repos+=("${FLEET_PATH}")
+  done < "${FLEET_LIST_FILE}"
+  if (( ${#repos[@]} == 0 )); then
+    echo "  The fleet is empty. Add a repository: syncalibur fleet add <path>"
+    return 0
+  fi
+  for (( i = 0; i < ${#repos[@]}; i++ )); do
+    if [[ ! -d "${repos[$i]}" ]]; then
+      echo "✕ Missing folder, skipped: ${repos[$i]}" >&2
+      failed=$(( failed + 1 ))
+    elif SYNCALIBUR_REPO_PATH="${repos[$i]}" SYNCALIBUR_CONFIG="${CONFIG_FILE}" SYNCALIBUR_FLEET_LIST="${FLEET_LIST_FILE}" \
+      "${BASH}" "${SCRIPT_PATH}" "${action}" </dev/null; then
+      ok=$(( ok + 1 ))
+    else
+      failed=$(( failed + 1 ))
+    fi
+  done
+  if [[ "${action}" == "start" ]]; then
+    echo "◈ Fleet: ${ok} running, ${failed} not."
+  else
+    echo "◈ Fleet: ${ok} stopped, ${failed} not."
+  fi
+  (( failed == 0 ))
+}
+
+cmd_fleet() {
+  local subcmd="${1:-status}" target
+  shift || true
   case "${subcmd}" in
     add)
-      [[ -n "${arg}" ]] || { echo "✕ Usage: syncalibur fleet add <path> [--mode=instant-push|developer|devops|pr]"; return 1; }
-      local target target_mode="developer"
-      target="$(resolve_path "$(normalize_path_input "${arg}")")"
-      shift 2 2>/dev/null || true
-      while [[ $# -gt 0 ]]; do
-        case "$1" in
-          --mode=*) target_mode="${1#*=}" ;;
-          instant-push|instant|stream|continuous|commit-generator|commit-gen) target_mode="instant-push" ;;
-          developer|pro|team) target_mode="developer" ;;
-          devops|infra|k8s|iac) target_mode="devops" ;;
-          pr|review) target_mode="pr" ;;
-        esac
-        shift
-      done
-      mkdir -p "${target}" 2>/dev/null || true
-      if ! git -C "${target}" rev-parse --show-toplevel >/dev/null 2>&1; then
-        git -C "${target}" init -b main >/dev/null 2>&1 || git -C "${target}" init >/dev/null 2>&1
-      fi
-      touch "${FLEET_LIST_FILE}"
-      local entry="${target} [mode=${target_mode}]"
-      if ! grep -E "^[[:space:]]*${target}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null; then
-        printf '%s\n' "${entry}" >> "${FLEET_LIST_FILE}"
-        echo "✓ Added '${target}' (${target_mode}) to Syncalibur Fleet (${FLEET_LIST_FILE})."
-      else
-        safe_sed_i "s|^[[:space:]]*${target}([[:space:]].*)?$|${entry}|" "${FLEET_LIST_FILE}"
-        echo "✓ Updated '${target}' in Fleet to mode '${target_mode}'."
-      fi
+      fleet_add "$@"
       ;;
     remove | rm)
-      [[ -n "${arg}" && -f "${FLEET_LIST_FILE}" ]] || { echo "✕ Usage: syncalibur fleet remove <path>"; return 1; }
-      local target tmp
-      target="$(resolve_path "$(normalize_path_input "${arg}")")"
-      tmp="$(mktemp)"
-      grep -vE "^[[:space:]]*${target}([[:space:]]|$)" "${FLEET_LIST_FILE}" > "${tmp}" || true
-      mv "${tmp}" "${FLEET_LIST_FILE}"
-      echo "✓ Removed '${target}' from Syncalibur Fleet."
+      [[ -n "${1:-}" ]] || { fleet_usage >&2; return 2; }
+      target="$(fleet_target "$1")"
+      if ! fleet_lookup "${target}"; then
+        echo "✕ '${target}' is not in the fleet." >&2
+        return 1
+      fi
+      fleet_rewrite "${target}" "" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
+      echo "✓ Removed '${target}' from the fleet. A daemon that is running for it keeps running until you stop it:"
+      echo "  SYNCALIBUR_REPO_PATH=$(printf '%q' "${target}") syncalibur stop"
       ;;
     scan)
-      local scan_dir="${arg:-${HOME}}"
-      scan_dir="$(resolve_path "$(normalize_path_input "${scan_dir}")")"
-      echo "◇ Scanning '${scan_dir}' for Git repositories via Go engine..."
-      touch "${FLEET_LIST_FILE}"
-      local count=0 repo
-      if ensure_go_engine; then
-        while IFS= read -r repo; do
-          [[ -z "${repo}" ]] && continue
-          if ! grep -E "^[[:space:]]*${repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null; then
-            printf '%s\n' "${repo}" >> "${FLEET_LIST_FILE}"
-            echo "  + Enrolled: ${repo}"
-            count=$(( count + 1 ))
-          fi
-        done < <("${GO_ENGINE_BIN}" fleet-scan "${scan_dir}")
-      else
-        while IFS= read -r repo; do
-          repo="$(dirname "${repo}")"
-          if ! grep -E "^[[:space:]]*${repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null; then
-            printf '%s\n' "${repo}" >> "${FLEET_LIST_FILE}"
-            echo "  + Enrolled: ${repo}"
-            count=$(( count + 1 ))
-          fi
-        done < <(find "${scan_dir}" -maxdepth 3 -name ".git" -type d 2>/dev/null)
-      fi
-      echo "✦ Fleet scan complete (${count} new repository/repositories enrolled)."
+      fleet_scan "${1:-${HOME}}"
       ;;
     start)
-      [[ -f "${FLEET_LIST_FILE}" ]] || { echo "▲  No fleet list found. Run 'syncalibur fleet scan' or 'syncalibur fleet add <path>' first."; return 1; }
-      local line repo_path rest repo_mode
-      while IFS= read -r line; do
-        line="${line%%#*}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -z "${line}" ]] && continue
-        read -r repo_path rest <<< "${line}"
-        [[ -z "${repo_path}" || ! -d "${repo_path}" ]] && continue
-        repo_mode="developer"
-        if [[ "${rest}" =~ mode=([a-zA-Z0-9_-]+) ]]; then
-          repo_mode="${BASH_REMATCH[1]}"
-        elif [[ "${rest}" =~ (instant-push|instant|stream|continuous|commit-generator|commit-gen|developer|devops|pr) ]]; then
-          repo_mode="${BASH_REMATCH[1]}"
-        fi
-        SYNCALIBUR_REPO_PATH="${repo_path}" SYNCALIBUR_MODE="${repo_mode}" "${SCRIPT_PATH}" start
-      done < "${FLEET_LIST_FILE}"
+      [[ -f "${FLEET_LIST_FILE}" ]] || { echo "▲  No fleet list yet. Run 'syncalibur fleet scan' or 'syncalibur fleet add <path>' first." >&2; return 1; }
+      fleet_each start
       ;;
     stop)
-      [[ -f "${FLEET_LIST_FILE}" ]] || return 0
-      local line repo_path rest
-      while IFS= read -r line; do
-        line="${line%%#*}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -z "${line}" ]] && continue
-        read -r repo_path rest <<< "${line}"
-        [[ -z "${repo_path}" || ! -d "${repo_path}" ]] && continue
-        SYNCALIBUR_REPO_PATH="${repo_path}" "${SCRIPT_PATH}" stop
-      done < "${FLEET_LIST_FILE}"
+      [[ -f "${FLEET_LIST_FILE}" ]] || { echo "  No fleet list, nothing to stop."; return 0; }
+      fleet_each stop
       ;;
-    status | list | *)
+    status | list | ls)
       print_syncalibur_dashboard
-      if ensure_go_engine; then
-        "${GO_ENGINE_BIN}" fleet-status "${FLEET_LIST_FILE}"
-      elif [[ -f "${FLEET_LIST_FILE}" ]]; then
-        cat "${FLEET_LIST_FILE}"
-      else
+      if [[ ! -f "${FLEET_LIST_FILE}" ]]; then
         echo "  No repositories enrolled in Fleet yet. Run: syncalibur fleet scan ~"
+      elif ensure_go_engine; then
+        "${GO_ENGINE_BIN}" fleet-status "${FLEET_LIST_FILE}"
+      else
+        cat "${FLEET_LIST_FILE}"
       fi
+      ;;
+    *)
+      echo "✕ Unknown fleet command '${subcmd}'." >&2
+      fleet_usage >&2
+      return 2
       ;;
   esac
 }
@@ -5647,22 +6193,35 @@ cmd_doctor() {
   }
 
   # 1. Go Engine
-  if ensure_go_engine; then
-    check_item "OK" "Go Native Engine" "Compiled & active (${GO_ENGINE_BIN##*/})"
+  if ! ensure_go_engine; then
+    if command -v go >/dev/null 2>&1; then
+      check_item "FAIL" "Go Native Engine" "Build failed, commits are held: $(head -n 2 "${GO_ENGINE_BIN%/*}/.build-failed" 2>/dev/null | tr '\n' ' ')"
+    else
+      check_item "FAIL" "Go Native Engine" "Missing: no secret scan, commits are held. Install Go: $(go_install_hint)"
+    fi
+  elif engine_is_stale; then
+    check_item "WARN" "Go Native Engine" "Older than its source; the last build failed or Go is missing (see bin/.build-failed)"
   else
-    check_item "WARN" "Go Native Engine" "Not compiled (using pure Bash fallback)"
+    check_item "OK" "Go Native Engine" "Built and up to date (${GO_ENGINE_BIN##*/})"
   fi
 
   # 2. Filesystem Watcher
   if [[ "${FS_WATCHER}" != "polling" ]]; then
-    check_item "OK" "Filesystem Event Watcher" "${FS_WATCHER} (0.00% idle CPU, instant <10ms trigger)"
+    check_item "OK" "Filesystem Event Watcher" "${FS_WATCHER} (reacts to a save at once)"
   else
-    check_item "OK" "Filesystem Event Watcher" "Polling mode (${POLL_INTERVAL}s interval; install inotify-tools/fswatch for 0% CPU)"
+    check_item "OK" "Filesystem Event Watcher" "Polling every ${POLL_INTERVAL}s (install inotify-tools or fswatch to react at once)"
   fi
 
   # 3. Git Binary & Lock State
   if [[ -f "${GIT_DIR}/index.lock" ]]; then
-    check_item "FAIL" "Git Repository State" "Stale ${GIT_DIR}/index.lock detected!"
+    local lock_age=$(( $(date +%s) - $(file_mtime_epoch "${GIT_DIR}/index.lock") ))
+    if (( lock_age > 600 )); then
+      check_item "FAIL" "Git Repository State" "${GIT_DIR}/index.lock is $(( lock_age / 60 )) minutes old. If no git command or editor is open: rm '${GIT_DIR}/index.lock'"
+    else
+      check_item "WARN" "Git Repository State" "A git command is running right now (index.lock, ${lock_age}s old)"
+    fi
+  elif ! git -C "${REPO_ROOT}" var GIT_AUTHOR_IDENT >/dev/null 2>&1; then
+    check_item "WARN" "Git Repository State" "No author set, git refuses to commit: git config --global user.name / user.email"
   else
     check_item "OK" "Git Repository State" "$(git --version) • Working tree unlocked"
   fi
@@ -5670,16 +6229,20 @@ cmd_doctor() {
   # 4. Daemon Process
   local pid
   if pid="$(daemon_pid)"; then
-    check_item "OK" "Daemon Process" "Running (PID ${pid}) $(daemon_resource_badge "${pid}")"
+    if [[ -f "${PAUSE_FILE}" ]]; then
+      check_item "WARN" "Daemon Process" "Running but paused (PID ${pid}); continue with 'syncalibur resume'"
+    else
+      check_item "OK" "Daemon Process" "Running (PID ${pid}) $(daemon_resource_badge "${pid}")"
+    fi
   else
-    check_item "WARN" "Daemon Process" "Not running (start with 'syncalibur start')"
+    check_item "WARN" "Daemon Process" "Not running for this repository (start with 'syncalibur start')"
   fi
 
   # 5. Native OS Auto-Start
   if is_service_installed; then
-    check_item "OK" "OS Auto-Start Service" "${SERVICE_BACKEND} (${SERVICE_NAME}) registered"
+    check_item "OK" "OS Auto-Start Service" "${SERVICE_BACKEND} (${SERVICE_NAME}) registered for $(configured_repo_path)"
   else
-    check_item "WARN" "OS Auto-Start Service" "Not installed (run 'syncalibur install')"
+    check_item "WARN" "OS Auto-Start Service" "Nothing starts Syncalibur after a reboot (run 'syncalibur install')"
   fi
 
   # 6. Provider Authentication
@@ -5689,7 +6252,11 @@ cmd_doctor() {
   if [[ -n "${gh_u}" || -n "${gl_u}" ]]; then
     check_item "OK" "Provider Authentication" "GitHub: @${gh_u:-none} (${gh_v:-n/a}) • GitLab: @${gl_u:-none} (${gl_v:-n/a})"
   else
-    check_item "WARN" "Provider Authentication" "No verified GitHub/GitLab CLI or SSH session"
+    if provider_in_use github || provider_in_use gitlab; then
+      check_item "WARN" "Provider Authentication" "Could not confirm a GitHub/GitLab login (gh, glab, token or SSH)"
+    else
+      check_item "OK" "Provider Authentication" "Not checked: no GitHub or GitLab remote here"
+    fi
   fi
 
   # 7. Push Destinations
@@ -5698,7 +6265,7 @@ cmd_doctor() {
   if [[ -n "$(get_push_urls "${remote}")" ]]; then
     check_item "OK" "Push Destinations" "$(describe_push_targets_inline "${remote}")"
   else
-    check_item "WARN" "Push Destinations" "None yet (auto-create on first push: ${AUTO_CREATE_REMOTE})"
+    check_item "WARN" "Push Destinations" "No remote: commits stay on this computer (auto-create on first push: ${AUTO_CREATE_REMOTE})"
   fi
 
   # 8. Self-Updater
@@ -5722,23 +6289,26 @@ cmd_doctor() {
     check_item "OK" "Telegram & Webhooks" "Telegram Bot active (chat ${TELEGRAM_CHAT_ID} • events: ${WEBHOOK_EVENTS})"
   elif [[ -n "${WEBHOOK_URL}" ]]; then
     check_item "OK" "Telegram & Webhooks" "Webhook active (${WEBHOOK_EVENTS})"
+  elif [[ "${ALERT_TERMINAL}" == "true" ]]; then
+    check_item "OK" "Telegram & Webhooks" "Desktop & terminal popup only (set SYNCALIBUR_TELEGRAM_BOT_TOKEN in syncalibur.env for Telegram)"
   else
-    check_item "OK" "Telegram & Webhooks" "Desktop & Terminal Popup active (set TELEGRAM_BOT_TOKEN in syncalibur.env for Telegram)"
+    check_item "WARN" "Telegram & Webhooks" "All alerts are off: a failed sync only shows in 'syncalibur status'"
   fi
 
   # 11. Pre-flight Syntax & Shannon Entropy Secret Shield
-  if ensure_go_engine; then
-    local pf_test_out pf_rc=0
-    pf_test_out="$("${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" 2>&1)" || pf_rc=$?
-    if (( pf_rc == 0 )); then
-      check_item "OK" "Syntax & Secret Shield" "Active (Shannon entropy & syntax pre-flight verified clean)"
-    elif (( pf_rc == 3 )); then
-      check_item "WARN" "Syntax & Secret Shield" "Credential detected in repository (quarantine active)"
-    else
-      check_item "WARN" "Syntax & Secret Shield" "Syntax error detected in working tree"
-    fi
+  local pf_rc=0
+  if are_shields_disabled; then
+    check_item "WARN" "Syntax & Secret Shield" "Switched off: secrets are committed and pushed (turn on: syncalibur shield on)"
+  elif ensure_go_engine; then
+    "${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" >/dev/null 2>&1 || pf_rc=$?
+    case "${pf_rc}" in
+      0 | 4) check_item "OK" "Syntax & Secret Shield" "Active, nothing found in the current changes" ;;
+      2) check_item "WARN" "Syntax & Secret Shield" "Active; a changed file has a syntax error (see 'syncalibur check')" ;;
+      3) check_item "WARN" "Syntax & Secret Shield" "Active; a changed file holds a credential and is kept back (see 'syncalibur check')" ;;
+      *) check_item "FAIL" "Syntax & Secret Shield" "The scan could not run (exit code ${pf_rc}); commits are held" ;;
+    esac
   else
-    check_item "WARN" "Syntax & Secret Shield" "Go engine not compiled"
+    check_item "FAIL" "Syntax & Secret Shield" "Not running: the Go engine is missing"
   fi
 
   # 12. DevOps & GitOps Guard (Kubernetes, Helm, Docker, Terraform)
@@ -5755,8 +6325,10 @@ cmd_doctor() {
       else
         check_item "OK" "DevOps & GitOps Guard" "Active (Kubernetes ports, Dockerfile, Terraform & conflict markers verified)"
       fi
+    elif [[ -n "${devops_out}" ]]; then
+      check_item "OK" "DevOps & GitOps Guard" "Active (install jq to see its findings here)"
     else
-      check_item "OK" "DevOps & GitOps Guard" "Active (Kubernetes ports, Dockerfile, Terraform & conflict markers verified)"
+      check_item "WARN" "DevOps & GitOps Guard" "The check gave no result"
     fi
   else
     check_item "WARN" "DevOps & GitOps Guard" "Go engine required for deep AST/YAML validation"
@@ -5765,26 +6337,144 @@ cmd_doctor() {
   printf '\n  %s────────────────────────────────────────────────────────────────────────────────────────%s\n' "${C_SLATE}" "${C_RESET}"
   printf '  %sSummary:%s %s%d Passed%s  •  %s%d Warnings%s  •  %s%d Failures%s\n\n' \
     "${C_BOLD}" "${C_RESET}" "${C_GREEN}" "${pass}" "${C_RESET}" "${C_AMBER}" "${warn}" "${C_RESET}" "${C_RED}" "${fail}" "${C_RESET}"
+  (( fail == 0 ))
 }
 
 # ==============================================================================
 # Daemon Loop
 # ==============================================================================
 
-daemon_pid() {
-  local pid comm
-  pid="$(cat "${PID_FILE}" 2>/dev/null)" || return 1
-  [[ -n "${pid}" ]] || return 1
-  if kill -0 "${pid}" 2>/dev/null; then
-    comm="$(ps -p "${pid}" -o comm= 2>/dev/null || true)"
-    if [[ "${comm}" =~ syncalibur|bash ]]; then
-      echo "${pid}"
-      return 0
+# ------------------------------------------------------------------------------
+# Who is the daemon? With flock, a held lock means "running" and nothing else does: PID files outlive crashes and
+# reboots, and their number then belongs to a stranger. The files only say whom to signal, and every PID is
+# checked against its start time or command line first.
+# ------------------------------------------------------------------------------
+
+process_alive() {
+  # EPERM would mean a live process of another user, which can't be our daemon
+  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 > 1 )) && kill -0 "$1" 2>/dev/null
+}
+
+# Something that differs between two processes that had the same number. Empty when this system can't tell.
+process_start_id() {
+  local stat_line
+  if [[ -r "/proc/$1/stat" ]] && stat_line="$(cat "/proc/$1/stat" 2>/dev/null)" && [[ "${stat_line}" == *") "* ]]; then
+    # shellcheck disable=SC2086 # split into fields; the name before the last ')' may contain spaces
+    set -- ${stat_line##*) }
+    printf '%s-%s\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "${20:-}"
+    return 0
+  fi
+  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '_' || true
+}
+
+process_command() {
+  if [[ -r "/proc/$1/cmdline" ]]; then
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null
+  else
+    ps -o args= -p "$1" 2>/dev/null || true
+  fi
+}
+
+process_parent() {
+  local stat_line
+  if [[ -r "/proc/$1/stat" ]] && stat_line="$(cat "/proc/$1/stat" 2>/dev/null)"; then
+    # shellcheck disable=SC2086
+    set -- ${stat_line##*) }
+    printf '%s\n' "${2:-}"
+  else
+    ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '
+  fi
+}
+
+# All children, grandchildren, ... of the given processes
+descendants_of() {
+  {
+    ps -A -o pid=,ppid= 2>/dev/null || awk '{ pid = $1; sub(/^.*\) /, ""); print pid, $2 }' /proc/[0-9]*/stat 2>/dev/null
+  } | awk -v roots="$*" '
+    { parent[$1] = $2 }
+    END {
+      n = split(roots, r, " ")
+      for (i = 1; i <= n; i++) wanted[r[i]] = 1
+      do {
+        found = 0
+        for (p in parent) if (!(p in wanted) && (parent[p] in wanted)) { wanted[p] = 1; print p; found = 1 }
+      } while (found)
+    }'
+}
+
+# 0 = running, 1 = not running. Never changes anything.
+daemon_is_running() {
+  local rc=0
+  if command -v flock >/dev/null 2>&1; then
+    [[ -e "${LOCK_FILE}" ]] || return 1
+    # Shared, so that two of these checks don't take each other for a daemon
+    flock -n -s "${LOCK_FILE}" true 2>/dev/null || rc=$?
+    (( rc == 1 ))
+    return
+  fi
+  find_daemon
+  [[ -n "${DAEMON_BASH_PID}${DAEMON_SUPERVISOR_PID}" ]]
+}
+
+has_lock_file_open() {
+  local fd
+  for fd in "/proc/$1/fd"/*; do
+    [[ "${fd}" -ef "${LOCK_FILE}" ]] && return 0
+  done
+  return 1
+}
+
+# Sets DAEMON_BASH_PID (holds the lock, does the work) and DAEMON_SUPERVISOR_PID (the engine that started it);
+# either is empty when unknown or gone.
+find_daemon() {
+  local pid sup pid_start sup_start fd
+  DAEMON_BASH_PID="" DAEMON_SUPERVISOR_PID=""
+  if IFS='|' read -r pid pid_start sup sup_start 2>/dev/null < "${DAEMON_FILE}"; then
+    if process_alive "${pid}" && [[ -n "${pid_start}" && "$(process_start_id "${pid}")" == "${pid_start}" ]]; then
+      DAEMON_BASH_PID="${pid}"
+    fi
+    if process_alive "${sup}" && [[ -n "${sup_start}" && "$(process_start_id "${sup}")" == "${sup_start}" ]]; then
+      DAEMON_SUPERVISOR_PID="${sup}"
+    fi
+    [[ -n "${DAEMON_BASH_PID}" ]] && return 0
+  fi
+
+  # Started by an older version, or the file is gone: on Linux ask who has the lock file open
+  if command -v flock >/dev/null 2>&1 && [[ -d /proc/self/fd && -e "${LOCK_FILE}" ]]; then
+    for fd in /proc/[0-9]*/fd/*; do
+      if [[ "${fd}" -ef "${LOCK_FILE}" ]]; then
+        pid="${fd#/proc/}"
+        pid="${pid%%/*}"
+        if [[ "${pid}" != "$$" && "$(process_command "${pid}")" == *syncalibur* ]]; then
+          # Subshells of the daemon have the file open as well: go up to the one that opened it
+          while sup="$(process_parent "${pid}")" && [[ -n "${sup}" ]] && has_lock_file_open "${sup}"; do
+            pid="${sup}"
+          done
+          process_alive "${pid}" || continue
+          DAEMON_BASH_PID="${pid}"
+          break
+        fi
+      fi
+    done
+  fi
+
+  pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  if [[ -z "${DAEMON_SUPERVISOR_PID}" ]] && process_alive "${pid}" && [[ "$(process_command "${pid}")" == *syncalibur* ]]; then
+    if [[ -z "${DAEMON_BASH_PID}" || "$(process_parent "${DAEMON_BASH_PID}")" == "${pid}" ]]; then
+      DAEMON_SUPERVISOR_PID="${pid}"
     fi
   fi
-  # If PID is not running or belongs to an unrelated command, remove stale PID file
-  rm -f "${PID_FILE}" 2>/dev/null || true
-  return 1
+}
+
+# Prints the PID to show and to signal; returns 1 when no daemon runs for this repository
+daemon_pid() {
+  daemon_is_running || return 1
+  find_daemon
+  if [[ -n "${DAEMON_SUPERVISOR_PID}${DAEMON_BASH_PID}" ]]; then
+    printf '%s\n' "${DAEMON_SUPERVISOR_PID:-${DAEMON_BASH_PID}}"
+  else
+    echo "unknown"
+  fi
 }
 
 
@@ -5794,18 +6484,28 @@ acquire_single_instance_lock() {
     flock -u 9 2>/dev/null || true
     exec 9> "${LOCK_FILE}"
     flock -w 5 9 || return 1
-    return 0
+  else
+    find_daemon
+    if [[ -n "${DAEMON_BASH_PID}" && "${DAEMON_BASH_PID}" != "$$" ]] \
+      || [[ -n "${DAEMON_SUPERVISOR_PID}" && "${DAEMON_SUPERVISOR_PID}" != "$$" && "${DAEMON_SUPERVISOR_PID}" != "${SYNCALIBUR_SUPERVISOR_PID:-}" ]]; then
+      return 1
+    fi
   fi
-  local existing_pid
-  if existing_pid="$(daemon_pid)" && [[ "${existing_pid}" != "$$" && "${existing_pid}" != "${SYNCALIBUR_SUPERVISOR_PID:-}" ]]; then
-    return 1
-  fi
+  local supervisor="${SYNCALIBUR_SUPERVISOR_PID:-}"
+  atomic_write_file "${DAEMON_FILE}" "$$|$(process_start_id "$$")|${supervisor}|${supervisor:+$(process_start_id "${supervisor}")}"
   return 0
 }
 
 on_exit() {
-  [[ -n "${NAP_PID}" ]] && kill "${NAP_PID}" 2>/dev/null || true
-  rm -f "${PID_FILE}"
+  local owner
+  [[ -n "${NAP_PID}" ]] && kill "${NAP_PID}" 2>/dev/null
+  # A push or fetch in progress, started by run_with_timeout or the pull code
+  [[ -n "${RUNNING_CHILD_PID:-}" ]] && kill "${RUNNING_CHILD_PID}" 2>/dev/null
+  # After a slow stop the files may already belong to the next daemon
+  owner="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  [[ "${owner}" == "$$" || "${owner}" == "${SYNCALIBUR_SUPERVISOR_PID:-$$}" ]] && rm -f "${PID_FILE}"
+  owner="$(cat "${DAEMON_FILE}" 2>/dev/null || true)"
+  [[ "${owner}" == "$$|"* ]] && rm -f "${DAEMON_FILE}"
   log "○ Syncalibur stopped."
 }
 
@@ -6206,44 +6906,125 @@ run_daemon() {
 # Cross-Platform Service Management & Global CLI Wiring
 # ==============================================================================
 
+# Desktop autostart entries only do something where a desktop session logs in
+has_desktop_session() {
+  [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}${XDG_CURRENT_DESKTOP:-}" || -d /usr/share/xsessions || -d /usr/share/wayland-sessions ]]
+}
+
+# The user's crontab without this service's line. The marker must end the line: "syncalibur" is also the beginning
+# of "syncalibur-work".
+crontab_without_us() {
+  CRON_TAG="# syncalibur:${SERVICE_NAME}" awk '
+    { tag = ENVIRON["CRON_TAG"]; line = $0; sub(/[ \t]+$/, "", line) }
+    substr(line, length(line) - length(tag) + 1) != tag { print }' <<< "$1"
+}
+
+# read_crontab: sets CRONTAB_TEXT; returns 1 when the crontab exists but can't be read, so nobody overwrites it
+read_crontab() {
+  local err
+  CRONTAB_TEXT=""
+  command -v crontab >/dev/null 2>&1 || return 1
+  CRONTAB_TEXT="$(crontab -l 2>/dev/null)" && return 0
+  CRONTAB_TEXT=""
+  err="$(crontab -l 2>&1 >/dev/null || true)"
+  [[ -z "${err}" || "${err}" == *"no crontab"* ]]
+}
+
+write_crontab() {
+  if [[ -n "$1" ]]; then
+    printf '%s\n' "$1" | crontab - 2>/dev/null
+  else
+    crontab -r 2>/dev/null || printf '' | crontab - 2>/dev/null
+  fi
+}
+
 is_service_installed() {
   case "${SERVICE_BACKEND}" in
     systemd)         [[ -f "${UNIT_FILE}" ]] ;;
     launchd)         [[ -f "${PLIST_FILE}" ]] ;;
     windows-startup) [[ -f "$(win_startup_vbs_path)" ]] ;;
-    cron)            crontab -l 2>/dev/null | grep -Fq "# syncalibur:${SERVICE_NAME}" || [[ -f "${DESKTOP_FILE}" ]] ;;
+    cron)
+      if read_crontab && [[ -n "${CRONTAB_TEXT}" && "$(crontab_without_us "${CRONTAB_TEXT}")" != "${CRONTAB_TEXT}" ]]; then
+        return 0
+      fi
+      [[ -f "${DESKTOP_FILE}" ]] && has_desktop_session
+      ;;
   esac
+}
+
+# There is one systemd/launchd service, for the repository in the config file. Every other repository (fleet) has
+# a daemon of its own.
+service_is_for_this_repo() {
+  local top
+  case "${SERVICE_BACKEND}" in systemd | launchd) ;; *) return 1 ;; esac
+  is_service_installed || return 1
+  top="$(git -C "$(configured_repo_path)" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  same_path "${top}" "${REPO_ROOT}"
+}
+
+# wait_for_daemon <seconds>
+wait_for_daemon() {
+  local tries=$(( $1 * 5 ))
+  while (( tries-- > 0 )); do
+    daemon_is_running && return 0
+    sleep 0.2
+  done
+  return 1
 }
 
 install_global_cli_and_completions() {
   mkdir -p "${HOME}/.local/bin" 2>/dev/null || true
-  ln -sf "${SCRIPT_PATH}" "${HOME}/.local/bin/syncalibur" 2>/dev/null || true
+  ln -sf "${SCRIPT_PATH}" "${HOME}/.local/bin/syncalibur" 2>/dev/null \
+    || echo "▲  Could not link ${HOME}/.local/bin/syncalibur; run ${SCRIPT_PATH} directly." >&2
 
   local bash_comp_dir="${HOME}/.local/share/bash-completion/completions"
   mkdir -p "${bash_comp_dir}" 2>/dev/null || true
   cat > "${bash_comp_dir}/syncalibur" 2>/dev/null << 'EOF' || true
 _syncalibur_completions() {
-  local cur="${COMP_WORDS[COMP_CWORD]}"
-  local prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="install uninstall start stop restart status logs ui fleet doctor notify pr pull sync pause resume alert run"
-  if [[ ${COMP_CWORD} -eq 1 ]]; then
+  local cur="${COMP_WORDS[COMP_CWORD]}" words=""
+  local cmds="save push commit check undo redo pull sync status watch logs pause resume mode shield checkpoint tidy \
+    resolve abort pr release hook prompt fleet doctor notify alert install uninstall start stop restart version help"
+  COMPREPLY=()
+  if (( COMP_CWORD == 1 )); then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
     return
   fi
-  case "${prev}" in
-    fleet) COMPREPLY=( $(compgen -W "status add remove scan start stop" -- "${cur}") ) ;;
-    alert) COMPREPLY=( $(compgen -W "--test --wait" -- "${cur}") ) ;;
-    pr)    COMPREPLY=( $(compgen -W "main --dry-run --preview" -- "${cur}") ) ;;
+  case "${COMP_WORDS[1]}" in
+    fleet)
+      if (( COMP_CWORD == 2 )); then
+        COMPREPLY=( $(compgen -W "status add remove scan start stop" -- "${cur}") )
+        return
+      fi
+      [[ "${COMP_WORDS[2]}" == "add" ]] && words="--mode=autopilot --mode=manual --remote="
+      ;;
+    status)     words="--static" ;;
+    watch)      words="--plain" ;;
+    install)    words="--force" ;;
+    mode)       COMPREPLY=( $(compgen -W "autopilot manual --global" -- "${cur}") ); return ;;
+    shield)     COMPREPLY=( $(compgen -W "on off toggle status" -- "${cur}") ); return ;;
+    hook)       COMPREPLY=( $(compgen -W "install uninstall status" -- "${cur}") ); return ;;
+    resolve)    words="--ours --theirs" ;;
+    checkpoint) COMPREPLY=( $(compgen -W "list save" -- "${cur}") ); return ;;
+    alert)      words="--test --wait" ;;
+    pr)         COMPREPLY=( $(compgen -W "main --dry-run --preview" -- "${cur}") ); return ;;
   esac
+  local IFS=$'\n'
+  if [[ "${cur}" == -* ]]; then
+    IFS=$' \t\n'
+    COMPREPLY=( $(compgen -W "${words}" -- "${cur}") )
+  else
+    compopt -o filenames 2>/dev/null
+    COMPREPLY=( $(compgen -d -- "${cur}") )
+  fi
 }
 complete -F _syncalibur_completions syncalibur
 EOF
 }
 
 start_background_nohup() {
-  local pid
+  local pid child tries=75
   if pid="$(daemon_pid)"; then
-    echo "▲  Syncalibur is already running (PID ${pid})."
+    echo "▲  Syncalibur is already running for ${REPO_ROOT} (PID ${pid})."
     return 0
   fi
   mkdir -p "$(dirname "${LOG_FILE}")"
@@ -6252,69 +7033,122 @@ start_background_nohup() {
     SYNCALIBUR_BACKGROUND=1 SYNCALIBUR_CONFIG="${CONFIG_FILE}" \
       nohup "${GO_ENGINE_BIN}" daemon-exec "${SCRIPT_PATH}" run </dev/null >> "${LOG_FILE}" 2>&1 &
   else
+    # shellcheck disable=SC2016 # expanded by the inner bash
     SYNCALIBUR_BACKGROUND=1 SYNCALIBUR_CONFIG="${CONFIG_FILE}" \
       nohup bash -c 'exec -a syncalibur bash "$1" run' _ "${SCRIPT_PATH}" </dev/null >> "${LOG_FILE}" 2>&1 &
   fi
-  sleep 1
-  if pid="$(daemon_pid)"; then
-    echo "✓ Syncalibur started in the background (PID ${pid})."
-    echo "• Follow logs : syncalibur logs"
-    echo "•  Live Cockpit : syncalibur status"
-    return 0
-  fi
-  echo "✕ Failed to start. Check '${LOG_FILE}' for details." >&2
+  child=$!
+  # Up to 15 s: a daemon waits 5 s for the lock before it gives up
+  while (( tries-- > 0 )) && kill -0 "${child}" 2>/dev/null; do
+    if daemon_is_running; then
+      # The lock may still be the old daemon's, on its way out
+      sleep 0.5
+      if kill -0 "${child}" 2>/dev/null && pid="$(daemon_pid)"; then
+        echo "✓ Syncalibur started for ${REPO_ROOT} (PID ${pid})."
+        echo "  Status: syncalibur status   Log: syncalibur logs"
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+  echo "✕ Failed to start for ${REPO_ROOT}. Last log lines (${LOG_FILE}):" >&2
+  tail -n 3 "${LOG_FILE}" 2>/dev/null | sed 's/^/    /' >&2
   return 1
 }
 
+# wait_for_lock_release <seconds>
+wait_for_lock_release() {
+  local tries=$(( $1 * 5 ))
+  while (( tries-- > 0 )); do
+    daemon_is_running || return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# Returns 1, with the daemon left alone, when it can't be stopped
 stop_background_pid() {
-  local pid
-  if ! pid="$(daemon_pid)"; then
-    echo "ℹ  Syncalibur is not running."
-    rm -f "${PID_FILE}"
+  local pids pid group
+  if ! daemon_is_running; then
+    echo "ℹ  Syncalibur is not running for ${REPO_ROOT}."
+    rm -f "${PID_FILE}" "${DAEMON_FILE}"
     return 0
   fi
-  echo "○ Stopping Syncalibur (PID ${pid})..."
-  kill "${pid}" 2>/dev/null || true
-  for _ in 1 2 3 4 5; do
-    kill -0 "${pid}" 2>/dev/null || break
-    sleep 1
-  done
-  kill -0 "${pid}" 2>/dev/null && kill -9 "${pid}" 2>/dev/null || true
-  rm -f "${PID_FILE}"
+  find_daemon
+  # Unquoted on purpose below: either may be empty
+  pids="${DAEMON_SUPERVISOR_PID} ${DAEMON_BASH_PID}"
+  if [[ -z "${pids// /}" ]]; then
+    echo "✕ A daemon is running for ${REPO_ROOT}, but its process could not be identified; it was left alone." >&2
+    echo "  Find it with 'ps -ef | grep syncalibur' and stop it with 'kill <PID>'." >&2
+    return 1
+  fi
+  echo "○ Stopping Syncalibur for ${REPO_ROOT} (PID ${DAEMON_SUPERVISOR_PID:-${DAEMON_BASH_PID}})..."
+  # shellcheck disable=SC2086
+  kill ${pids} 2>/dev/null || true
+  if ! wait_for_lock_release 4; then
+    # bash runs its exit handler only when the command it waits for ends: end a push or fetch that is still going
+    find_daemon
+    if [[ -n "${DAEMON_BASH_PID}" ]]; then
+      for pid in $(descendants_of "${DAEMON_BASH_PID}"); do kill "${pid}" 2>/dev/null; done
+    fi
+    if ! wait_for_lock_release 6; then
+      find_daemon
+      for pid in ${DAEMON_BASH_PID} ${DAEMON_SUPERVISOR_PID}; do
+        group="$(descendants_of "${pid}")"
+        # shellcheck disable=SC2086
+        kill -9 "${pid}" ${group} 2>/dev/null || true
+      done
+      if ! wait_for_lock_release 3; then
+        echo "✕ Could not stop it; it is still running." >&2
+        return 1
+      fi
+    fi
+  fi
+  rm -f "${PID_FILE}" "${DAEMON_FILE}"
   echo "✓ Syncalibur stopped."
 }
 
+# launchd wants XML
+xml_text() {
+  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<< "$1"
+}
+
 cmd_install() {
-  ensure_go_engine || true
+  local arg program="" autostart=1
+  ensure_go_engine || warn_no_engine
   install_global_cli_and_completions
 
-  if [[ ! -f "${DEFAULT_ENV_FILE}" ]]; then
+  if [[ ! -f "${CONFIG_FILE}" || "${CONFIG_FILE}" == "$(resolve_path "${EXAMPLE_ENV_FILE}")" ]]; then
     save_repo_path_to_env "${WATCH_PATH}"
-    echo "✦ Created local config file: ${DEFAULT_ENV_FILE} (watching ${WATCH_PATH})"
+    echo "✦ Created local config file: ${CONFIG_FILE} (watching ${WATCH_PATH})"
   fi
 
-  local exec_start_cmd="/usr/bin/env bash \"${SCRIPT_PATH}\" run"
-  if [[ -x "${GO_ENGINE_BIN}" ]]; then
-    exec_start_cmd="\"${GO_ENGINE_BIN}\" daemon-exec \"${SCRIPT_PATH}\" run"
+  # A daemon started by hand would keep the service waiting for its lock
+  if daemon_is_running && ! { [[ "${SERVICE_BACKEND}" == "systemd" ]] && systemctl --user is-active --quiet "${SERVICE_NAME}"; }; then
+    [[ "${SERVICE_BACKEND}" == "launchd" && -f "${PLIST_FILE}" ]] && launchctl unload "${PLIST_FILE}" >/dev/null 2>&1
+    stop_background_pid || return 1
   fi
 
   case "${SERVICE_BACKEND}" in
     systemd)
-      if ! is_service_installed && daemon_pid >/dev/null; then
-        stop_background_pid
+      local exec_start_cmd="/usr/bin/env bash \"${SCRIPT_PATH}\" run"
+      if [[ -x "${GO_ENGINE_BIN}" ]]; then
+        exec_start_cmd="\"${GO_ENGINE_BIN}\" daemon-exec \"${SCRIPT_PATH}\" run"
       fi
       mkdir -p "$(dirname "${UNIT_FILE}")"
-      cat > "${UNIT_FILE}" << EOF
+      # %% because systemd expands %x; BACKGROUND=1 because the log file already has every line the journal would get
+      cat > "${UNIT_FILE}" << EOF || { echo "✕ Could not write '${UNIT_FILE}'." >&2; return 1; }
 [Unit]
-Description=Syncalibur - Git Auto-Sync Daemon for $(basename "${REPO_ROOT}")
+Description=Syncalibur - Git Auto-Sync Daemon for $(basename "${REPO_ROOT//%/%%}")
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${REPO_ROOT}
-Environment="SYNCALIBUR_CONFIG=${CONFIG_FILE}"
-ExecStart=${exec_start_cmd}
+WorkingDirectory=${REPO_ROOT//%/%%}
+Environment="SYNCALIBUR_CONFIG=${CONFIG_FILE//%/%%}"
+Environment="SYNCALIBUR_BACKGROUND=1"
+ExecStart=${exec_start_cmd//%/%%}
 Restart=always
 RestartSec=5
 
@@ -6329,45 +7163,16 @@ EOF
       ;;
 
     launchd)
-      daemon_pid >/dev/null && stop_background_pid
       mkdir -p "$(dirname "${PLIST_FILE}")"
       if [[ -x "${GO_ENGINE_BIN}" ]]; then
-        cat > "${PLIST_FILE}" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${PLIST_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${GO_ENGINE_BIN}</string>
-    <string>daemon-exec</string>
-    <string>${SCRIPT_PATH}</string>
-    <string>run</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>${REPO_ROOT}</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    <key>SYNCALIBUR_CONFIG</key>
-    <string>${CONFIG_FILE}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${LOG_FILE}</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_FILE}</string>
-</dict>
-</plist>
-EOF
+        set -- "${GO_ENGINE_BIN}" daemon-exec "${SCRIPT_PATH}" run
       else
-        cat > "${PLIST_FILE}" << EOF
+        set -- /bin/bash "${SCRIPT_PATH}" run
+      fi
+      for arg in "$@"; do
+        program="${program}    <string>$(xml_text "${arg}")</string>"$'\n'
+      done
+      cat > "${PLIST_FILE}" << EOF || { echo "✕ Could not write '${PLIST_FILE}'." >&2; return 1; }
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -6376,31 +7181,29 @@ EOF
   <string>${PLIST_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>${SCRIPT_PATH}</string>
-    <string>run</string>
-  </array>
+${program}  </array>
   <key>WorkingDirectory</key>
-  <string>${REPO_ROOT}</string>
+  <string>$(xml_text "${REPO_ROOT}")</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>$(xml_text "${HOME}")/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>SYNCALIBUR_CONFIG</key>
-    <string>${CONFIG_FILE}</string>
+    <string>$(xml_text "${CONFIG_FILE}")</string>
+    <key>SYNCALIBUR_BACKGROUND</key>
+    <string>1</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${LOG_FILE}</string>
+  <string>$(xml_text "${LOG_FILE}")</string>
   <key>StandardErrorPath</key>
-  <string>${LOG_FILE}</string>
+  <string>$(xml_text "${LOG_FILE}")</string>
 </dict>
 </plist>
 EOF
-      fi
       launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
       launchctl load -w "${PLIST_FILE}" || { echo "✕ launchctl load failed." >&2; return 1; }
       ;;
@@ -6418,186 +7221,204 @@ EOF
         script_win="${SCRIPT_PATH}"
         config_win="${CONFIG_FILE}"
       fi
-      cat > "${vbs_file}" << EOF
+      cat > "${vbs_file}" << EOF || autostart=0
 Set WshShell = CreateObject("WScript.Shell")
 Set WshEnv = WshShell.Environment("PROCESS")
 WshEnv("SYNCALIBUR_CONFIG") = "${config_win}"
 WshShell.Run """${bash_win}"" ""${script_win}"" start", 0, False
 EOF
-      daemon_pid >/dev/null && stop_background_pid
-      start_background_nohup >/dev/null
+      start_background_nohup || return 1
       ;;
 
     cron)
-      if command -v crontab >/dev/null 2>&1; then
-        local cron_line="@reboot SYNCALIBUR_CONFIG=\"${CONFIG_FILE}\" \"${SCRIPT_PATH}\" start >/dev/null 2>&1 # syncalibur:${SERVICE_NAME}"
-        (crontab -l 2>/dev/null | grep -Fv "# syncalibur:${SERVICE_NAME}" || true; echo "${cron_line}") | crontab - 2>/dev/null || true
+      autostart=0
+      if read_crontab; then
+        # % starts a new line in a crontab
+        local cron_line="@reboot SYNCALIBUR_CONFIG=\"${CONFIG_FILE}\" \"${SCRIPT_PATH}\" start >/dev/null 2>&1"
+        local others
+        others="$(crontab_without_us "${CRONTAB_TEXT}")"
+        write_crontab "${others}${others:+$'\n'}${cron_line//%/\\%} # syncalibur:${SERVICE_NAME}" && autostart=1
       fi
-      mkdir -p "$(dirname "${DESKTOP_FILE}")" 2>/dev/null || true
-      cat > "${DESKTOP_FILE}" 2>/dev/null << EOF || true
+      if has_desktop_session && mkdir -p "$(dirname "${DESKTOP_FILE}")" 2>/dev/null; then
+        cat > "${DESKTOP_FILE}" 2>/dev/null << EOF && autostart=1
 [Desktop Entry]
 Type=Application
 Name=Syncalibur (${SERVICE_NAME})
-Exec=/usr/bin/env SYNCALIBUR_CONFIG="${CONFIG_FILE}" "${SCRIPT_PATH}" start
+Exec=/usr/bin/env "SYNCALIBUR_CONFIG=${CONFIG_FILE}" "${SCRIPT_PATH}" start
 X-GNOME-Autostart-enabled=true
 NoDisplay=true
 EOF
-      daemon_pid >/dev/null && stop_background_pid
-      start_background_nohup >/dev/null
+      fi
+      start_background_nohup || return 1
       ;;
   esac
 
-  sleep 1
+  wait_for_daemon 10 || true
   print_syncalibur_dashboard
-  echo "  ${C_GREEN}${C_BOLD}✓ Syncalibur installed and active!${C_RESET} Global CLI '${C_CYAN}syncalibur${C_RESET}' is ready."
+  if ! daemon_is_running; then
+    echo "  ${C_AMBER}${C_BOLD}▲ Installed, but the daemon is not running yet.${C_RESET} See why: syncalibur logs" >&2
+    return 1
+  fi
+  echo "  ${C_GREEN}${C_BOLD}✓ Syncalibur is installed and watching ${WATCH_PATH}.${C_RESET}"
+  if (( ! autostart )); then
+    echo "  ${C_AMBER}▲ Nothing starts it after a reboot here (no crontab, no desktop session). Then run: syncalibur start${C_RESET}"
+  fi
+  if ! ensure_go_engine; then
+    echo "  ${C_AMBER}▲ Without Go there is no secret scan, so commits are held until you install it: $(go_install_hint)${C_RESET}"
+  fi
+  if [[ -z "$(get_push_urls "$(get_remote)")" && "${AUTO_CREATE_REMOTE}" != "true" ]]; then
+    echo "  ${C_AMBER}▲ This repository has no remote yet, so nothing leaves this computer: git remote add origin <url>${C_RESET}"
+  fi
   echo ""
 }
 
 cmd_uninstall() {
+  local rc=0
   case "${SERVICE_BACKEND}" in
     systemd)
       if [[ -f "${UNIT_FILE}" ]]; then
         systemctl --user disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
         rm -f "${UNIT_FILE}"
         systemctl --user daemon-reload 2>/dev/null || true
+        echo "✓ Removed systemd service '${SERVICE_NAME}'."
       fi
-      stop_background_pid >/dev/null 2>&1 || true
-      echo "✓ Stopped, disabled and removed systemd service '${SERVICE_NAME}'."
       ;;
     launchd)
       if [[ -f "${PLIST_FILE}" ]]; then
         launchctl unload -w "${PLIST_FILE}" >/dev/null 2>&1 || true
         rm -f "${PLIST_FILE}"
+        echo "✓ Removed macOS LaunchAgent '${PLIST_LABEL}'."
       fi
-      stop_background_pid >/dev/null 2>&1 || true
-      echo "✓ Stopped and removed macOS LaunchAgent '${PLIST_LABEL}'."
       ;;
     windows-startup)
       rm -f "$(win_startup_vbs_path)"
-      stop_background_pid
-      echo "✓ Removed Windows Startup launcher and stopped Syncalibur."
+      echo "✓ Removed Windows Startup launcher."
       ;;
     cron)
-      if command -v crontab >/dev/null 2>&1; then
-        (crontab -l 2>/dev/null | grep -Fv "# syncalibur:${SERVICE_NAME}" || true) | crontab - 2>/dev/null || true
+      if read_crontab; then
+        local others
+        others="$(crontab_without_us "${CRONTAB_TEXT}")"
+        if [[ "${others}" != "${CRONTAB_TEXT}" ]]; then
+          write_crontab "${others}" || { echo "✕ Could not change the crontab; remove the '# syncalibur:${SERVICE_NAME}' line with 'crontab -e'." >&2; rc=1; }
+        fi
       fi
       rm -f "${DESKTOP_FILE}"
-      stop_background_pid
-      echo "✓ Removed autostart entries and stopped Syncalibur."
+      (( rc == 0 )) && echo "✓ Removed autostart entries."
       ;;
   esac
+  stop_background_pid || rc=1
+  return "${rc}"
 }
 
 cmd_start() {
-  ensure_go_engine || true
-  case "${SERVICE_BACKEND}" in
-    systemd)
-      if is_service_installed; then
-        systemctl --user start "${SERVICE_NAME}" && echo "✓ Started systemd user service '${SERVICE_NAME}'."
-        return
-      fi
-      ;;
-    launchd)
-      if is_service_installed; then
-        launchctl start "${PLIST_LABEL}" 2>/dev/null || launchctl load -w "${PLIST_FILE}" 2>/dev/null
-        echo "✓ Started macOS LaunchAgent '${PLIST_LABEL}'."
-        return
-      fi
-      ;;
-  esac
+  local pid
+  ensure_go_engine || warn_no_engine
+  if service_is_for_this_repo; then
+    if pid="$(daemon_pid)"; then
+      echo "▲  Syncalibur is already running for ${REPO_ROOT} (PID ${pid})."
+      return 0
+    fi
+    case "${SERVICE_BACKEND}" in
+      systemd) systemctl --user start "${SERVICE_NAME}" || { echo "✕ systemd could not start '${SERVICE_NAME}'." >&2; return 1; } ;;
+      launchd) launchctl start "${PLIST_LABEL}" 2>/dev/null || launchctl load -w "${PLIST_FILE}" 2>/dev/null \
+        || { echo "✕ launchd could not start '${PLIST_LABEL}'." >&2; return 1; } ;;
+    esac
+    report_service_start "Started"
+    return 0
+  fi
   start_background_nohup
 }
 
+warn_no_engine() {
+  echo "▲  No secret scan: the engine is not built, so commits are held back." >&2
+  if command -v go >/dev/null 2>&1; then
+    echo "   Building it failed: $(head -n 3 "${GO_ENGINE_BIN%/*}/.build-failed" 2>/dev/null | tr '\n' ' ')" >&2
+  else
+    echo "   Install Go, the daemon picks it up by itself: $(go_install_hint)" >&2
+  fi
+}
+
+report_service_start() {
+  if wait_for_daemon 8; then
+    echo "✓ $1 ${SERVICE_BACKEND} service '${SERVICE_NAME}' (${REPO_ROOT})."
+  else
+    echo "▲  $1 ${SERVICE_BACKEND} service '${SERVICE_NAME}', but its daemon is not up yet. Look at: syncalibur logs"
+  fi
+}
+
 cmd_stop() {
-  case "${SERVICE_BACKEND}" in
-    systemd)
-      if is_service_installed && systemctl --user is-active --quiet "${SERVICE_NAME}"; then
-        systemctl --user stop "${SERVICE_NAME}" && echo "✓ Stopped systemd user service '${SERVICE_NAME}'."
-        return
-      fi
-      ;;
-    launchd)
-      if is_service_installed; then
+  if service_is_for_this_repo; then
+    case "${SERVICE_BACKEND}" in
+      systemd)
+        if systemctl --user is-active --quiet "${SERVICE_NAME}"; then
+          systemctl --user stop "${SERVICE_NAME}" || { echo "✕ systemd could not stop '${SERVICE_NAME}'." >&2; return 1; }
+          # One started by hand may be running next to a service that waits for its lock
+          daemon_is_running && { stop_background_pid || return 1; }
+          echo "✓ Stopped systemd user service '${SERVICE_NAME}' (${REPO_ROOT})."
+          return 0
+        fi
+        ;;
+      launchd)
+        # Without unload, KeepAlive would start it again
         launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
-        stop_background_pid >/dev/null 2>&1 || true
-        echo "✓ Stopped macOS LaunchAgent '${PLIST_LABEL}'."
-        return
-      fi
-      ;;
-  esac
+        daemon_is_running && { stop_background_pid || return 1; }
+        echo "✓ Stopped macOS LaunchAgent '${PLIST_LABEL}' (${REPO_ROOT})."
+        return 0
+        ;;
+    esac
+  fi
   stop_background_pid
 }
 
 cmd_restart() {
-  ensure_go_engine || true
-  clear_sync_failure
-  case "${SERVICE_BACKEND}" in
-    systemd)
-      if is_service_installed; then
-        systemctl --user restart "${SERVICE_NAME}" && echo "✓ Restarted '${SERVICE_NAME}'."
-        return
-      fi
-      ;;
-    launchd)
-      if is_service_installed; then
+  ensure_go_engine || warn_no_engine
+  # Nothing has recovered yet: drop the report without the "recovered" message. If it still fails, it comes back.
+  rm -f "${FAIL_REPORT_FILE}"
+  if service_is_for_this_repo; then
+    case "${SERVICE_BACKEND}" in
+      systemd)
+        if ! systemctl --user is-active --quiet "${SERVICE_NAME}" && daemon_is_running; then
+          stop_background_pid || return 1
+        fi
+        systemctl --user restart "${SERVICE_NAME}" || { echo "✕ systemd could not restart '${SERVICE_NAME}'." >&2; return 1; }
+        ;;
+      launchd)
         launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
-        launchctl load -w "${PLIST_FILE}" && echo "✓ Restarted '${PLIST_LABEL}'."
-        return
-      fi
-      ;;
-  esac
-  stop_background_pid
+        daemon_is_running && { stop_background_pid || return 1; }
+        launchctl load -w "${PLIST_FILE}" || { echo "✕ launchd could not start '${PLIST_LABEL}'." >&2; return 1; }
+        ;;
+    esac
+    report_service_start "Restarted"
+    return 0
+  fi
+  if ! stop_background_pid; then
+    echo "  The old daemon keeps syncing; no second one was started." >&2
+    return 1
+  fi
   start_background_nohup
 }
 
 cmd_status() {
-  local is_static=false
-  local target_arg=""
-
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --static)
-        is_static=true
-        shift
-        ;;
-      *)
-        if [[ -z "${target_arg}" ]]; then
-          target_arg="$1"
-        fi
-        shift
-        ;;
+  local is_static=false target_arg="" a
+  for a in "$@"; do
+    case "${a}" in
+      --static) is_static=true ;;
+      -*) echo "✕ Unknown option '${a}'. Usage: syncalibur status [--static] [path]" >&2; return 2 ;;
+      *) [[ -n "${target_arg}" ]] || target_arg="${a}" ;;
     esac
   done
-
-  local target_repo=""
-  if [[ -n "${target_arg}" && -d "${target_arg}" ]]; then
-    target_repo="$(git -C "${target_arg}" rev-parse --show-toplevel 2>/dev/null || echo "${target_arg}")"
-  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    target_repo="${cur_repo}"
-  else
-    target_repo="${REPO_ROOT}"
+  if [[ -n "${target_arg}" && ! -d "$(normalize_path_input "${target_arg}")" ]]; then
+    echo "✕ '${target_arg}' is not a folder." >&2
+    return 2
   fi
-  target_repo="$(resolve_path "${target_repo}")"
 
   if [[ -t 0 && -t 1 ]] && [[ "${is_static}" != "true" ]] && ensure_go_engine; then
-    "${GO_ENGINE_BIN}" status "${SCRIPT_PATH}" "${target_repo}"
+    "${GO_ENGINE_BIN}" status "${SCRIPT_PATH}" "${REPO_ROOT}"
     return $?
   fi
 
-  local prev_repo="${REPO_ROOT}"
-  local prev_watch="${WATCH_PATH}"
-  local prev_git_dir="${GIT_DIR}"
-  local prev_pause_file="${PAUSE_FILE}"
-  REPO_ROOT="${target_repo}"
-  WATCH_PATH="${target_repo}"
-  GIT_DIR="$(git -C "${REPO_ROOT}" rev-parse --absolute-git-dir 2>/dev/null || echo "${REPO_ROOT}/.git")"
-  PAUSE_FILE="${GIT_DIR}/syncalibur.pause"
   cd "${REPO_ROOT}" || return 1
   print_syncalibur_dashboard
-  REPO_ROOT="${prev_repo}"
-  WATCH_PATH="${prev_watch}"
-  GIT_DIR="${prev_git_dir}"
-  PAUSE_FILE="${prev_pause_file}"
 
   if [[ -f "${FAIL_REPORT_FILE}" ]]; then
     local f_ts f_stage f_reason f_hint
@@ -6621,7 +7442,6 @@ cmd_status() {
     printf '\n'
   fi
 
-  local tail_lines=10
   if [[ -f "${LOG_FILE}" ]]; then
     printf '  %s%sRecent Activity%s\n' "${C_GOLD}" "${C_BOLD}" "${C_RESET}"
     printf '  %s────────────────────────────────────────────────────────────────────────────────────────%s\n' "${C_SLATE}" "${C_RESET}"
@@ -6629,19 +7449,19 @@ cmd_status() {
     while IFS= read -r line; do
       printf '  '
       format_log_line "${line}"
-    done < <(tail -n "${tail_lines}" "${LOG_FILE}")
+    done < <(tail -n 10 "${LOG_FILE}")
     printf '\n'
   fi
-
-  REPO_ROOT="${prev_repo}"
-  WATCH_PATH="${prev_watch}"
   return 0
 }
 
 cmd_logs() {
-  mkdir -p "$(dirname "${LOG_FILE}")"
-  touch "${LOG_FILE}"
   print_syncalibur_dashboard
+  if [[ ! -f "${LOG_FILE}" ]]; then
+    # Not created here: the file is also the sign that a repository is being synced
+    echo "  No log yet: Syncalibur has never run for ${REPO_ROOT}."
+    return 1
+  fi
   printf '  %s%s◈ Live Syncalibur Telemetry%s %s(Press Ctrl+C to exit)%s\n' "${C_GOLD}" "${C_BOLD}" "${C_RESET}" "${C_SLATE}" "${C_RESET}"
   printf '  %s────────────────────────────────────────────────────────────────────────────────────────%s\n' "${C_SLATE}" "${C_RESET}"
   local line
@@ -6652,11 +7472,12 @@ cmd_logs() {
 }
 
 cmd_version() {
-  ensure_go_engine
-  if [[ -x "${GO_ENGINE_BIN}" ]]; then
-    "${GO_ENGINE_BIN}" version
+  if ensure_go_engine; then
+    # From its own folder: the engine reads the commit there, not that of the project you are in
+    (cd "${SCRIPT_DIR}" && "${GO_ENGINE_BIN}" version)
   else
-    echo "Syncalibur ${SYNCALIBUR_PLATFORM_VERSION} (bash fallback)"
+    echo "Syncalibur ${SYNCALIBUR_PLATFORM_VERSION}"
+    warn_no_engine
   fi
 }
 
@@ -6747,7 +7568,7 @@ case "${1:-}" in
   logs | log) cmd_logs ;;
   ui)         shift; cmd_status "$@" ;;
   watch)      shift; cmd_watch "$@" ;;
-  fleet)      cmd_fleet "${2:-status}" "${3:-}" ;;
+  fleet)      shift; cmd_fleet "$@" ;;
   doctor)     cmd_doctor ;;
   notify | telegram-test | webhook-test)
     shift
