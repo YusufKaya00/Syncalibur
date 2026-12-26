@@ -721,6 +721,30 @@ test_fswatch_arguments() {
   done
 }
 
+# Both machines write all the time and a's daemon is killed again and again: nothing may be missing afterwards
+test_soak_with_kills() {
+  start a b
+  local i m
+  for i in {1..40}; do
+    echo "a ${i}" >> "${DIR[a]}/diary-a.txt"
+    echo "b ${i}" >> "${DIR[b]}/diary-b.txt"
+    for m in a b; do echo "${m}" > "${DIR[$m]}/${m}-${i}.txt"; done
+    if (( i % 13 == 0 )); then
+      kill_tree KILL "${DAEMON[a]}"
+      wait "${DAEMON[a]}" 2> /dev/null
+      start a
+    fi
+    sleep 0.7
+  done
+  wait_for 60 "a and b to converge" converged a b
+  for m in a b; do
+    expect "lines of diary-${m} are missing" test "$(git -C "${R}" show "main:diary-${m}.txt")" = "$(printf "${m} %s\n" {1..40})"
+    for i in {1..40}; do
+      on_remote "${m}-${i}.txt" || die "${m}-${i}.txt is missing"
+    done
+  done
+}
+
 # Stock macOS has no 'timeout'
 test_run_without_timeout_command() {
   local code
