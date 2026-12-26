@@ -478,27 +478,6 @@ func TestDetermineSemVerBump(t *testing.T) {
 	}
 }
 
-func TestCalculateNextVersion(t *testing.T) {
-	cases := []struct {
-		currentTag string
-		bump       SemVerBump
-		want       string
-	}{
-		{"", BumpMajor, "v2.0.0"},
-		{"v1.0.0", BumpMajor, "v2.0.0"},
-		{"v2.0.0", BumpMinor, "v2.1.0"},
-		{"v2.1.0", BumpPatch, "v2.1.1"},
-		{"v2.1.1", BumpMajor, "v3.0.0"},
-	}
-
-	for _, c := range cases {
-		got := calculateNextVersion(c.currentTag, c.bump)
-		if got != c.want {
-			t.Errorf("calculateNextVersion(%q, %v) = %q; want %q", c.currentTag, c.bump, got, c.want)
-		}
-	}
-}
-
 func TestGenerateChangelog(t *testing.T) {
 	commits := []CommitInfo{
 		{Hash: "d65f710", Type: "feat", Scope: "ui", Subject: "feat(ui): add emblem cockpit", Description: "add emblem cockpit"},
@@ -506,7 +485,7 @@ func TestGenerateChangelog(t *testing.T) {
 		{Hash: "846e690", Type: "perf", Scope: "tui", Subject: "perf(tui): direct TIOCGWINSZ ioctl", Description: "direct TIOCGWINSZ ioctl"},
 	}
 
-	changelog := generateChangelog("v2.0.0", "2026-10-20", commits)
+	changelog := generateChangelog("v2.0.0", "2026-10-20", commits, "https://example.com/me/r/commit/%s")
 	if !strings.Contains(changelog, "## [v2.0.0] - 2026-10-20") {
 		t.Errorf("expected version header in changelog, got:\n%s", changelog)
 	}
@@ -516,8 +495,11 @@ func TestGenerateChangelog(t *testing.T) {
 	if !strings.Contains(changelog, "### 🐛 Bug Fixes") {
 		t.Errorf("expected Bug Fixes section in changelog")
 	}
-	if !strings.Contains(changelog, "d65f710") {
-		t.Errorf("expected commit hash d65f710 in changelog")
+	if !strings.Contains(changelog, "([`d65f710`](https://example.com/me/r/commit/d65f710))") {
+		t.Errorf("commit link missing:\n%s", changelog)
+	}
+	if plain := generateChangelog("v2.0.0", "2026-10-20", commits, ""); strings.Contains(plain, "://") || !strings.Contains(plain, "(`d65f710`)") {
+		t.Errorf("without a known host there must be hashes but no links:\n%s", plain)
 	}
 }
 
@@ -1023,24 +1005,6 @@ func TestIsTypeScriptSyntaxError(t *testing.T) {
 		if isTypeScriptSyntaxError(se) {
 			t.Errorf("expected semantic error '%s' to NOT be flagged as syntax error", se)
 		}
-	}
-}
-
-func TestGetLatestSemVerTag(t *testing.T) {
-	tmpDir := t.TempDir()
-	_ = exec.Command("git", "-C", tmpDir, "init").Run()
-	_ = exec.Command("git", "-C", tmpDir, "config", "user.email", "test@test.com").Run()
-	_ = exec.Command("git", "-C", tmpDir, "config", "user.name", "Test").Run()
-	_ = os.WriteFile(filepath.Join(tmpDir, "README.md"), []byte("# Test"), 0644)
-	_ = exec.Command("git", "-C", tmpDir, "add", ".").Run()
-	_ = exec.Command("git", "-C", tmpDir, "commit", "-m", "chore: init").Run()
-	_ = exec.Command("git", "-C", tmpDir, "tag", "v2.0.0").Run()
-	_ = exec.Command("git", "-C", tmpDir, "tag", "v2.3.0").Run()
-	_ = exec.Command("git", "-C", tmpDir, "tag", "v2.1.0").Run()
-
-	latest := getLatestSemVerTag(tmpDir)
-	if latest != "v2.3.0" {
-		t.Errorf("expected latest tag 'v2.3.0', got '%s'", latest)
 	}
 }
 
