@@ -160,6 +160,14 @@ func TestLoadRefsComparesLikeTheDaemon(t *testing.T) {
 	gitT(t, repo, "pack-refs", "--all")
 	check("packed refs", repo, 1, 1)
 
+	trunk := newRepo(t)
+	gitT(t, trunk, "branch", "-m", "trunk")
+	trunkClone := filepath.Join(t.TempDir(), "clone")
+	gitT(t, trunk, "clone", "-q", trunk, trunkClone)
+	gitT(t, trunkClone, "checkout", "-q", "-b", "topic")
+	gitT(t, trunkClone, "commit", "-q", "--allow-empty", "-m", "a")
+	check("remote's default branch isn't main", trunkClone, 1, 0)
+
 	wt := filepath.Join(t.TempDir(), "wt")
 	gitT(t, repo, "worktree", "add", "-q", "-b", "other", wt, "origin/main")
 	gitT(t, wt, "commit", "-q", "--allow-empty", "-m", "c")
