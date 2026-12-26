@@ -29,7 +29,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -37,7 +36,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -61,7 +59,7 @@ func stdoutIsTerminal() bool {
 
 // colorDepth follows https://no-color.org and only emits colour to a terminal.
 func colorDepth(getenv func(string) string, tty bool) int {
-	if _, set := os.LookupEnv("NO_COLOR"); set || getenv("NO_COLOR") != "" || getenv("TERM") == "dumb" || !tty {
+	if getenv("NO_COLOR") != "" || getenv("TERM") == "dumb" || !tty {
 		return 0
 	}
 	if ct := getenv("COLORTERM"); ct == "truecolor" || ct == "24bit" || runtime.GOOS == "windows" ||
@@ -243,21 +241,12 @@ func main() {
 				repo = strings.TrimPrefix(arg, "--repo=")
 			} else if arg == "--short" || arg == "-s" {
 				short = true
-			} else if !strings.HasPrefix(arg, "-") && isGitRepoDir(arg) {
+			} else if !strings.HasPrefix(arg, "-") {
 				repo = arg
 			}
 		}
-		if repo == "." {
-			fastRoot := findRepoRootFast(repo)
-			if fastRoot != "" && fastRoot != "." && isGitRepoDir(fastRoot) {
-				repo = fastRoot
-			} else if top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil {
-				if t := strings.TrimSpace(string(top)); t != "" {
-					repo = t
-				}
-			}
-		}
-		fmt.Print(renderPromptGlyph(repo, format, short))
+		repo = findRepoRootFast(repo)
+		fmt.Print(renderPrompt(repo, format, short))
 		return
 
 	case "probe-network":
@@ -316,39 +305,21 @@ func main() {
 		for _, arg := range os.Args[2:] {
 			if arg == "--static" {
 				isStatic = true
-			} else if strings.HasSuffix(arg, ".sh") || (strings.Contains(arg, "syncalibur") && !isGitRepoDir(arg)) {
-				scriptPath = arg
 			} else if fi, err := os.Stat(arg); err == nil && fi.IsDir() {
 				repoRoot = arg
+			} else if strings.HasSuffix(arg, ".sh") || strings.Contains(arg, "syncalibur") {
+				scriptPath = arg
 			}
 		}
-		if repoRoot == "." {
-			fastRoot := findRepoRootFast(repoRoot)
-			if fastRoot != "" && fastRoot != "." && isGitRepoDir(fastRoot) {
-				repoRoot = fastRoot
-			} else if top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil {
-				if t := strings.TrimSpace(string(top)); t != "" {
-					repoRoot = t
-				}
-			}
-		}
+		repoRoot = repoRootOf(repoRoot)
 		if isStatic {
-			shCandidate := scriptPath
-			if shCandidate == "" {
-				shCandidate = filepath.Join(repoRoot, "syncalibur.sh")
+			if scriptPath == "" {
+				scriptPath = findScript()
 			}
-			if _, err := os.Stat(shCandidate); err != nil {
-				if p, err := exec.LookPath("syncalibur.sh"); err == nil {
-					shCandidate = p
-				} else if p, err := exec.LookPath("syncalibur"); err == nil {
-					shCandidate = p
-				}
-			}
-			cmd := exec.Command("bash", shCandidate, "status", "--static", repoRoot)
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			_ = cmd.Run()
-			return
+			os.Exit(runScript(scriptPath, "status", "--static", repoRoot))
+		}
+		if scriptPath == "" {
+			scriptPath = findScript()
 		}
 		runInteractiveTUI(scriptPath, repoRoot)
 
@@ -364,17 +335,10 @@ func main() {
 			}
 		}
 		if repoRoot == "" {
-			repoRoot = "."
-			if top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil && strings.TrimSpace(string(top)) != "" {
-				repoRoot = strings.TrimSpace(string(top))
-			}
+			repoRoot = repoRootOf(".")
 		}
 		if scriptPath == "" {
-			if p, err := exec.LookPath("syncalibur.sh"); err == nil {
-				scriptPath = p
-			} else if p, err := exec.LookPath("syncalibur"); err == nil {
-				scriptPath = p
-			}
+			scriptPath = findScript()
 		}
 		runWatch(scriptPath, repoRoot, plain)
 
@@ -423,48 +387,8 @@ func main() {
 			os.Exit(1)
 		}
 
-	case "doctor":
-		scriptPath := "syncalibur.sh"
-		if p, err := exec.LookPath("syncalibur.sh"); err == nil {
-			scriptPath = p
-		} else if exe, err := os.Executable(); err == nil {
-			cand := filepath.Join(filepath.Dir(exe), "..", "syncalibur.sh")
-			if _, err := os.Stat(cand); err == nil {
-				scriptPath = cand
-			}
-		}
-		cmd := exec.Command("bash", scriptPath, "doctor")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Stdin = os.Stdin
-		if err := cmd.Run(); err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				os.Exit(exitErr.ExitCode())
-			}
-			os.Exit(1)
-		}
-
-	case "mode":
-		scriptPath := "syncalibur.sh"
-		if p, err := exec.LookPath("syncalibur.sh"); err == nil {
-			scriptPath = p
-		} else if exe, err := os.Executable(); err == nil {
-			cand := filepath.Join(filepath.Dir(exe), "..", "syncalibur.sh")
-			if _, err := os.Stat(cand); err == nil {
-				scriptPath = cand
-			}
-		}
-		cmdArgs := append([]string{scriptPath, "mode"}, os.Args[2:]...)
-		cmd := exec.Command("bash", cmdArgs...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Stdin = os.Stdin
-		if err := cmd.Run(); err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				os.Exit(exitErr.ExitCode())
-			}
-			os.Exit(1)
-		}
+	case "doctor", "mode":
+		os.Exit(runScript(findScript(), os.Args[1:]...))
 
 	case "help", "--help", "-h":
 		fmt.Println("Syncalibur - Autonomous Git Auto-Sync Platform & Live Engine")
@@ -481,7 +405,9 @@ func main() {
 		fmt.Println("  fleet-status [file]  Probe status of multi-repo fleet list")
 		fmt.Println("  version              Display version and runtime information")
 	default:
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "syncalibur-engine: unknown command '%s'.\n", os.Args[1])
+		fmt.Fprintln(os.Stderr, "This is only the engine; 'syncalibur' (installed by install.sh) has save, undo, status, fleet and the rest. Run 'syncalibur help'.")
+		os.Exit(2)
 	}
 }
 
@@ -3518,9 +3444,10 @@ type CommitVelocity struct {
 	Sparkline string
 }
 
-func getCommitVelocity(repoRoot string) CommitVelocity {
+func getCommitVelocity(repoRoot string) CommitVelocity { return commitVelocityAt(repoRoot, time.Now()) }
+
+func commitVelocityAt(repoRoot string, now time.Time) CommitVelocity {
 	glyphs := [8]string{" ", "▂", "▃", "▄", "▅", "▆", "▇", "█"}
-	now := time.Now()
 	loc := now.Location()
 
 	var result CommitVelocity
@@ -3580,10 +3507,7 @@ func getCommitVelocity(repoRoot string) CommitVelocity {
 			if scaleMax < 4 {
 				scaleMax = 4
 			}
-			idx := (c * 7) / scaleMax
-			if idx > 7 {
-				idx = 7
-			}
+			idx := max(1, (c*7)/scaleMax) // a blank would look like missing data
 			b.WriteString(cGreen + glyphs[idx] + cReset)
 		}
 	}
@@ -3627,6 +3551,51 @@ func findRepoRootFast(dir string) string {
 		cur = parent
 	}
 	return dir
+}
+
+// repoRootOf falls back to git for layouts without a .git entry above dir (GIT_DIR, separate work trees).
+func repoRootOf(dir string) string {
+	if root := findRepoRootFast(dir); isGitRepoDir(root) {
+		return root
+	}
+	if top, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output(); err == nil && len(bytes.TrimSpace(top)) > 0 {
+		return strings.TrimSpace(string(top))
+	}
+	return dir
+}
+
+// findScript locates syncalibur.sh next to this binary or on PATH, never in the current directory: that may be
+// anybody's repository.
+func findScript() string {
+	for _, dir := range installDirs("") {
+		if p := filepath.Join(dir, "syncalibur.sh"); fileExists(p) {
+			return p
+		}
+	}
+	for _, name := range []string{"syncalibur.sh", "syncalibur"} {
+		if p, err := exec.LookPath(name); err == nil && checkShellScript(p) == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// runScript hands a command to syncalibur.sh and returns its exit code.
+func runScript(scriptPath string, args ...string) int {
+	if err := checkShellScript(scriptPath); err != nil {
+		fmt.Fprintf(os.Stderr, "syncalibur-engine: cannot run '%s': %v. Install Syncalibur with install.sh.\n", args[0], err)
+		return 1
+	}
+	cmd := exec.Command("bash", append([]string{scriptPath}, args...)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return exitErr.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "syncalibur-engine: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func isGitRepoDir(dir string) bool {
@@ -3674,119 +3643,6 @@ func resolveGitDirFast(repoPath string) string {
 	return dotGit
 }
 
-func renderPromptGlyph(repoPath, format string, short bool) string {
-	gitDir := resolveGitDirFast(repoPath)
-	if gitDir == "" {
-		return ""
-	}
-
-	badgeIcon := "✓"
-	badgeLabel := "IN SYNC"
-	colorName := "green"
-
-	effectiveMode := resolveEffectiveRepoMode(repoPath, "")
-	if effectiveMode == "manual" {
-		badgeIcon = "⏸"
-		badgeLabel = "MANUAL"
-		colorName = "yellow"
-	}
-
-	if _, err := os.Stat(filepath.Join(gitDir, "MERGE_HEAD")); err == nil {
-		badgeIcon = "⚔"
-		badgeLabel = "MERGE"
-		colorName = "red"
-	} else if _, err := os.Stat(filepath.Join(gitDir, "rebase-merge")); err == nil {
-		badgeIcon = "⚔"
-		badgeLabel = "REBASE"
-		colorName = "red"
-	} else if _, err := os.Stat(filepath.Join(gitDir, "rebase-apply")); err == nil {
-		badgeIcon = "⚔"
-		badgeLabel = "REBASE"
-		colorName = "red"
-	} else if _, err := os.Stat(filepath.Join(gitDir, "syncalibur.pause")); err == nil {
-		badgeIcon = "⏸"
-		badgeLabel = "PAUSED"
-		colorName = "yellow"
-	} else if _, err := os.Stat(filepath.Join(gitDir, "syncalibur.offline")); err == nil {
-		badgeIcon = "🌐"
-		badgeLabel = "OFFLINE"
-		colorName = "cyan"
-	} else if pushStateData, err := os.ReadFile(filepath.Join(gitDir, "syncalibur.push_state")); err == nil {
-		parts := strings.Split(strings.TrimSpace(string(pushStateData)), "|")
-		if len(parts) > 0 {
-			switch parts[0] {
-			case "BLOCKED_SHIELD":
-				badgeIcon = "⛨"
-				badgeLabel = "SHIELD"
-				colorName = "red"
-			case "BLOCKED_SYNTAX":
-				badgeIcon = "▲"
-				badgeLabel = "SYNTAX"
-				colorName = "yellow"
-			case "BLOCKED_CONFLICT":
-				badgeIcon = "⚔"
-				badgeLabel = "CONFLICT"
-				colorName = "red"
-			case "PUSHING":
-				badgeIcon = "↗"
-				badgeLabel = "PUSHING"
-				colorName = "cyan"
-			case "FAILED":
-				badgeIcon = "✕"
-				badgeLabel = "FAILED"
-				colorName = "red"
-			case "IN_SYNC":
-				if effectiveMode == "manual" {
-					badgeIcon = "⏸"
-					badgeLabel = "MANUAL"
-					colorName = "yellow"
-				} else {
-					badgeIcon = "✓"
-					badgeLabel = "IN SYNC"
-					colorName = "green"
-				}
-			}
-		}
-	}
-
-	content := ""
-	if short {
-		content = fmt.Sprintf("[⚡%s]", badgeIcon)
-	} else {
-		content = fmt.Sprintf("[⚡%s %s]", badgeIcon, badgeLabel)
-	}
-
-	ansiColor := "\033[32m"
-	ansiReset := "\033[0m"
-	switch colorName {
-	case "green":
-		ansiColor = "\033[32m"
-	case "yellow":
-		ansiColor = "\033[33m"
-	case "red":
-		ansiColor = "\033[31m"
-	case "cyan":
-		ansiColor = "\033[36m"
-	case "blue":
-		ansiColor = "\033[34m"
-	}
-
-	switch strings.ToLower(format) {
-	case "zsh":
-		return fmt.Sprintf("%%F{%s}%s%%f", colorName, content)
-	case "bash":
-		return fmt.Sprintf("\\[%s\\]%s\\[%s\\]", ansiColor, content, ansiReset)
-	case "tmux":
-		return fmt.Sprintf("#[fg=%s]%s#[default]", colorName, content)
-	case "raw":
-		return content
-	case "starship", "ansi":
-		fallthrough
-	default:
-		return fmt.Sprintf("%s%s%s", ansiColor, content, ansiReset)
-	}
-}
-
 func scanGitRepos(root string, maxDepth int) []string {
 	rootAbs, err := filepath.Abs(root)
 	if err != nil {
@@ -3822,1554 +3678,139 @@ func scanGitRepos(root string, maxDepth int) []string {
 	return repos
 }
 
-func visibleLen(s string) int {
-	var clean strings.Builder
-	inEsc := false
-	for _, r := range s {
-		if r == '\033' {
-			inEsc = true
-			continue
-		}
-		if inEsc {
-			if r == 'm' {
-				inEsc = false
-			}
-			continue
-		}
-		clean.WriteRune(r)
-	}
-	w := 0
-	for _, r := range clean.String() {
-		if r > 0x2000 {
-			w += 2
-		} else {
-			w += 1
-		}
-	}
-	return w
-}
-
-func padRightVisible(s string, width int) string {
-	vl := visibleLen(s)
-	if vl >= width {
-		return s
-	}
-	return s + strings.Repeat(" ", width-vl)
-}
-
-type fleetRepoStatus struct {
-	Path     string
-	Name     string
-	Mode     string
-	Branch   string
-	State    string
-	Dirty    int
-	Unpushed int
-	Remote   string
-}
-
-func printFleetStatusTable(fleetFile string) {
+// readFleetList returns the entries of repos.list, each path once.
+func readFleetList(fleetFile string) ([]*fleetRepoConfig, error) {
 	data, err := os.ReadFile(fleetFile)
 	if err != nil {
-		fmt.Printf("  %s%s No fleet file found at %s%s\n", cAmber, iconWarn, fleetFile, cReset)
-		return
+		return nil, err
 	}
-
 	var configs []*fleetRepoConfig
 	seen := map[string]bool{}
 	for _, line := range strings.Split(string(data), "\n") {
-		cfg := parseFleetEntry(line)
-		if cfg == nil {
-			continue
-		}
-		if st, err := os.Stat(cfg.Path); err == nil && st.IsDir() && !seen[cfg.Path] {
+		if cfg := parseFleetEntry(line); cfg != nil && !seen[cfg.Path] {
 			seen[cfg.Path] = true
 			configs = append(configs, cfg)
 		}
 	}
+	return configs, nil
+}
 
+type fleetRow struct {
+	Name, Mode, Daemon, Branch, Path string
+	Sync                             stateLabel
+}
+
+func printFleetStatusTable(fleetFile string) {
+	configs, err := readFleetList(fleetFile)
+	if err != nil {
+		fmt.Printf("  %s%s No fleet file found at %s%s\n", cAmber, iconWarn, fleetFile, cReset)
+		return
+	}
 	if len(configs) == 0 {
 		fmt.Printf("  %s%s No repositories enrolled in %s. Run: syncalibur fleet add <path>%s\n", cAmber, iconWarn, fleetFile, cReset)
 		return
 	}
 
-	results := make([]fleetRepoStatus, len(configs))
-	maxWorkers := runtime.NumCPU() * 2
-	if maxWorkers < 4 {
-		maxWorkers = 4
-	}
-	if maxWorkers > 12 {
-		maxWorkers = 12
-	}
-	if maxWorkers > len(configs) {
-		maxWorkers = len(configs)
-	}
-
-	type fleetTask struct {
-		idx int
-		cfg *fleetRepoConfig
-	}
-	taskCh := make(chan fleetTask, len(configs))
-	for i, cfg := range configs {
-		taskCh <- fleetTask{idx: i, cfg: cfg}
-	}
-	close(taskCh)
-
+	rows := make([]fleetRow, len(configs))
+	workers := make(chan struct{}, min(12, max(4, runtime.NumCPU()*2)))
 	var wg sync.WaitGroup
-	for w := 0; w < maxWorkers; w++ {
+	for i, cfg := range configs {
 		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for t := range taskCh {
-				results[t.idx] = inspectRepoStatus(t.cfg.Path, t.cfg.Mode)
-			}
-		}()
+		workers <- struct{}{}
+		go func(i int, cfg *fleetRepoConfig) {
+			defer func() { <-workers; wg.Done() }()
+			rows[i] = inspectFleetRepo(cfg)
+		}(i, cfg)
 	}
 	wg.Wait()
 
-	fmt.Printf("  %s╭───────────────────────────────────────────────────────────────────────────────────────────────────╮%s\n", cGold, cReset)
-	fmt.Printf("  %s│%s  %s%s%-95s%s  %s│%s\n", cGold, cReset, cGold, cBold, fmt.Sprintf("%s  S Y N C A L I B U R   F L E E T   S T A T U S   (%d REPOSITORIES)", iconDiamond, len(results)), cReset, cGold, cReset)
-	fmt.Printf("  %s╰───────────────────────────────────────────────────────────────────────────────────────────────────╯%s\n", cGold, cReset)
-	fmt.Printf("    %s%-18s %-15s %-13s %-11s %-20s %-20s%s\n", cBold, "REPOSITORY", "MODE", "DAEMON", "BRANCH", "SYNC STATE", "PATH", cReset)
-	fmt.Printf("    %s───────────────────────────────────────────────────────────────────────────────────────────────────%s\n", cSlate, cReset)
-
-	home, _ := os.UserHomeDir()
-	for _, r := range results {
-		shortPath := r.Path
-		if home != "" && strings.HasPrefix(shortPath, home) {
-			shortPath = "~" + strings.TrimPrefix(shortPath, home)
-		}
-		rawSync := iconCheck + " In Sync"
-		syncColor := cGreen
-		if r.Dirty > 0 || r.Unpushed > 0 {
-			rawSync = fmt.Sprintf("%s %d dirty, %d unpushed", iconDot, r.Dirty, r.Unpushed)
-			syncColor = cAmber
-		}
-		stateColor := cSlate
-		if strings.HasPrefix(r.State, iconDot) {
-			stateColor = cGreen
-		}
-		modeLabel := "⚡ autopilot"
-		modeColor := cCyan
-		if canonicalizeMode(r.Mode) == "manual" {
-			modeLabel = "⏸ manual"
+	line := strings.Repeat("─", 99)
+	fmt.Printf("  %s╭%s╮%s\n", cGold, line, cReset)
+	title := fmt.Sprintf("%s  S Y N C A L I B U R   F L E E T   S T A T U S   (%d REPOSITORIES)", iconDiamond, len(rows))
+	fmt.Printf("  %s│%s  %s%s%s%s  %s│%s\n", cGold, cReset, cGold, cBold, padCells(title, 95), cReset, cGold, cReset)
+	fmt.Printf("  %s╰%s╯%s\n", cGold, line, cReset)
+	fmt.Printf("    %s%s%s\n", cBold, fleetLine("REPOSITORY", "MODE", "DAEMON", "BRANCH", "SYNC STATE", "PATH"), cReset)
+	fmt.Printf("    %s%s%s\n", cSlate, line, cReset)
+	for _, r := range rows {
+		modeColor, daemonColor := cCyan, cSlate
+		if strings.HasSuffix(r.Mode, "manual") {
 			modeColor = cGold
 		}
-
-		cRepo := padRightVisible(cWhite+cBold+truncateStr(r.Name, 17)+cReset, 18)
-		cMode := padRightVisible(modeColor+modeLabel+cReset, 15)
-		cState := padRightVisible(stateColor+truncateStr(r.State, 12)+cReset, 13)
-		cBranch := padRightVisible(cCyan+truncateStr(r.Branch, 10)+cReset, 11)
-		cSync := padRightVisible(syncColor+truncateStr(rawSync, 19)+cReset, 20)
-		cPath := cSlate + shortPath + cReset
-
-		fmt.Printf("    %s %s %s %s %s %s\n", cRepo, cMode, cState, cBranch, cSync, cPath)
+		if strings.HasPrefix(r.Daemon, iconDot) {
+			daemonColor = cGreen
+		}
+		fmt.Printf("    %s\n", fleetLine(cWhite+cBold+r.Name+cReset, modeColor+r.Mode+cReset, daemonColor+r.Daemon+cReset,
+			cCyan+r.Branch+cReset, r.Sync.ansi()+r.Sync.Icon+" "+r.Sync.Text+cReset, cSlate+r.Path+cReset))
 	}
 	fmt.Println()
 }
 
-func inspectRepoStatus(repoPath, inlineMode string) fleetRepoStatus {
-	st := fleetRepoStatus{
-		Path:   repoPath,
-		Name:   filepath.Base(repoPath),
-		Mode:   resolveEffectiveRepoMode(repoPath, inlineMode),
-		Branch: "main",
-		State:  iconCircle + " Idle",
+func fleetLine(name, mode, daemon, branch, sync, path string) string {
+	return fitCells(name, 18) + " " + fitCells(mode, 12) + " " + fitCells(daemon, 13) + " " + fitCells(branch, 14) + " " + fitCells(sync, 22) + " " + path
+}
+
+func inspectFleetRepo(cfg *fleetRepoConfig) fleetRow {
+	row := fleetRow{Name: cleanText(filepath.Base(cfg.Path)), Mode: "-", Daemon: "-", Branch: "-", Path: cleanText(cfg.Path)}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if rest, ok := strings.CutPrefix(row.Path, home+string(filepath.Separator)); ok {
+			row.Path = "~/" + rest
+		}
+	}
+	if !fileExists(cfg.Path) {
+		row.Sync = stateLabel{Key: "MISSING", Icon: iconCross, Text: "missing", Color: "red"}
+		return row
+	}
+	st := readRepoState(cfg.Path, cfg.Mode)
+	if st.GitDir == "" {
+		row.Sync = stateLabel{Key: "MISSING", Icon: iconCross, Text: "not a git repo", Color: "red"}
+		return row
+	}
+	row.Mode = "⚡ autopilot"
+	if st.Mode == "manual" {
+		row.Mode = "⏸ manual"
+	}
+	row.Daemon = iconCircle + " off"
+	if st.Daemon {
+		row.Daemon = iconDot + " running"
+		if st.DaemonPID > 0 {
+			row.Daemon = fmt.Sprintf("%s PID %d", iconDot, st.DaemonPID)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
-
-	if bOut, err := exec.CommandContext(ctx, "git", "-C", repoPath, "symbolic-ref", "--quiet", "--short", "HEAD").Output(); err == nil {
-		st.Branch = strings.TrimSpace(string(bOut))
+	st.loadRefs(ctx)
+	row.Branch = st.Branch
+	if row.Branch == "" {
+		row.Branch = "(detached)"
 	}
-	gitDir := resolveGitDir(repoPath)
-	pidFile := filepath.Join(gitDir, "syncalibur.pid")
-	if pBytes, err := os.ReadFile(pidFile); err == nil {
-		pidStr := strings.TrimSpace(string(pBytes))
-		if pid, err := strconv.Atoi(pidStr); err == nil && processAlive(pid) {
-			st.State = fmt.Sprintf("%s PID %d", iconDot, pid)
+	tree, err := readWorkTree(ctx, st)
+	st.TimedOut = st.TimedOut || err != nil && ctx.Err() != nil
+	row.Sync = st.label()
+	// The daemon column already says that it is off; here the reader wants to know what is at stake
+	if row.Sync.Key == "OFF" {
+		st.Daemon = true
+		row.Sync = st.label()
+	}
+	switch row.Sync.Key {
+	case "IN_SYNC", "QUEUED", "MANUAL":
+		if tree.count() == 0 && st.Ahead > 0 {
+			row.Sync = stateLabel{Key: "QUEUED", Icon: iconDot, Text: fmt.Sprintf("%d unpushed", st.Ahead), Color: "yellow"}
+		} else if tree.count() > 0 {
+			row.Sync = stateLabel{Key: "DIRTY", Icon: iconDot, Text: fmt.Sprintf("%d dirty, %s unpushed", tree.count(), countText(st.Ahead)), Color: "yellow"}
+		} else if st.Ahead == 0 {
+			row.Sync = stateLabel{Key: "IN_SYNC", Icon: iconCheck, Text: "In Sync", Color: "green"}
 		}
 	}
-	if sOut, err := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", repoPath, "status", "--porcelain", "-uall").Output(); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(sOut)), "\n")
-		if len(lines) > 0 && lines[0] != "" {
-			st.Dirty = len(lines)
-		}
-	}
-	if uOut, err := exec.CommandContext(ctx, "git", "-C", repoPath, "rev-list", "--count", "@{u}..HEAD").Output(); err == nil {
-		if unp, err := strconv.Atoi(strings.TrimSpace(string(uOut))); err == nil {
-			st.Unpushed = unp
-		}
-	}
-	return st
+	return row
 }
 
-func processAlive(pid int) bool {
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
+// countText shows an unknown count as "?".
+func countText(n int) string {
+	if n < 0 {
+		return "?"
 	}
-	return p.Signal(syscall.Signal(0)) == nil
-}
-
-func truncateStr(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen-1] + "…"
-}
-
-// ==============================================================================
-// 7. Two-Pane Interactive Live TUI with Scrollable Logs (`syncalibur ui`)
-// ==============================================================================
-
-type RepoTelemetry struct {
-	TotalCommits  string
-	TodayCommits  string
-	UnpushedCount string
-	DirtySummary  string
-	LatestTag     string
-	CurrentBranch string
-	Sparkline     string
-	HeadSHA       string
-}
-
-var (
-	velocityCacheMu    sync.Mutex
-	lastCachedRepoRoot string
-	lastCachedHeadSHA  string
-	lastCachedVelocity CommitVelocity
-)
-
-func getCommitVelocityFast(repoRoot, headSHA string) CommitVelocity {
-	if headSHA != "" {
-		velocityCacheMu.Lock()
-		if repoRoot == lastCachedRepoRoot && headSHA == lastCachedHeadSHA && lastCachedVelocity.Sparkline != "" {
-			v := lastCachedVelocity
-			velocityCacheMu.Unlock()
-			return v
-		}
-		velocityCacheMu.Unlock()
-	}
-
-	v := getCommitVelocity(repoRoot)
-
-	if headSHA != "" {
-		velocityCacheMu.Lock()
-		lastCachedRepoRoot = repoRoot
-		lastCachedHeadSHA = headSHA
-		lastCachedVelocity = v
-		velocityCacheMu.Unlock()
-	}
-	return v
-}
-
-func getRepoTelemetry(repoRoot string) RepoTelemetry {
-	var t RepoTelemetry
-	t.TotalCommits = "0"
-	t.TodayCommits = "0"
-	t.UnpushedCount = "0"
-	t.DirtySummary = "clean"
-	t.LatestTag = "none"
-	t.CurrentBranch = "main"
-
-	if repoRoot == "" || repoRoot == "." {
-		fastRoot := findRepoRootFast(repoRoot)
-		if fastRoot != "" && fastRoot != "." && isGitRepoDir(fastRoot) {
-			repoRoot = fastRoot
-		} else if top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output(); err == nil {
-			if s := strings.TrimSpace(string(top)); s != "" {
-				repoRoot = s
-			}
-		}
-	}
-
-	// Current Branch & HEAD SHA
-	var headSHA string
-	if out, err := exec.Command("git", "-C", repoRoot, "rev-parse", "-q", "--verify", "HEAD").Output(); err == nil {
-		headSHA = strings.TrimSpace(string(out))
-		t.HeadSHA = headSHA
-	}
-
-	if out, err := exec.Command("git", "-C", repoRoot, "symbolic-ref", "--short", "HEAD").Output(); err == nil {
-		if b := strings.TrimSpace(string(out)); b != "" {
-			t.CurrentBranch = b
-		}
-	} else if headSHA != "" {
-		shortSHA := headSHA
-		if len(shortSHA) > 7 {
-			shortSHA = shortSHA[:7]
-		}
-		t.CurrentBranch = "detached:" + shortSHA
-	}
-
-	// Total Commits
-	if out, err := exec.Command("git", "-C", repoRoot, "rev-list", "--count", "HEAD").Output(); err == nil {
-		if c := strings.TrimSpace(string(out)); c != "" {
-			t.TotalCommits = c
-		}
-	}
-
-	// Today's Commits & Velocity via L1 cache
-	velo := getCommitVelocityFast(repoRoot, headSHA)
-	t.TodayCommits = strconv.Itoa(velo.Today)
-	t.Sparkline = velo.Sparkline
-
-	// Unpushed Commits
-	if out, err := exec.Command("git", "-C", repoRoot, "rev-list", "--count", "@{u}..HEAD").Output(); err == nil {
-		if u := strings.TrimSpace(string(out)); u != "" {
-			t.UnpushedCount = u
-		}
-	}
-
-	// Working Tree State (staged, unstaged, untracked)
-	if out, err := exec.Command("git", "--no-optional-locks", "-C", repoRoot, "status", "--porcelain").Output(); err == nil {
-		staged, unstaged, untracked := 0, 0, 0
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		for _, l := range lines {
-			if len(l) < 2 {
-				continue
-			}
-			x, y := l[0], l[1]
-			if x == '?' {
-				untracked++
-			} else {
-				if x != ' ' {
-					staged++
-				}
-				if y != ' ' {
-					unstaged++
-				}
-			}
-		}
-		if staged == 0 && unstaged == 0 && untracked == 0 {
-			t.DirtySummary = "clean"
-		} else {
-			var parts []string
-			if staged > 0 {
-				parts = append(parts, fmt.Sprintf("%d staged", staged))
-			}
-			if unstaged > 0 {
-				parts = append(parts, fmt.Sprintf("%d unstaged", unstaged))
-			}
-			if untracked > 0 {
-				parts = append(parts, fmt.Sprintf("%d untracked", untracked))
-			}
-			t.DirtySummary = strings.Join(parts, ", ")
-		}
-	}
-
-	// Latest Tag for this repo
-	if tag := getLatestSemVerTag(repoRoot); tag != "" {
-		t.LatestTag = tag
-	}
-
-	return t
-}
-
-func getDaemonStatus(gitDir string) (bool, int) {
-	pidBytes, err := os.ReadFile(filepath.Join(gitDir, "syncalibur.pid"))
-	if err == nil {
-		pidStr := strings.TrimSpace(string(pidBytes))
-		if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
-			if isProcessAlive(pid) {
-				return true, pid
-			}
-		}
-	}
-
-	out, err := exec.Command("systemctl", "--user", "is-active", "syncalibur.service").Output()
-	if err == nil && strings.TrimSpace(string(out)) == "active" {
-		pidOut, err := exec.Command("systemctl", "--user", "show", "--property", "MainPID", "--value", "syncalibur.service").Output()
-		if err == nil {
-			pid, _ := strconv.Atoi(strings.TrimSpace(string(pidOut)))
-			return true, pid
-		}
-		return true, 0
-	}
-	return false, 0
-}
-
-func loadLogLines(logPath string, maxLines int) []string {
-	f, err := os.Open(logPath)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return nil
-	}
-	size := fi.Size()
-	if size == 0 {
-		return nil
-	}
-
-	const maxTailBytes = 256 * 1024
-	offset := int64(0)
-	if size > maxTailBytes {
-		offset = size - maxTailBytes
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			return nil
-		}
-	}
-
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil
-	}
-	if offset > 0 {
-		// Discard potentially truncated first line if we seeked mid-file
-		if idx := bytes.IndexByte(data, '\n'); idx >= 0 && idx < len(data)-1 {
-			data = data[idx+1:]
-		}
-	}
-
-	lines := strings.Split(string(data), "\n")
-	var clean []string
-	for _, l := range lines {
-		l = strings.TrimRight(l, "\r")
-		if strings.TrimSpace(l) != "" {
-			clean = append(clean, l)
-		}
-	}
-	if len(clean) > maxLines {
-		clean = clean[len(clean)-maxLines:]
-	}
-	return clean
-}
-
-var emojiToLucideReplacer = strings.NewReplacer(
-	"🎉", "✓",
-	"🚀", "●",
-	"🛑", "○",
-	"⏸️", "▲",
-	"⏸", "▲",
-	"🔄", "⇄",
-	"🔀", "⇄",
-	"📤", "↗",
-	"📥", "↙",
-	"📝", "✦",
-	"✨", "✦",
-	"⚡", "✦",
-	"🔍", "◇",
-	"🎯", "◆",
-	"👤", "◆",
-	"⏱️", "◆",
-	"⏱", "◆",
-	"📋", "•",
-	"🖥️", "•",
-	"🖥", "•",
-	"⚠️", "▲",
-	"❌", "✕",
-	"✅", "✓",
-	"🚫", "▲",
-	"🔁", "↻",
-	"🛡️", "⛨",
-	"🛡", "⛨",
-	"⚙️", "✦",
-	"⚙", "✦",
-	"⚔️", "✦",
-	"⚔", "✦",
-	"ℹ️", "ℹ",
-	"ℹ", "ℹ",
-	"✔", "✓",
-	"✖", "✕",
-	"📡", "✦",
-	"⏳", "▲",
-	"★", "✓",
-	"\ufe0f", "",
-)
-
-func renderLineANSI(s string, maxCols int, horizOffset int) string {
-	if maxCols < 10 {
-		maxCols = 10
-	}
-	isBoxRow := strings.HasPrefix(s, "│")
-	limit := maxCols
-	if isBoxRow {
-		limit = maxCols - 2
-	}
-
-	var out strings.Builder
-	runes := []rune(s)
-	n := len(runes)
-
-	visCol := 0
-	printedCols := 0
-	hasMore := false
-
-	inEscape := false
-	var escBuf []rune
-
-	for i := 0; i < n; i++ {
-		r := runes[i]
-		if r == '\033' {
-			inEscape = true
-			escBuf = append(escBuf, r)
-			continue
-		}
-		if inEscape {
-			escBuf = append(escBuf, r)
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '~' {
-				inEscape = false
-				out.WriteString(string(escBuf))
-				escBuf = escBuf[:0]
-			}
-			continue
-		}
-
-		charWidth := 1
-		if r == '\t' {
-			charWidth = 4
-		}
-
-		if visCol >= horizOffset {
-			if printedCols+charWidth <= limit {
-				out.WriteRune(r)
-				printedCols += charWidth
-			} else {
-				hasMore = true
-				break
-			}
-		}
-		visCol += charWidth
-	}
-
-	if hasMore {
-		out.WriteString(cGold + "…" + cReset)
-		printedCols++
-	}
-	if isBoxRow {
-		pad := maxCols - 1 - printedCols
-		if pad > 0 {
-			out.WriteString(strings.Repeat(" ", pad))
-		}
-		out.WriteString(cGold + "│" + cReset)
-	}
-	out.WriteString(cReset + "\033[K")
-	return out.String()
-}
-
-func formatLogLineForTUI(raw string, maxCols int, horizOffset int) string {
-	raw = emojiToLucideReplacer.Replace(raw)
-
-	var icon, color string
-	if strings.Contains(raw, "[SYNTAX HOLD]") {
-		color = cAmber
-		icon = iconWarn
-	} else if strings.Contains(raw, "[SECRET SHIELD]") {
-		color = cRed
-		icon = iconShield
-	} else if strings.Contains(raw, "Push succeeded") || strings.Contains(raw, "Committed") || strings.Contains(raw, "✓") {
-		color = cGreen
-		icon = iconCheck
-	} else if strings.Contains(raw, "Pushing") || strings.Contains(raw, "↗") {
-		color = cGold
-		icon = iconArrowUp
-	} else if strings.Contains(raw, "failed") || strings.Contains(raw, "error") || strings.Contains(raw, "✕") {
-		color = cRed
-		icon = iconCross
-	} else {
-		color = cSlate
-		icon = iconChevron
-	}
-
-	formatted := fmt.Sprintf("%s%s %s%s", color, icon, raw, cReset)
-	return renderLineANSI(formatted, maxCols, horizOffset)
-}
-
-func findConfigFile(scriptPath, repoRoot string) string {
-	if cfg := os.Getenv("SYNCALIBUR_CONFIG_FILE"); cfg != "" {
-		if _, err := os.Stat(cfg); err == nil {
-			return cfg
-		}
-	}
-	candidates := []string{
-		filepath.Join(filepath.Dir(scriptPath), "syncalibur.env"),
-		filepath.Join(repoRoot, "syncalibur.env"),
-	}
-	if exePath, err := os.Executable(); err == nil {
-		if realExe, err := filepath.EvalSymlinks(exePath); err == nil {
-			candidates = append(candidates, filepath.Join(filepath.Dir(filepath.Dir(realExe)), "syncalibur.env"))
-		}
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			return c
-		}
-	}
-	return ""
-}
-
-func getActiveMode(scriptPath, repoRoot string) string {
-	return resolveEffectiveRepoMode(repoRoot, "")
-}
-
-func getModeBadge(mode string) string {
-	if canonicalizeMode(mode) == "manual" {
-		return cGold + cBold + "⏸ Manual" + cReset
-	}
-	return cCyan + cBold + "⚡ Autopilot" + cReset
-}
-
-func cycleActiveMode(scriptPath, repoRoot string) string {
-	current := canonicalizeMode(getActiveMode(scriptPath, repoRoot))
-	next := "autopilot"
-	if current == "autopilot" {
-		next = "manual"
-	} else {
-		next = "autopilot"
-	}
-
-	targetCfg := filepath.Join(repoRoot, ".syncalibur")
-	if !isGitRepoDir(repoRoot) {
-		targetCfg = findConfigFile(scriptPath, repoRoot)
-	}
-
-	if targetCfg != "" {
-		data, err := os.ReadFile(targetCfg)
-		if err == nil {
-			lines := strings.Split(string(data), "\n")
-			found := false
-			for i, line := range lines {
-				trimmed := strings.TrimSpace(line)
-				if strings.HasPrefix(trimmed, "MODE=") {
-					lines[i] = fmt.Sprintf(`MODE="%s"`, next)
-					found = true
-					break
-				} else if strings.HasPrefix(trimmed, "SYNCALIBUR_MODE=") {
-					lines[i] = fmt.Sprintf(`SYNCALIBUR_MODE="%s"`, next)
-					found = true
-					break
-				}
-			}
-			if !found {
-				lines = append(lines, fmt.Sprintf(`MODE="%s"`, next))
-			}
-			_ = os.WriteFile(targetCfg, []byte(strings.Join(lines, "\n")), 0644)
-		} else {
-			_ = os.WriteFile(targetCfg, []byte(fmt.Sprintf("# Syncalibur local configuration\nMODE=\"%s\"\n", next)), 0644)
-		}
-	}
-
-	if scriptPath != "" {
-		_ = exec.Command("bash", scriptPath, "mode", next).Run()
-	}
-	_ = os.Setenv("SYNCALIBUR_MODE", next)
-	return next
-}
-
-func boostAnsiColors(line string, factor float64, addR, addG, addB int) string {
-	if factor == 1.0 && addR == 0 && addG == 0 && addB == 0 {
-		return line
-	}
-	var sb strings.Builder
-	sb.Grow(len(line) + 64)
-	i := 0
-	n := len(line)
-	for i < n {
-		if i+7 < n && line[i] == '\033' && line[i+1] == '[' && (strings.HasPrefix(line[i+2:], "38;2;") || strings.HasPrefix(line[i+2:], "48;2;")) {
-			isFg := line[i+2] == '3'
-			prefix := "\033[38;2;"
-			if !isFg {
-				prefix = "\033[48;2;"
-			}
-			idx := i + 7
-			mIdx := strings.IndexByte(line[idx:], 'm')
-			if mIdx != -1 {
-				parts := strings.Split(line[idx:idx+mIdx], ";")
-				if len(parts) == 3 {
-					r, _ := strconv.Atoi(parts[0])
-					g, _ := strconv.Atoi(parts[1])
-					b, _ := strconv.Atoi(parts[2])
-
-					if r > 0 || g > 0 || b > 0 {
-						nr := int(float64(r)*factor) + addR
-						ng := int(float64(g)*factor) + addG
-						nb := int(float64(b)*factor) + addB
-						if nr > 255 {
-							nr = 255
-						}
-						if ng > 255 {
-							ng = 255
-						}
-						if nb > 255 {
-							nb = 255
-						}
-						if nr < 0 {
-							nr = 0
-						}
-						if ng < 0 {
-							ng = 0
-						}
-						if nb < 0 {
-							nb = 0
-						}
-						sb.WriteString(prefix)
-						sb.WriteString(strconv.Itoa(nr))
-						sb.WriteByte(';')
-						sb.WriteString(strconv.Itoa(ng))
-						sb.WriteByte(';')
-						sb.WriteString(strconv.Itoa(nb))
-						sb.WriteByte('m')
-						i = idx + mIdx + 1
-						continue
-					}
-				}
-			}
-		}
-		sb.WriteByte(line[i])
-		i++
-	}
-	return sb.String()
-}
-
-func injectMarginEmbers(line string, r, frame int) string {
-	const resetSpace = "\x1b[0m "
-	leadCount := 0
-	idx := 0
-	for strings.HasPrefix(line[idx:], resetSpace) {
-		leadCount++
-		idx += len(resetSpace)
-	}
-	if leadCount > 3 {
-		slot := (r*3 + frame/2) % leadCount
-		if (frame+r*7)%5 == 0 && slot > 0 && slot < leadCount {
-			sparkles := []string{
-				"\x1b[38;2;90;225;255m✦\x1b[0m",
-				"\x1b[38;2;255;215;0m✧\x1b[0m",
-				"\x1b[38;2;167;243;208m·\x1b[0m",
-				"\x1b[38;2;255;255;255m°\x1b[0m",
-				"\x1b[38;2;251;191;36m⋆\x1b[0m",
-			}
-			char := sparkles[(frame+r)%len(sparkles)]
-			before := strings.Repeat(resetSpace, slot)
-			after := strings.Repeat(resetSpace, leadCount-slot-1)
-			line = before + char + after + line[idx:]
-		}
-	}
-
-	const trailSpace = " \x1b[0m"
-	trailCount := 0
-	endIdx := len(line)
-	for endIdx >= len(trailSpace) && strings.HasSuffix(line[:endIdx], trailSpace) {
-		trailCount++
-		endIdx -= len(trailSpace)
-	}
-	if trailCount > 3 {
-		slot := (r*2 + frame/3) % trailCount
-		if (frame+r*5)%6 == 0 && slot > 0 && slot < trailCount {
-			sparkles := []string{
-				"\x1b[38;2;255;215;0m✦\x1b[0m",
-				"\x1b[38;2;90;225;255m✧\x1b[0m",
-				"\x1b[38;2;255;255;255m·\x1b[0m",
-				"\x1b[38;2;147;197;253m⋆\x1b[0m",
-			}
-			char := sparkles[(frame+r*2)%len(sparkles)]
-			before := strings.Repeat(trailSpace, slot)
-			after := strings.Repeat(trailSpace, trailCount-slot-1)
-			line = line[:endIdx] + before + char + after
-		}
-	}
-	return line
-}
-
-func applyAnimatedLogo(baseLines []string, frame int) []string {
-	res := make([]string, len(baseLines))
-	gleamRow := frame % 28
-	for r, l := range baseLines {
-		withEmbers := injectMarginEmbers(l, r, frame)
-		var factor float64 = 1.0
-		var addR, addG, addB int
-		if gleamRow < 21 {
-			if r == gleamRow {
-				factor = 1.55
-				addR, addG, addB = 55, 70, 95
-			} else if r == gleamRow-1 || r == gleamRow+1 {
-				factor = 1.25
-				addR, addG, addB = 25, 30, 45
-			}
-		} else {
-			pulse := (frame % 4)
-			switch pulse {
-			case 0:
-				factor = 1.05
-				addR, addG, addB = 8, 12, 18
-			case 1:
-				factor = 1.12
-				addR, addG, addB = 15, 22, 30
-			case 2:
-				factor = 1.08
-				addR, addG, addB = 10, 16, 22
-			default:
-				factor = 1.0
-			}
-		}
-		res[r] = boostAnsiColors(withEmbers, factor, addR, addG, addB)
-	}
-	return res
-}
-
-func getEkgWave(frame int, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	runes := []rune("───────/\\_───/\\/\\──────────────/\\_───/\\/\\───────")
-	cycle := 24
-	offset := (frame * 2) % cycle
-	var result []rune
-	for len(result) < width {
-		needed := width - len(result)
-		avail := len(runes) - offset
-		if needed <= avail {
-			result = append(result, runes[offset:offset+needed]...)
-			break
-		}
-		result = append(result, runes[offset:]...)
-		offset = 0
-	}
-	return string(result)
-}
-
-func getAnimatedModeBadge(mode string, frame int) string {
-	if canonicalizeMode(mode) == "manual" {
-		return fmt.Sprintf("%s%s⏸ Manual%s", cGold, cBold, cReset)
-	}
-	return fmt.Sprintf("%s%s⚡ Autopilot%s", cCyan, cBold, cReset)
-}
-
-func getPushStateBadge(gitDir string, unpushed int) string {
-	stateFile := filepath.Join(gitDir, "syncalibur.push_state")
-	lastPushFile := filepath.Join(gitDir, "syncalibur.last_push")
-
-	if data, err := os.ReadFile(stateFile); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-		if len(lines) > 0 && lines[0] != "" {
-			parts := strings.Split(lines[0], "|")
-			state := parts[0]
-			switch state {
-			case "BLOCKED_SHIELD":
-				return fmt.Sprintf("%s%s BLOCKED (Shield)%s", cRed, iconShield, cReset)
-			case "BLOCKED_SYNTAX":
-				return fmt.Sprintf("%s%s BLOCKED (Syntax)%s", cAmber, iconWarn, cReset)
-			case "PUSHING":
-				return fmt.Sprintf("%s%s PUSHING...%s", cCyan, iconSync, cReset)
-			case "FAILED":
-				return fmt.Sprintf("%s%s PUSH FAILED%s", cRed, iconCross, cReset)
-			}
-		}
-	}
-
-	if unpushed > 0 {
-		return fmt.Sprintf("%s%s QUEUED (%d unpushed)%s", cAmber, iconDot, unpushed, cReset)
-	}
-
-	if data, err := os.ReadFile(lastPushFile); err == nil {
-		parts := strings.Split(strings.TrimSpace(string(data)), "|")
-		if len(parts) >= 2 {
-			return fmt.Sprintf("%s%s IN SYNC%s %s(%s)%s", cGreen, iconCheck, cReset, cSlate, parts[1], cReset)
-		}
-	}
-
-	return fmt.Sprintf("%s%s IN SYNC (0 unpushed)%s", cGreen, iconCheck, cReset)
-}
-
-func runInteractiveTUI(scriptPath, repoRoot string) {
-	sttyOrigCmd := exec.Command("stty", "-g")
-	sttyOrigCmd.Stdin = os.Stdin
-	sttyOrigOut, _ := sttyOrigCmd.Output()
-	sttyOrig := strings.TrimSpace(string(sttyOrigOut))
-
-	rawCmd := exec.Command("stty", "-icanon", "-echo", "min", "1", "time", "0")
-	rawCmd.Stdin = os.Stdin
-	_ = rawCmd.Run()
-
-	cleanup := func() {
-		if sttyOrig != "" {
-			c := exec.Command("stty", sttyOrig)
-			c.Stdin = os.Stdin
-			_ = c.Run()
-		} else {
-			c := exec.Command("stty", "sane")
-			c.Stdin = os.Stdin
-			_ = c.Run()
-		}
-		fmt.Print("\033[?1049l\033[?25h")
-	}
-	defer cleanup()
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		cleanup()
-		os.Exit(0)
-	}()
-
-	winchCh := make(chan os.Signal, 1)
-	notifyResize(winchCh)
-
-	fmt.Print("\033[?1049h\033[?25l")
-
-
-	keyCh := make(chan []byte, 32)
-	go func() {
-		buf := make([]byte, 16)
-		for {
-			n, err := os.Stdin.Read(buf)
-			if err == nil && n > 0 {
-				cpy := make([]byte, n)
-				copy(cpy, buf[:n])
-				keyCh <- cpy
-			} else if err != nil {
-				return
-			}
-		}
-	}()
-
-	var flashMsg string
-	var flashUntil time.Time
-	gitDir := resolveGitDir(repoRoot)
-	logFile := filepath.Join(gitDir, "syncalibur.log")
-	candidatePaths := []string{
-		filepath.Join(filepath.Dir(scriptPath), "assets", "syncalibur-logo.ansi"),
-		filepath.Join(repoRoot, "assets", "syncalibur-logo.ansi"),
-		"/home/ysf/Syncalibur/assets/syncalibur-logo.ansi",
-	}
-	if exePath, err := os.Executable(); err == nil {
-		if realExe, err := filepath.EvalSymlinks(exePath); err == nil {
-			candidatePaths = append(candidatePaths, filepath.Join(filepath.Dir(filepath.Dir(realExe)), "assets", "syncalibur-logo.ansi"))
-		}
-	}
-	var logoLines []string
-	for _, p := range candidatePaths {
-		if _, err := os.Stat(p); err == nil {
-			lines := loadLogoLines(p)
-			if len(lines) == 21 {
-				logoLines = lines
-				break
-			}
-		}
-	}
-	if len(logoLines) != 21 {
-		logoLines = defaultEmbeddedLogoLines
-	}
-	showLogo := true
-
-	scrollOffset := 0
-	horizOffset := 0
-	followMode := true
-
-	animFrame := 0
-	lastGitQuery := time.Time{}
-	var cachedOnline bool
-	var cachedDaemonPid int
-	cachedBranch := "main"
-	cachedTotalCommits := "0"
-	cachedUnpushed := "0"
-	cachedToday := "0"
-	cachedDirtyState := "clean"
-	cachedRepoTag := "none"
-	cachedSpark := "───────"
-	cachedOfflineQueued := ""
-	isPaused := false
-	isShieldDisabled := false
-	cachedActiveMode := "autopilot"
-	engineVer := getEngineVersion(scriptPath)
-	showHelpModal := false
-	isSearching := false
-	searchQuery := ""
-	searchBuffer := ""
-
-	renderFrame := func() {
-		termRows, termCols := getTerminalSize()
-		if termCols < 60 {
-			termCols = 60
-		}
-		if termRows < 14 {
-			termRows = 14
-		}
-
-		if showHelpModal {
-			modalLines := []string{
-				"╭───────────────── SYNEXCALIBUR COCKPIT KEY SHORTCUTS ─────────────────╮",
-				"│                                                                      │",
-				"│  [q] / [Esc]   Quit interactive cockpit                              │",
-				"│  [p]           Pause / Resume background auto-sync                   │",
-				"│  [/]           Filter / Live search log viewport (Esc to clear)      │",
-				"│  [s]           Trigger immediate sync cycle (quicksave & push)       │",
-				"│  [b]           Trigger safe bidirectional pull & rebase              │",
-				"│  [c]           Run preflight check (AST syntax & Secret Shield)      │",
-				"│  [x]           Toggle Secret Shield (test mode vs full armor)        │",
-				"│  [m]           Cycle operating mode (autopilot, developer, devops)   │",
-				"│  [z]           Time Machine Undo (soft-reset 1 commit safely)        │",
-				"│  [y]           Time Machine Redo (re-apply from LIFO redo stack)     │",
-				"│  [t] / [e]     Toggle TrueColor emblem logo / Compact view           │",
-				"│  [f]           Toggle log auto-tail (follow latest writes)           │",
-				"│  [d]           Run 12-point system diagnostic doctor                 │",
-				"│  [↑/↓] [k/j]   Scroll log viewport up / down                         │",
-				"│  [←/→] [h/l]   Pan log viewport horizontally                         │",
-				"│  [0]           Reset horizontal pan to 0                             │",
-				"│  [?]           Close this shortcut help dialog                       │",
-				"│                                                                      │",
-				"│                Press [?] or [Esc] to close this window               │",
-				"╰──────────────────────────────────────────────────────────────────────╯",
-			}
-			var modalFrame strings.Builder
-			modalFrame.WriteString("\033[H\033[2J")
-			topPad := (termRows - len(modalLines)) / 2
-			if topPad < 1 {
-				topPad = 1
-			}
-			for p := 0; p < topPad; p++ {
-				modalFrame.WriteString("\n")
-			}
-			modalWidth := 72
-			leftPad := (termCols - modalWidth) / 2
-			if leftPad < 2 {
-				leftPad = 2
-			}
-			padStr := strings.Repeat(" ", leftPad)
-			for _, ml := range modalLines {
-				modalFrame.WriteString(padStr + cGold + ml + cReset + "\n")
-			}
-			fmt.Print(modalFrame.String())
-			return
-		}
-
-		if time.Since(lastGitQuery) >= 1000*time.Millisecond {
-			cachedOnline, cachedDaemonPid = getDaemonStatus(gitDir)
-
-			telemetry := getRepoTelemetry(repoRoot)
-			cachedBranch = telemetry.CurrentBranch
-			cachedTotalCommits = telemetry.TotalCommits
-			cachedToday = telemetry.TodayCommits
-			cachedUnpushed = telemetry.UnpushedCount
-			cachedDirtyState = telemetry.DirtySummary
-			cachedRepoTag = telemetry.LatestTag
-
-			if _, err := os.Stat(filepath.Join(gitDir, "syncalibur.offline")); err == nil {
-				cachedOfflineQueued = cachedUnpushed
-			} else {
-				cachedOfflineQueued = ""
-			}
-
-			_, pauseErr := os.Stat(filepath.Join(gitDir, "syncalibur.pause"))
-			isPaused = (pauseErr == nil)
-			isShieldDisabled = areShieldsDisabled(repoRoot)
-
-			cachedSpark = telemetry.Sparkline
-
-			cachedActiveMode = getActiveMode(scriptPath, repoRoot)
-			lastGitQuery = time.Now()
-		}
-
-		beacons := []string{"●", "◉"}
-		beacon := beacons[animFrame%len(beacons)]
-
-		var onlineStr string
-		if !cachedOnline {
-			onlineStr = cRed + "○ OFFLINE" + cReset
-		} else if cachedDaemonPid > 0 {
-			onlineStr = fmt.Sprintf("%s%s ONLINE%s %s(PID %d)%s", cGreen, beacon, cReset, cSlate, cachedDaemonPid, cReset)
-		} else {
-			onlineStr = fmt.Sprintf("%s%s ONLINE%s", cGreen, beacon, cReset)
-		}
-		if cachedOfflineQueued != "" {
-			onlineStr += fmt.Sprintf(" • %s🌐 OFFLINE (%s queued)%s", cAmber, cachedOfflineQueued, cReset)
-		}
-
-		pauseState := cGreen + iconPlay + " ACTIVE" + cReset
-		if isPaused {
-			pauseState = cAmber + cBold + iconPause + " PAUSED" + cReset
-		}
-
-		modeBadge := getModeBadge(cachedActiveMode)
-
-		unpushedDisplay := fmt.Sprintf("%s%s%s", cAmber, cachedUnpushed, cReset)
-		nowStr := time.Now().Format("15:04:05")
-
-		boxWidth := termCols - 6
-		if boxWidth > 96 {
-			boxWidth = 96
-		}
-		if boxWidth < 50 {
-			boxWidth = 50
-		}
-
-		var frame strings.Builder
-		frame.WriteString("\033[H")
-
-		useSideBySide := showLogo && termCols >= 96 && termRows >= 28
-
-		if useSideBySide {
-			// Side-by-side Emblem Cockpit (21 rows)
-			rightBoxWidth := termCols - 50
-			if rightBoxWidth > 76 {
-				rightBoxWidth = 76
-			}
-			if rightBoxWidth < 46 {
-				rightBoxWidth = 46
-			}
-
-			repoBase := filepath.Base(repoRoot)
-			if repoBase == "" || repoBase == "." {
-				repoBase = "Syncalibur"
-			}
-
-			rightLines := make([]string, 21)
-			rightLines[0] = fmt.Sprintf("╭%s╮", strings.Repeat("─", rightBoxWidth-2))
-			rightLines[1] = fmt.Sprintf("│  %s%s%s SYNCALIBUR COCKPIT %s[%s]%s", cCyan, cBold, iconDiamond, cGold, engineVer, cReset)
-			rightLines[2] = fmt.Sprintf("│  Status    : %s", onlineStr)
-			rightLines[3] = fmt.Sprintf("│  Mode      : %s  •  Loop: %s", modeBadge, pauseState)
-			rightLines[4] = fmt.Sprintf("├%s┤", strings.Repeat("─", rightBoxWidth-2))
-			rightLines[5] = fmt.Sprintf("│  %s◈ Watching%s : %s", cGold, cReset, repoRoot)
-			rightLines[6] = fmt.Sprintf("│  %s◈ Branch%s   : %s%s%s (%s)  •  Unpushed: %s", cGold, cReset, cBold, cachedBranch, cReset, cachedDirtyState, unpushedDisplay)
-			rightLines[7] = fmt.Sprintf("│  %s◈ Commits%s  : %s%s total%s  •  %s%s today%s  •  %s%s%s", cGold, cReset, cGreen, cachedTotalCommits, cReset, cGreen, cachedToday, cReset, cSlate, nowStr, cReset)
-			rightLines[8] = fmt.Sprintf("├%s┤", strings.Repeat("─", rightBoxWidth-2))
-			unpushedCount, _ := strconv.Atoi(cachedUnpushed)
-			pushBadge := getPushStateBadge(gitDir, unpushedCount)
-
-			if isShieldDisabled {
-				rightLines[9] = fmt.Sprintf("│  %s◈ Shields%s  : %s%s Syntax Pre-flight %s[BYPASS]%s", cAmber, cReset, cAmber, iconAlert, cAmber, cReset)
-				rightLines[10] = fmt.Sprintf("│              %s%s Shannon Secret Guard %s[OFF: Test Mode]%s", cAmber, iconAlert, cAmber, cReset)
-				rightLines[11] = fmt.Sprintf("│  %s◈ Push State%s: %s", cGold, cReset, pushBadge)
-			} else {
-				rightLines[9] = fmt.Sprintf("│  %s◈ Shields%s  : %s%s Syntax Pre-flight (AST)%s", cGold, cReset, cGreen, iconCheck, cReset)
-				rightLines[10] = fmt.Sprintf("│              %s%s Shannon Entropy Guard%s", cGreen, iconCheck, cReset)
-				rightLines[11] = fmt.Sprintf("│  %s◈ Push State%s: %s", cGold, cReset, pushBadge)
-			}
-			rightLines[12] = fmt.Sprintf("│  %s◈ Velocity%s : %s", cGold, cReset, cachedSpark)
-			rightLines[13] = fmt.Sprintf("├%s┤", strings.Repeat("─", rightBoxWidth-2))
-			rightLines[14] = fmt.Sprintf("│  %s◈ Engine%s   : %s%s%s (%s)", cGold, cReset, cGreen, engineVer, cReset, SyncaliburMilestone)
-			rightLines[15] = fmt.Sprintf("│  %s◈ Target%s   : %s%s%s  •  Tag: %s%s%s", cGold, cReset, cCyan, repoBase, cReset, cGold, cachedRepoTag, cReset)
-			rightLines[16] = fmt.Sprintf("├%s┤", strings.Repeat("─", rightBoxWidth-2))
-			if time.Now().Before(flashUntil) && flashMsg != "" {
-				rightLines[17] = fmt.Sprintf("│  %s", flashMsg)
-				rightLines[18] = fmt.Sprintf("│  %s", cSlate+"Press any hotkey to interact..."+cReset)
-				rightLines[19] = fmt.Sprintf("│")
-			} else {
-				rightLines[17] = fmt.Sprintf("│  %sHotkeys:%s %s[q]%s Quit  %s[p]%s Pause  %s[x]%s Shield  %s[z]%s Undo  %s[y]%s Redo", cBold, cReset, cRed, cReset, cGold, cReset, cAmber, cReset, cGreen, cReset, cGold, cReset)
-				rightLines[18] = fmt.Sprintf("│           %s[s]%s Sync  %s[b]%s Pull  %s[c]%s Check  %s[t]%s Logo  %s[?]%s Help", cGold, cReset, cCyan, cReset, cGold, cReset, cCyan, cReset, cGreen, cReset)
-				rightLines[19] = fmt.Sprintf("│           %s[↑/↓]%s Scroll  %s[←/→]%s Pan  %s[f]%s Tail  %s[d]%s Doctor", cCyan, cReset, cCyan, cReset, cGreen, cReset, cGold, cReset)
-			}
-			rightLines[20] = fmt.Sprintf("╰%s╯", strings.Repeat("─", rightBoxWidth-2))
-
-			for r := 0; r < 21; r++ {
-				lPart := ""
-				if r < len(logoLines) {
-					lPart = logoLines[r]
-				} else {
-					lPart = strings.Repeat(" ", 44)
-				}
-				fmt.Fprintf(&frame, "  %s  %s%s\n", lPart, cGold, renderLineANSI(rightLines[r], rightBoxWidth, 0))
-			}
-		} else {
-			// Compact Header (Strictly 7 lines)
-			fmt.Fprintf(&frame, "  %s╭%s╮%s\033[K\n", cGold, strings.Repeat("─", boxWidth), cReset)
-
-			line1 := fmt.Sprintf("│  %s%s%s SYNCALIBUR COCKPIT %s[%s]%s  •  %s  •  Mode: %s  •  Loop: %s",
-				cCyan, cBold, iconDiamond, cGold, engineVer, cReset, onlineStr, modeBadge, pauseState)
-			fmt.Fprintf(&frame, "  %s%s\n", cGold, renderLineANSI(line1, boxWidth, 0))
-
-			line2 := fmt.Sprintf("│  %s◈ Watching :%s %s%s [%s • %s]%s  •  %sCommits :%s %s%s total (%s today)%s  •  %sUnpushed :%s %s",
-				cGold, cReset, cBold, repoRoot, cachedBranch, cachedDirtyState, cReset, cGold, cReset, cGreen, cachedTotalCommits, cachedToday, cReset, cGold, cReset, unpushedDisplay)
-			fmt.Fprintf(&frame, "  %s%s\n", cGold, renderLineANSI(line2, boxWidth, 0))
-
-			shieldBadge := fmt.Sprintf("%s%s Syntax%s • %s%s Secrets%s", cGreen, iconCheck, cReset, cGreen, iconCheck, cReset)
-			if isShieldDisabled {
-				shieldBadge = fmt.Sprintf("%s%s SHIELDS OFF (Test Mode)%s", cAmber, iconAlert, cReset)
-			}
-			unpushedCount, _ := strconv.Atoi(cachedUnpushed)
-			pushBadge := getPushStateBadge(gitDir, unpushedCount)
-			line3 := fmt.Sprintf("│  %s◈ Shields  :%s %s  •  %sPush :%s %s  •  %sVelocity :%s %s",
-				cGold, cReset, shieldBadge, cGold, cReset, pushBadge, cGold, cReset, cachedSpark)
-			fmt.Fprintf(&frame, "  %s%s\n", cGold, renderLineANSI(line3, boxWidth, 0))
-
-			fmt.Fprintf(&frame, "  %s├%s┤%s\033[K\n", cGold, strings.Repeat("─", boxWidth), cReset)
-
-			if time.Now().Before(flashUntil) && flashMsg != "" {
-				lineFlash := fmt.Sprintf("│  %s", flashMsg)
-				fmt.Fprintf(&frame, "  %s%s\n", cGold, renderLineANSI(lineFlash, boxWidth, 0))
-			} else {
-				lineKeys := fmt.Sprintf("│  %sHotkeys:%s %s[q]%s Quit  %s[p]%s Pause  %s[x]%s Shield  %s[z]%s Undo  %s[y]%s Redo  %s[s]%s Sync  %s[b]%s Pull  %s[?]%s Help",
-					cBold, cReset, cRed, cReset, cGold, cReset, cAmber, cReset, cGreen, cReset, cGold, cReset, cGold, cReset, cCyan, cReset, cGreen, cReset)
-				fmt.Fprintf(&frame, "  %s%s\n", cGold, renderLineANSI(lineKeys, boxWidth, 0))
-			}
-			fmt.Fprintf(&frame, "  %s╰%s╯%s\033[K\n", cGold, strings.Repeat("─", boxWidth), cReset)
-		}
-
-		// 2. Log Viewport Section
-		allLogs := loadLogLines(logFile, 1000)
-		displayedLogs := allLogs
-		if searchQuery != "" {
-			displayedLogs = nil
-			lowerQ := strings.ToLower(searchQuery)
-			for _, l := range allLogs {
-				if strings.Contains(strings.ToLower(l), lowerQ) {
-					displayedLogs = append(displayedLogs, l)
-				}
-			}
-		}
-		totalLogs := len(displayedLogs)
-
-		followBadge := fmt.Sprintf("%s%s TAIL: ON%s", cGreen, iconCheck, cReset)
-		if !followMode {
-			followBadge = fmt.Sprintf("%s%s SCROLLED ↑ %d (press [f] to tail)%s", cAmber, iconWarn, scrollOffset, cReset)
-		}
-		panBadge := ""
-		if horizOffset > 0 {
-			panBadge = fmt.Sprintf("  %sPan: → +%d cols (press [0] to reset)%s", cCyan, horizOffset, cReset)
-		}
-		filterBadge := ""
-		if searchQuery != "" {
-			filterBadge = fmt.Sprintf("  %s[Filter: '%s' • Esc to clear]%s", cGold, searchQuery, cReset)
-		} else if isSearching {
-			filterBadge = fmt.Sprintf("  %s[Search: %s_]%s", cAmber, searchBuffer, cReset)
-		}
-
-		fmt.Fprintf(&frame, "  %s%s%s LIVE LOG VIEWPORT%s  %s(%d lines • %s%s%s)%s\033[K\n",
-			cBold, cCyan, iconChevron, cReset, cSlate, totalLogs, followBadge, panBadge, filterBadge, cReset)
-		fmt.Fprintf(&frame, "  %s%s%s\033[K\n", cSlate, strings.Repeat("─", boxWidth), cReset)
-
-		headerRows := 9
-		if useSideBySide {
-			headerRows = 23
-		}
-		footerRows := 1
-		logRows := termRows - headerRows - footerRows
-		if logRows < 3 {
-			logRows = 3
-		}
-
-		maxScroll := 0
-		if totalLogs > logRows {
-			maxScroll = totalLogs - logRows
-		}
-		if followMode {
-			scrollOffset = 0
-		}
-		if scrollOffset > maxScroll {
-			scrollOffset = maxScroll
-		}
-		if scrollOffset < 0 {
-			scrollOffset = 0
-		}
-
-		if totalLogs == 0 {
-			fmt.Fprintf(&frame, "    %s%s Waiting for activity logs in %s...%s\033[K\n", cSlate, iconCircle, logFile, cReset)
-			for r := 1; r < logRows; r++ {
-				fmt.Fprintf(&frame, "\033[K\n")
-			}
-		} else {
-			endIdx := totalLogs - scrollOffset
-			startIdx := endIdx - logRows
-			if startIdx < 0 {
-				startIdx = 0
-			}
-			rowsRendered := 0
-			for i := startIdx; i < endIdx && i < totalLogs; i++ {
-				fmt.Fprintf(&frame, "  %s\n", formatLogLineForTUI(displayedLogs[i], termCols-4, horizOffset))
-				rowsRendered++
-			}
-			for r := rowsRendered; r < logRows; r++ {
-				fmt.Fprintf(&frame, "\033[K\n")
-			}
-		}
-
-		// 3. Footer Bar
-		fmt.Fprintf(&frame, "  %s%s%s\033[0m\033[K", cSlate, "[q] Quit  [p] Pause  [z] Undo  [y] Redo  [s] Sync  [b] Pull  [/] Filter  [?] Help  [↑/↓] Scroll  [f] Tail", cReset)
-		frame.WriteString("\033[J")
-		fmt.Print(frame.String())
-	}
-
-	renderFrame()
-	ticker := time.NewTicker(1000 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case keys := <-keyCh:
-			if len(keys) == 0 {
-				continue
-			}
-
-			i := 0
-			shouldExit := false
-			for i < len(keys) {
-				if keys[i] == 27 { // Escape sequence
-					if i+2 < len(keys) && keys[i+1] == '[' {
-						seq := keys[i+2]
-						if (seq == '5' || seq == '6' || seq == '1' || seq == '4') && i+3 < len(keys) && keys[i+3] == '~' {
-							switch seq {
-							case '5': // Page Up
-								scrollOffset += 10
-								followMode = false
-							case '6': // Page Down
-								scrollOffset -= 10
-								if scrollOffset <= 0 {
-									scrollOffset = 0
-									followMode = true
-								}
-							case '1': // Home
-								scrollOffset = 9999
-								followMode = false
-							case '4': // End
-								scrollOffset = 0
-								followMode = true
-							}
-							i += 4
-							continue
-						}
-						switch seq {
-						case 'A': // Arrow Up
-							scrollOffset++
-							followMode = false
-						case 'B': // Arrow Down
-							if scrollOffset > 0 {
-								scrollOffset--
-								if scrollOffset == 0 {
-									followMode = true
-								}
-							}
-						case 'C': // Arrow Right (pan right)
-							horizOffset += 10
-						case 'D': // Arrow Left (pan left)
-							if horizOffset >= 10 {
-								horizOffset -= 10
-							} else {
-								horizOffset = 0
-							}
-						case 'H': // Home
-							scrollOffset = 9999
-							followMode = false
-						case 'F': // End
-							scrollOffset = 0
-							followMode = true
-						}
-						i += 3
-						continue
-					} else if i+1 == len(keys) {
-						// Lone Escape
-						if showHelpModal {
-							showHelpModal = false
-							renderFrame()
-							i++
-							continue
-						}
-						shouldExit = true
-						break
-					}
-				}
-
-				// Single character
-				ch := keys[i]
-				i++
-
-				if showHelpModal {
-					if ch == '?' || ch == 27 || ch == 'q' || ch == 'Q' || ch == 10 || ch == 13 || ch == ' ' {
-						showHelpModal = false
-						renderFrame()
-						continue
-					}
-				}
-
-				if isSearching {
-					switch ch {
-					case '\r', '\n':
-						searchQuery = strings.TrimSpace(searchBuffer)
-						isSearching = false
-						scrollOffset = 0
-						followMode = true
-					case 27: // Esc cancels search
-						isSearching = false
-						searchBuffer = ""
-						searchQuery = ""
-						scrollOffset = 0
-						followMode = true
-					case 127, 8: // Backspace
-						if len(searchBuffer) > 0 {
-							searchBuffer = searchBuffer[:len(searchBuffer)-1]
-							searchQuery = searchBuffer
-							scrollOffset = 0
-						}
-					default:
-						if ch >= 32 && ch <= 126 {
-							searchBuffer += string(ch)
-							searchQuery = searchBuffer
-							scrollOffset = 0
-						}
-					}
-					renderFrame()
-					continue
-				}
-
-				switch ch {
-				case '?':
-					showHelpModal = !showHelpModal
-					renderFrame()
-					continue
-				case '/':
-					isSearching = true
-					searchBuffer = searchQuery
-					renderFrame()
-					continue
-				case 27: // Esc clears search or quits
-					if searchQuery != "" {
-						searchQuery = ""
-						searchBuffer = ""
-						scrollOffset = 0
-						followMode = true
-						renderFrame()
-						continue
-					}
-					shouldExit = true
-				case 'q', 'Q', 3: // q, Q, Ctrl+C -> INSTANT QUIT
-					shouldExit = true
-				case 'k', 'K': // vim scroll up
-					scrollOffset++
-					followMode = false
-				case 'j', 'J': // vim scroll down
-					if scrollOffset > 0 {
-						scrollOffset--
-						if scrollOffset == 0 {
-							followMode = true
-						}
-					}
-				case 'h', 'H': // vim pan left
-					if horizOffset >= 10 {
-						horizOffset -= 10
-					} else {
-						horizOffset = 0
-					}
-				case 'l', 'L': // vim pan right
-					horizOffset += 10
-				case '0': // reset pan
-					horizOffset = 0
-				case 'f', 'F': // tail / follow mode
-					scrollOffset = 0
-					followMode = true
-				case 'g': // top
-					scrollOffset = 9999
-					followMode = false
-				case 'G': // bottom
-					scrollOffset = 0
-					followMode = true
-				case 'p', 'P': // Pause / Resume
-					pauseFile := filepath.Join(gitDir, "syncalibur.pause")
-					if _, err := os.Stat(pauseFile); err == nil {
-						_ = os.Remove(pauseFile)
-						flashMsg = fmt.Sprintf("%s%s %sRESUMED:%s Autonomous sync loop resumed.", cGreen, iconPlay, cBold, cReset)
-					} else {
-						_ = os.WriteFile(pauseFile, []byte("1\n"), 0644)
-						flashMsg = fmt.Sprintf("%s%s %sPAUSED:%s Daemon paused. Press [p] again to resume.", cAmber, iconPause, cBold, cReset)
-					}
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 'x', 'X': // Toggle Shields (Secret Shield & Syntax Hold)
-					shieldFile := filepath.Join(gitDir, "syncalibur.noshield")
-					if _, err := os.Stat(shieldFile); err == nil {
-						_ = os.Remove(shieldFile)
-						flashMsg = fmt.Sprintf("%s%s %sSHIELDS ARMED:%s Full protection active (Shannon entropy & syntax scanned).", cGreen, iconCheck, cBold, cReset)
-					} else {
-						_ = os.WriteFile(shieldFile, []byte("1\n"), 0644)
-						flashMsg = fmt.Sprintf("%s%s %sSHIELDS DISABLED:%s Test mode. Secrets & fake passwords allowed.", cAmber, iconAlert, cBold, cReset)
-					}
-					isShieldDisabled = areShieldsDisabled(repoRoot)
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 'c', 'C': // Run Preflight Check
-					exitCode, summary := runPreflight(repoRoot, false, false)
-					if exitCode == 0 {
-						flashMsg = fmt.Sprintf("%s%s %sPREFLIGHT PASS:%s All Syntax, Secret Shield, & AST checks OK.", cGreen, iconCheck, cBold, cReset)
-					} else {
-						flashMsg = fmt.Sprintf("%s%s %sPREFLIGHT HOLD:%s Code %d (%s).", cAmber, iconWarn, cBold, cReset, exitCode, summary)
-					}
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 'm', 'M': // Cycle operating mode
-					newMode := cycleActiveMode(scriptPath, repoRoot)
-					flashMsg = fmt.Sprintf("%s%s %sMODE SWITCHED:%s Active mode is now %s.", cGreen, iconZap, cBold, cReset, strings.ToUpper(newMode))
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 's', 'S': // Sync now
-					_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.sync"), []byte("1\n"), 0644)
-					flashMsg = fmt.Sprintf("%s%s %sSYNC NOW:%s Immediate commit & push triggered!", cCyan, iconZap, cBold, cReset)
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 'b', 'B': // Bidirectional pull
-					_ = exec.Command("bash", scriptPath, "pull").Run()
-					flashMsg = fmt.Sprintf("%s%s %sBIDIRECTIONAL PULL:%s Checked upstream & rebased cleanly.", cCyan, iconSync, cBold, cReset)
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 'z', 'Z': // Undo to previous checkpoint
-					out, err := exec.Command("bash", scriptPath, "undo").CombinedOutput()
-					if err != nil {
-						flashMsg = fmt.Sprintf("%s%s %sUNDO:%s %s", cAmber, iconWarn, cBold, cReset, strings.TrimSpace(string(out)))
-					} else {
-						flashMsg = fmt.Sprintf("%s%s %sUNDO:%s Rolled back to previous checkpoint cleanly.", cGreen, iconCheck, cBold, cReset)
-					}
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(4 * time.Second)
-				case 'y', 'Y': // Redo to advance checkpoint
-					out, err := exec.Command("bash", scriptPath, "redo").CombinedOutput()
-					if err != nil {
-						flashMsg = fmt.Sprintf("%s%s %sREDO:%s %s", cAmber, iconWarn, cBold, cReset, strings.TrimSpace(string(out)))
-					} else {
-						flashMsg = fmt.Sprintf("%s%s %sREDO:%s Advanced checkpoint from redo stack cleanly.", cGreen, iconCheck, cBold, cReset)
-					}
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(4 * time.Second)
-				case 'a', 'A': // Abort active merge / rebase
-					out, err := exec.Command("bash", scriptPath, "abort").CombinedOutput()
-					if err != nil {
-						flashMsg = fmt.Sprintf("%s%s %sABORT:%s %s", cAmber, iconWarn, cBold, cReset, strings.TrimSpace(string(out)))
-					} else {
-						flashMsg = fmt.Sprintf("%s%s %sABORTED:%s Active merge or rebase cleanly cancelled.", cGreen, iconCheck, cBold, cReset)
-					}
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 'u', 'U': // Self-update
-					_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.upd"), []byte("1\n"), 0644)
-					flashMsg = fmt.Sprintf("%s%s %sSELF-UPDATE:%s Upstream self-update check triggered.", cGold, iconSync, cBold, cReset)
-					lastGitQuery = time.Time{}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 'd', 'D': // Doctor
-					flashMsg = fmt.Sprintf("%s%s %sDOCTOR:%s Running 12-point diagnostic check...", cGreen, iconDoctor, cBold, cReset)
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 't', 'T', 'e', 'E': // Toggle Emblem / Logo
-					showLogo = !showLogo
-					if showLogo {
-						flashMsg = fmt.Sprintf("%s%s %sEMBLEM COCKPIT:%s TrueColor sword logo & telemetry expanded.", cCyan, iconZap, cBold, cReset)
-					} else {
-						flashMsg = fmt.Sprintf("%s%s %sCOMPACT TAIL VIEW:%s Maximized log viewport.", cGreen, iconZap, cBold, cReset)
-					}
-					flashUntil = time.Now().Add(3 * time.Second)
-				case 'r', 'R': // Redraw
-				}
-				if shouldExit {
-					break
-				}
-			}
-
-			if shouldExit {
-				return
-			}
-			animFrame++
-			renderFrame()
-
-		case <-winchCh:
-			renderFrame()
-
-		case <-ticker.C:
-			animFrame++
-			renderFrame()
-		}
-
-	}
+	return strconv.Itoa(n)
 }
 
 var defaultEmbeddedLogoLines = []string{
@@ -5412,24 +3853,4 @@ func loadLogoLines(logoPath string) []string {
 		}
 	}
 	return defaultEmbeddedLogoLines
-}
-
-func getEngineVersion(scriptPath string) string {
-	candidateDirs := []string{}
-	if scriptPath != "" {
-		candidateDirs = append(candidateDirs, filepath.Dir(scriptPath))
-	}
-	if exe, err := os.Executable(); err == nil {
-		if realExe, err := filepath.EvalSymlinks(exe); err == nil {
-			candidateDirs = append(candidateDirs, filepath.Dir(filepath.Dir(realExe)))
-		}
-	}
-	candidateDirs = append(candidateDirs, "/home/ysf/Syncalibur", ".")
-
-	for _, dir := range candidateDirs {
-		if t := getLatestSemVerTag(dir); t != "" {
-			return newerSemVer(t, SyncaliburVersion)
-		}
-	}
-	return SyncaliburVersion
 }

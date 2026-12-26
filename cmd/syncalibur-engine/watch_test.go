@@ -135,13 +135,36 @@ func TestTailHoldsPartialLine(t *testing.T) {
 	tailRead(t, tl, []string{"half"})
 }
 
-func TestTailRestartsAfterTruncate(t *testing.T) {
+// trim_log in syncalibur.sh keeps the newest half of the log.
+func TestTailKeepsItsPlaceWhenTheLogIsTrimmed(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "l")
+	var lines []string
+	for i := 0; i < 1000; i++ {
+		lines = append(lines, fmt.Sprintf("line-%d", i))
+	}
+	tailWrite(t, p, strings.Join(lines, "\n")+"\n", false)
+	tl := &logTail{path: p}
+	tailRead(t, tl, lines)
+
+	tailWrite(t, p, "", false) // the moment between truncating and writing
+	tailRead(t, tl, nil)
+	tailWrite(t, p, strings.Join(lines[500:], "\n")+"\nnew\n", false)
+	tailRead(t, tl, []string{"new"})
+	tailWrite(t, p, "after\n", true)
+	tailRead(t, tl, []string{"after"})
+}
+
+func TestTailFollowsANewLogFile(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "l")
 	tailWrite(t, p, "a\nb\nc\n", false)
 	tl := &logTail{path: p}
 	tailRead(t, tl, []string{"a", "b", "c"})
 	tailWrite(t, p, "x\n", false)
-	tailRead(t, tl, []string{"x"})
+	for i := 0; i < tailLostTries; i++ {
+		tailRead(t, tl, nil)
+	}
+	tailWrite(t, p, "y\n", true)
+	tailRead(t, tl, []string{"y"})
 }
 
 func TestTailMissingFile(t *testing.T) {
@@ -193,10 +216,9 @@ func TestLastLines(t *testing.T) {
 func renderBase(t *testing.T) watchState {
 	t.Helper()
 	applyPalette(0)
-	t.Cleanup(func() { applyPalette(24) })
-	return watchState{Repo: "api", Branch: "main", Mode: "autopilot", TwoWay: true, PullInterval: 45,
-		Remotes: []string{"origin", "gitlab"}, Head: "abc1234", DaemonAlive: true, PacketFrame: -1,
-		Now: time.Date(2026, 12, 13, 18, 30, 0, 0, time.UTC)}
+	return watchState{Repo: "api", TwoWay: true, PullInterval: 45, Remotes: []string{"origin", "gitlab"}, PacketFrame: -1,
+		State: repoState{Branch: "main", Mode: "autopilot", Head: "abc1234def", Daemon: true},
+		Now:   time.Date(2026, 12, 13, 18, 30, 0, 0, time.UTC)}
 }
 
 func hasLine(lines []string, sub string) bool {
@@ -211,7 +233,7 @@ func hasLine(lines []string, sub string) bool {
 func checkWidth(t *testing.T, lines []string, width int) {
 	t.Helper()
 	for i, l := range lines {
-		if !utf8.ValidString(l) || utf8.RuneCountInString(l) > width {
+		if !utf8.ValidString(l) || cellWidth(l) > width {
 			t.Errorf("line %d invalid or wider than %d: %q", i, width, l)
 		}
 	}
@@ -248,8 +270,8 @@ func TestRenderOneWay(t *testing.T) {
 
 func TestRenderStaleState(t *testing.T) {
 	st := renderBase(t)
-	st.Stale = true
-	ls := renderWatch(st, 80, 20)
+	st.State.Ahead, st.State.Behind = -1, -1
+	ls := renderWatch(st, 100, 20)
 	if !strings.Contains(ls[19], "ahead ? · behind ?") {
 		t.Errorf("status: %q", ls[19])
 	}
@@ -257,7 +279,8 @@ func TestRenderStaleState(t *testing.T) {
 
 func TestRenderTruncatesWideGlyphs(t *testing.T) {
 	st := renderBase(t)
-	st.Events = []Event{{Time: st.Now, Kind: kindPush, Text: "⇄ " + strings.Repeat("x", 200)}}
+	st.Events = []Event{{Time: st.Now, Kind: kindPush, Text: "⇄ " + strings.Repeat("x", 200)},
+		{Time: st.Now, Kind: kindPush, Text: strings.Repeat("日本語", 40)}}
 	ls := renderWatch(st, 60, 20)
 	checkWidth(t, ls, 60)
 }
@@ -356,8 +379,8 @@ func TestRefreshRepoStateNoUpstream(t *testing.T) {
 	}
 	var st watchState
 	refreshRepoState(&st, dir)
-	if !st.Stale || st.Branch != "main" || st.Head == "" || st.DaemonAlive {
-		t.Errorf("got Stale=%v Branch=%q Head=%q DaemonAlive=%v", st.Stale, st.Branch, st.Head, st.DaemonAlive)
+	if s := st.State; s.Ahead != -1 || s.Behind != -1 || s.Branch != "main" || s.Head == "" || s.Daemon {
+		t.Errorf("got %+v", s)
 	}
 }
 

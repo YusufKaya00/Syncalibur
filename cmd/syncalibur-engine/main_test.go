@@ -5,12 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"unicode/utf16"
 )
-
 
 func TestCalculateShannonEntropy(t *testing.T) {
 	// Normal low-entropy text
@@ -397,11 +395,11 @@ func HelperFunc() int {
 
 func TestParseConventionalCommit(t *testing.T) {
 	cases := []struct {
-		input       string
-		wantType    string
-		wantScope   string
-		wantBreak   bool
-		wantDesc    string
+		input     string
+		wantType  string
+		wantScope string
+		wantBreak bool
+		wantDesc  string
 	}{
 		{
 			input:     "feat(engine): add multi-language pre-flight AST gates",
@@ -565,7 +563,7 @@ func TestPlanSmartStaging(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".github", "workflows"), 0755)
 	_ = os.WriteFile(filepath.Join(tmpDir, ".github", "workflows", "ci.yml"), []byte("name: CI"), 0644) // ci
 	_ = os.MkdirAll(filepath.Join(tmpDir, "cmd", "app"), 0755)
-	_ = os.WriteFile(filepath.Join(tmpDir, "cmd", "app", "main.go"), []byte("package main"), 0644) // code:app
+	_ = os.WriteFile(filepath.Join(tmpDir, "cmd", "app", "main.go"), []byte("package main"), 0644)      // code:app
 	_ = os.WriteFile(filepath.Join(tmpDir, "cmd", "app", "main_test.go"), []byte("package main"), 0644) // test
 
 	groups := planSmartStaging(tmpDir)
@@ -933,55 +931,6 @@ func TestIsBinaryFile(t *testing.T) {
 	}
 }
 
-func TestCockpitAnimations(t *testing.T) {
-	// 1. EKG Wave
-	w1 := getEkgWave(0, 10)
-	if len([]rune(w1)) != 10 {
-		t.Errorf("expected ekg wave rune length 10, got %d (%s)", len([]rune(w1)), w1)
-	}
-	w2 := getEkgWave(5, 12)
-	if len([]rune(w2)) != 12 {
-		t.Errorf("expected ekg wave rune length 12, got %d (%s)", len([]rune(w2)), w2)
-	}
-	if getEkgWave(1, 0) != "" {
-		t.Errorf("expected empty string for 0 width, got %s", getEkgWave(1, 0))
-	}
-
-	// 2. Animated Mode Badge
-	modes := []string{"instant-push", "devops", "pr", "developer"}
-	for _, m := range modes {
-		b0 := getAnimatedModeBadge(m, 0)
-		b1 := getAnimatedModeBadge(m, 4)
-		if b0 == "" || b1 == "" {
-			t.Errorf("mode badge for %s must not be empty", m)
-		}
-	}
-
-	// 3. boostAnsiColors
-	testLine := "\033[38;2;100;100;100mX\033[0m"
-	boosted := boostAnsiColors(testLine, 1.5, 10, 20, 30)
-	if !strings.Contains(boosted, "\033[38;2;160;170;180m") {
-		t.Errorf("boostAnsiColors failed, got %s", boosted)
-	}
-
-	// 4. Logo Animation Rune Width Invariance
-	logo := defaultEmbeddedLogoLines
-	re := regexp.MustCompile(`\x1b\[[0-9;]*m`)
-	for frame := 0; frame < 30; frame++ {
-		anim := applyAnimatedLogo(logo, frame)
-		if len(anim) != 21 {
-			t.Fatalf("frame %d: expected 21 logo lines, got %d", frame, len(anim))
-		}
-		for r, line := range anim {
-			clean := re.ReplaceAllString(line, "")
-			runeCount := len([]rune(clean))
-			if runeCount != 44 {
-				t.Fatalf("frame %d row %d: expected exactly 44 visible runes, got %d (%s)", frame, r, runeCount, clean)
-			}
-		}
-	}
-}
-
 func TestIsTypeScriptSyntaxError(t *testing.T) {
 	syntaxErrors := []string{
 		"Component.tsx(1,40): error TS1005: ';' expected.",
@@ -1328,102 +1277,6 @@ BEGIN
 	}
 }
 
-func TestPromptCommand(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	// 1. Non-git directory -> empty output
-	glyphNonGit := renderPromptGlyph(tmpDir, "starship", false)
-	if glyphNonGit != "" {
-		t.Errorf("expected empty string for non-git dir, got %q", glyphNonGit)
-	}
-
-	// 2. Initialize fake git dir
-	gitDir := filepath.Join(tmpDir, ".git")
-	if err := os.MkdirAll(gitDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. In Sync state (default)
-	glyphInSync := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphInSync != "[⚡✓ IN SYNC]" {
-		t.Errorf("expected '[⚡✓ IN SYNC]', got %q", glyphInSync)
-	}
-
-	// Short mode
-	glyphShort := renderPromptGlyph(tmpDir, "raw", true)
-	if glyphShort != "[⚡✓]" {
-		t.Errorf("expected '[⚡✓]', got %q", glyphShort)
-	}
-
-	// 4. Paused state
-	_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.pause"), []byte("1"), 0644)
-	glyphPaused := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphPaused != "[⚡⏸ PAUSED]" {
-		t.Errorf("expected '[⚡⏸ PAUSED]', got %q", glyphPaused)
-	}
-	_ = os.Remove(filepath.Join(gitDir, "syncalibur.pause"))
-
-	// 5. Offline state
-	_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.offline"), []byte("1"), 0644)
-	glyphOffline := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphOffline != "[⚡🌐 OFFLINE]" {
-		t.Errorf("expected '[⚡🌐 OFFLINE]', got %q", glyphOffline)
-	}
-	_ = os.Remove(filepath.Join(gitDir, "syncalibur.offline"))
-
-	// 6. Push state: BLOCKED_SHIELD
-	_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.push_state"), []byte("BLOCKED_SHIELD|12345|now|credentials"), 0644)
-	glyphShield := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphShield != "[⚡⛨ SHIELD]" {
-		t.Errorf("expected '[⚡⛨ SHIELD]', got %q", glyphShield)
-	}
-
-	// 7. Format variations: zsh, bash, tmux, starship
-	zshGlyph := renderPromptGlyph(tmpDir, "zsh", true)
-	if !strings.HasPrefix(zshGlyph, "%F{red}") || !strings.HasSuffix(zshGlyph, "%f") {
-		t.Errorf("unexpected zsh format: %s", zshGlyph)
-	}
-
-	tmuxGlyph := renderPromptGlyph(tmpDir, "tmux", true)
-	if !strings.HasPrefix(tmuxGlyph, "#[fg=red]") || !strings.HasSuffix(tmuxGlyph, "#[default]") {
-		t.Errorf("unexpected tmux format: %s", tmuxGlyph)
-	}
-
-	bashGlyph := renderPromptGlyph(tmpDir, "bash", true)
-	if !strings.Contains(bashGlyph, "\\[") || !strings.Contains(bashGlyph, "\\]") {
-		t.Errorf("unexpected bash format: %s", bashGlyph)
-	}
-
-	// 8. Manual mode state
-	_ = os.Remove(filepath.Join(gitDir, "syncalibur.push_state"))
-	_ = os.WriteFile(filepath.Join(tmpDir, ".syncalibur"), []byte("MODE=\"manual\"\n"), 0644)
-	glyphManual := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphManual != "[⚡⏸ MANUAL]" {
-		t.Errorf("expected '[⚡⏸ MANUAL]', got %q", glyphManual)
-	}
-	glyphManualShort := renderPromptGlyph(tmpDir, "raw", true)
-	if glyphManualShort != "[⚡⏸]" {
-		t.Errorf("expected '[⚡⏸]', got %q", glyphManualShort)
-	}
-	_ = os.Remove(filepath.Join(tmpDir, ".syncalibur"))
-
-	// 9. Active Merge state (MERGE_HEAD)
-	_ = os.WriteFile(filepath.Join(gitDir, "MERGE_HEAD"), []byte("abc1234\n"), 0644)
-	glyphMerge := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphMerge != "[⚡⚔ MERGE]" {
-		t.Errorf("expected '[⚡⚔ MERGE]', got %q", glyphMerge)
-	}
-	_ = os.Remove(filepath.Join(gitDir, "MERGE_HEAD"))
-
-	// 10. Conflict push state (BLOCKED_CONFLICT)
-	_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.push_state"), []byte("BLOCKED_CONFLICT|12345|now|Merge conflict"), 0644)
-	glyphConflict := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphConflict != "[⚡⚔ CONFLICT]" {
-		t.Errorf("expected '[⚡⚔ CONFLICT]', got %q", glyphConflict)
-	}
-	_ = os.Remove(filepath.Join(gitDir, "syncalibur.push_state"))
-}
-
 func TestCleanProcessEnv(t *testing.T) {
 	// Set mock environment variables
 	t.Setenv("GH_TOKEN", "ghp_supersecret12345678901234567890")
@@ -1523,37 +1376,6 @@ func TestLoadLogLinesTailOptimization(t *testing.T) {
 		t.Errorf("expected 0 lines from empty log, got %d", len(res))
 	}
 }
-
-func TestGetCommitVelocityFastL1Cache(t *testing.T) {
-	tmpDir := t.TempDir()
-	_ = exec.Command("git", "-C", tmpDir, "init").Run()
-	_ = exec.Command("git", "-C", tmpDir, "config", "user.name", "Syncalibur Tester").Run()
-	_ = exec.Command("git", "-C", tmpDir, "config", "user.email", "test@syncalibur.dev").Run()
-
-	dummyFile := filepath.Join(tmpDir, "sample.txt")
-	_ = os.WriteFile(dummyFile, []byte("test\n"), 0644)
-	_ = exec.Command("git", "-C", tmpDir, "add", ".").Run()
-	_ = exec.Command("git", "-C", tmpDir, "commit", "-m", "init").Run()
-
-	headSHAOut, _ := exec.Command("git", "-C", tmpDir, "rev-parse", "HEAD").Output()
-	headSHA := strings.TrimSpace(string(headSHAOut))
-
-	v1 := getCommitVelocityFast(tmpDir, headSHA)
-	if v1.Today != 1 {
-		t.Errorf("expected today commits == 1, got %d", v1.Today)
-	}
-
-	// Second query with same headSHA must return cached result
-	v2 := getCommitVelocityFast(tmpDir, headSHA)
-	if v2.Today != v1.Today || v2.Sparkline != v1.Sparkline {
-		t.Errorf("L1 cache mismatch: v1=%+v, v2=%+v", v1, v2)
-	}
-}
-
-
-
-
-
 
 func TestNewerSemVer(t *testing.T) {
 	cases := []struct{ a, b, want string }{

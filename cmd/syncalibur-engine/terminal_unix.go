@@ -47,4 +47,3 @@ func getTerminalSize() (int, int) {
 func notifyResize(ch chan os.Signal) {
 	signal.Notify(ch, syscall.SIGWINCH)
 }
-

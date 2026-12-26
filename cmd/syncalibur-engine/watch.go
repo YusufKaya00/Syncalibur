@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -49,7 +50,7 @@ func parseLogLine(line string) (Event, bool) {
 	if err != nil {
 		return Event{}, false
 	}
-	text := line[prefixLen:]
+	text := cleanText(line[prefixLen:])
 	return Event{Time: ts, Kind: classify(text), Text: text, Count: 1}, true
 }
 
@@ -103,10 +104,24 @@ type logTail struct {
 	path    string
 	off     int64
 	partial string
+	seen    []string // the last few lines, to find the place again after trim_log rewrote the file
+	lost    int      // reads since the place was lost
 }
 
-// readNew returns complete lines appended since the last call. A missing file
-// yields nil, nil; a file shorter than off is treated as truncated and re-read.
+const (
+	tailMemory    = 3
+	tailLostTries = 4
+)
+
+func (t *logTail) remember(lines []string) {
+	t.seen = append(t.seen, lines...)
+	if extra := len(t.seen) - tailMemory; extra > 0 {
+		t.seen = append([]string(nil), t.seen[extra:]...)
+	}
+}
+
+// readNew returns complete lines appended since the last call. A missing file yields nil, nil. A file that shrank was
+// trimmed to its newest part (trim_log): reading goes on after the last line already seen, so nothing is reported twice.
 func (t *logTail) readNew() ([]string, error) {
 	f, err := os.Open(t.path)
 	if os.IsNotExist(err) {
@@ -120,8 +135,11 @@ func (t *logTail) readNew() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if fi.Size() < t.off {
-		t.off, t.partial = 0, ""
+	if fi.Size() < t.off || t.lost > 0 {
+		return t.findPlace(f)
+	}
+	if fi.Size() == t.off {
+		return nil, nil
 	}
 	if _, err := f.Seek(t.off, io.SeekStart); err != nil {
 		return nil, err
@@ -131,15 +149,45 @@ func (t *logTail) readNew() ([]string, error) {
 		return nil, err
 	}
 	t.off += int64(len(data))
-	// Split on bytes so multibyte runes are never cut; the tail after the last '\n' stays partial.
-	buf := t.partial + string(data)
-	i := strings.LastIndexByte(buf, '\n')
+	return t.complete(t.partial + string(data)), nil
+}
+
+// complete splits off the full lines. It works on bytes, so multibyte runes are never cut.
+func (t *logTail) complete(text string) []string {
+	i := strings.LastIndexByte(text, '\n')
 	if i < 0 {
-		t.partial = buf
-		return nil, nil
+		t.partial = text
+		return nil
 	}
-	t.partial = buf[i+1:]
-	return strings.Split(buf[:i], "\n"), nil
+	t.partial = text[i+1:]
+	lines := strings.Split(text[:i], "\n")
+	t.remember(lines)
+	return lines
+}
+
+func (t *logTail) findPlace(f *os.File) ([]string, error) {
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	text := string(data)
+	after := -1
+	if len(t.seen) > 0 {
+		block := strings.Join(t.seen, "\n") + "\n"
+		if i := strings.LastIndex("\n"+text, "\n"+block); i >= 0 {
+			after = i + len(block)
+		}
+	}
+	if after < 0 {
+		// The file may be empty for a moment while it is rewritten. After that, a file without our lines is a new log.
+		if t.lost++; t.lost < tailLostTries {
+			return nil, nil
+		}
+		after = len(text)
+	}
+	t.lost, t.partial = 0, ""
+	t.off = int64(len(data))
+	return t.complete(text[after:]), nil
 }
 
 // lastLines returns the last n complete lines. size is the offset just after
@@ -191,33 +239,18 @@ func lastLines(path string, n int) (lines []string, size int64, err error) {
 }
 
 type watchState struct {
-	Repo, Branch, Mode, Head string
-	Remotes                  []string
-	TwoWay                   bool
-	PullInterval             int
-	Ahead, Behind            int
-	Stale                    bool // git state unknown → "ahead ? · behind ?"
-	DaemonAlive              bool
-	LastPush                 time.Time // zero → "last push —"
-	Events                   []Event
-	PacketRow                int // 0 push row, 1 pull row
-	PacketFrame              int // -1 none, 0..11 position
-	ErrUntil                 time.Time
-	Now                      time.Time
-	Notice                   string // replaces the key hints in the status bar
-}
-
-// truncRunes cuts plain text (no escape codes) to n runes, ending in "…".
-// shortcut: every rune counts as width 1 (the glyphs used render single-width); upgrade if wide glyphs appear.
-func truncRunes(s string, n int) string {
-	r := []rune(s)
-	if n <= 0 {
-		return ""
-	}
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n-1]) + "…"
+	Repo         string
+	State        repoState
+	Remotes      []string
+	TwoWay       bool
+	PullInterval int
+	LastPush     time.Time // zero → "last push —"
+	Events       []Event
+	PacketRow    int // 0 push row, 1 pull row
+	PacketFrame  int // -1 none, 0..11 position
+	ErrUntil     time.Time
+	Now          time.Time
+	Notice       string // replaces the key hints in the status bar
 }
 
 func eventColor(kind string) string {
@@ -254,18 +287,22 @@ func renderWatch(st watchState, width, height int) []string {
 	out := make([]string, height)
 	if width < 60 || height < 16 {
 		if height > 0 {
-			out[0] = truncRunes("enlarge the terminal (60x16)", width)
+			out[0] = cutCells("enlarge the terminal (60x16)", 0, width)
 		}
 		return out
 	}
-	paint := func(col, s string) string { return col + truncRunes(s, width) + cReset }
+	paint := func(col, s string) string { return col + cutCells(s, 0, width) + cReset }
 	rule := paint(cDark, strings.Repeat("─", width))
 
 	mode := "one-way"
 	if st.TwoWay {
 		mode = "two-way"
 	}
-	out[0] = paint(cBold+cGold, fmt.Sprintf("Syncalibur watch · %s · %s · %s · %s", st.Repo, st.Branch, mode, st.Mode))
+	branch := cleanText(st.State.Branch)
+	if branch == "" {
+		branch = "detached HEAD"
+	}
+	out[0] = paint(cBold+cGold, fmt.Sprintf("Syncalibur watch · %s · %s · %s · %s", cleanText(st.Repo), branch, mode, st.State.Mode))
 	out[1] = rule
 
 	laneCol := func(c string) string {
@@ -275,7 +312,7 @@ func renderWatch(st watchState, width, height int) []string {
 		return c
 	}
 	remotes := strings.Join(st.Remotes, " · ")
-	track := min(30, max(4, width-len("  this machine  ")-3-len([]rune(remotes))))
+	track := min(30, max(4, width-len("  this machine  ")-3-cellWidth(remotes)))
 	pf := func(row int) int {
 		if st.PacketRow == row {
 			return st.PacketFrame
@@ -300,26 +337,32 @@ func renderWatch(st watchState, width, height int) []string {
 		if e.Count > 1 {
 			suffix = fmt.Sprintf(" · ×%d", e.Count)
 		}
-		text := truncRunes(e.Text, width-10-len([]rune(suffix)))
+		text := cutCells(e.Text, 0, width-10-cellWidth(suffix))
 		out[5+rows-len(evs)+i] = paint(eventColor(e.Kind), e.Time.Format("15:04:05")+"  "+text+suffix)
 	}
 	out[height-2] = rule
 
-	daemon, ahead, behind, push := "stopped", fmt.Sprint(st.Ahead), fmt.Sprint(st.Behind), "—"
-	if st.DaemonAlive {
-		daemon = "running"
+	label := st.State.label()
+	state := label.Icon + " " + label.Text
+	if label.Key == "OFF" {
+		state = "daemon stopped"
+	} else if !st.State.Daemon {
+		state = "daemon stopped, " + state
 	}
-	if st.Stale {
-		ahead, behind = "?", "?"
-	}
+	push := "—"
 	if !st.LastPush.IsZero() {
 		push = st.LastPush.Format("15:04:05")
+	}
+	head := st.State.Head
+	if len(head) > 7 {
+		head = head[:7]
 	}
 	tail := "q quit  s sync  p pause"
 	if st.Notice != "" {
 		tail = st.Notice
 	}
-	out[height-1] = paint(cBgBar+cWhite, fmt.Sprintf("%s · daemon %s · ahead %s · behind %s · HEAD %s · last push %s", tail, daemon, ahead, behind, st.Head, push))
+	out[height-1] = paint(cBgBar+cWhite, fmt.Sprintf("%s · %s · ahead %s · behind %s · HEAD %s · last push %s",
+		tail, state, countText(st.State.Ahead), countText(st.State.Behind), head, push))
 	return out
 }
 
@@ -346,35 +389,15 @@ func formatPlain(e Event) string {
 	return s
 }
 
-// refreshRepoState reloads git and daemon state; a git failure marks it Stale and keeps old values.
+// refreshRepoState reloads git and daemon state.
 func refreshRepoState(st *watchState, repoRoot string) {
-	git := func(args ...string) (string, error) {
-		out, err := exec.Command("git", append([]string{"-C", repoRoot}, args...)...).Output()
-		return strings.TrimSpace(string(out)), err
-	}
-	if b, err := git("rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		st.Branch = b
-	}
-	if r, err := git("remote"); err == nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st.State = readRepoState(repoRoot, "")
+	st.State.loadRefs(ctx)
+	if r, err := st.State.git(ctx, "remote"); err == nil {
 		st.Remotes = strings.Fields(r)
 	}
-	if h, err := git("rev-parse", "--short", "HEAD"); err == nil {
-		st.Head = h
-	}
-	// No upstream (or any failure) only makes ahead/behind unknown.
-	st.Stale = true
-	if counts, err := git("rev-list", "--left-right", "--count", "@{u}...HEAD"); err == nil {
-		if f := strings.Fields(counts); len(f) == 2 {
-			behind, err1 := strconv.Atoi(f[0])
-			ahead, err2 := strconv.Atoi(f[1])
-			if err1 == nil && err2 == nil {
-				st.Behind, st.Ahead, st.Stale = behind, ahead, false
-			}
-		}
-	}
-	pidData, err := os.ReadFile(filepath.Join(resolveGitDir(repoRoot), "syncalibur.pid"))
-	pid, perr := strconv.Atoi(strings.TrimSpace(string(pidData)))
-	st.DaemonAlive = err == nil && perr == nil && pid > 0 && isProcessAlive(pid)
 }
 
 // checkShellScript rejects an empty path or a file bash cannot run (e.g. the engine binary itself).
@@ -404,18 +427,17 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 		os.Exit(2)
 	}
 	gitDir := strings.TrimSpace(string(out))
+	if abs, err := filepath.Abs(repoRootOf(repoRoot)); err == nil {
+		repoRoot = abs
+	}
 	logPath := filepath.Join(gitDir, "syncalibur.log")
 
-	mode := os.Getenv("SYNCALIBUR_MODE")
-	if mode == "" {
-		mode = "autopilot"
-	}
 	interval, err := strconv.Atoi(os.Getenv("SYNCALIBUR_PULL_INTERVAL"))
 	if err != nil {
 		interval = 45
 	}
 	st := watchState{
-		Repo: filepath.Base(repoRoot), Mode: mode, PullInterval: interval,
+		Repo: filepath.Base(repoRoot), PullInterval: interval,
 		TwoWay: os.Getenv("SYNCALIBUR_BIDIRECTIONAL") != "false", PacketFrame: -1, Now: time.Now(),
 	}
 
@@ -427,6 +449,7 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 		st.Notice = "log: " + err.Error()
 	}
 	tail.off = size
+	tail.remember(backlog)
 	for _, l := range backlog {
 		if e, ok := parseLogLine(l); ok {
 			applyEvent(&st, e)
@@ -434,8 +457,7 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 	}
 	st.PacketFrame, st.ErrUntil = -1, time.Time{} // history does not animate
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	sigCh := endSignals()
 
 	if plain || !stdoutIsTerminal() {
 		signal.Ignore(syscall.SIGPIPE) // writes to a closed pipe return EPIPE instead of killing us
@@ -483,66 +505,52 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 
 	refreshRepoState(&st, repoRoot)
 
-	sttyOrigCmd := exec.Command("stty", "-g")
-	sttyOrigCmd.Stdin = os.Stdin
-	sttyOrigOut, _ := sttyOrigCmd.Output()
-	sttyOrig := strings.TrimSpace(string(sttyOrigOut))
-	rawCmd := exec.Command("stty", "-icanon", "-echo", "min", "1", "time", "0")
-	rawCmd.Stdin = os.Stdin
-	_ = rawCmd.Run()
-	cleanup := func() {
-		c := exec.Command("stty", "sane")
-		if sttyOrig != "" {
-			c = exec.Command("stty", sttyOrig)
-		}
-		c.Stdin = os.Stdin
-		_ = c.Run()
-		fmt.Print("\033[?1049l\033[?25h")
-	}
-	defer cleanup()
-	go func() {
-		<-sigCh
-		cleanup()
-		os.Exit(0)
-	}()
-	fmt.Print("\033[?1049h\033[?25l")
+	var screen fullScreen
+	screen.enter()
+	defer screen.leave()
 
 	winchCh := make(chan os.Signal, 1)
 	notifyResize(winchCh)
-	keyCh := make(chan byte, 32)
-	go func() {
-		buf := make([]byte, 16)
-		for {
-			n, err := os.Stdin.Read(buf)
-			if err != nil {
-				return
-			}
-			for _, b := range buf[:n] {
-				keyCh <- b
-			}
+	keyCh := readKeys()
+	var decoder keyDecoder
+
+	refreshed := make(chan watchState, 1)
+	refreshing := false
+	startRefresh := func() { // git can be slow; the screen and the keys must not wait for it
+		if !refreshing {
+			refreshing = true
+			go func() {
+				var fresh watchState
+				refreshRepoState(&fresh, repoRoot)
+				refreshed <- fresh
+			}()
 		}
-	}()
+	}
+	results := make(chan commandResult, 1)
+	busy := false
 
 	var noticeUntil time.Time // zero → notice stays until replaced
 	notify := func(msg string) { st.Notice, noticeUntil = msg, time.Now().Add(3*time.Second) }
-	// runScript reports whether the daemon script was started; on failure it sets an error notice.
-	runScript := func(verb string) bool {
+	run := func(verb string) {
+		if busy {
+			notify("still busy")
+			return
+		}
+		args := []string{verb}
+		if verb != "save" { // save would take a path for part of its message in older versions; it uses cmd.Dir
+			args = append(args, repoRoot)
+		}
 		if err := checkShellScript(scriptPath); err != nil {
 			notify("cannot run syncalibur: " + err.Error())
-			return false
+			return
 		}
-		cmd := exec.Command("bash", scriptPath, verb, repoRoot) // nil Stdout/Stderr → discarded
-		setupProcessGroup(cmd)                                  // own group: Ctrl-C must not SIGINT a running pull
-		if err := cmd.Start(); err != nil {
-			notify("cannot run syncalibur: " + err.Error())
-			return false
-		}
-		go cmd.Wait()
-		return true
+		busy = true
+		st.Notice, noticeUntil = verb+"...", time.Now().Add(5*time.Minute)
+		startCommand(verb, repoCommand(scriptPath, repoRoot, args...), results)
 	}
 	draw := func() {
 		rows, cols := getTerminalSize()
-		fmt.Print("\033[H" + strings.Join(renderWatch(st, cols, rows), "\033[K\r\n") + "\033[K\033[J")
+		screen.draw(renderWatch(st, cols, rows), cols, rows)
 	}
 	draw()
 
@@ -552,27 +560,55 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 	for {
 		dirty := false
 		select {
-		case k := <-keyCh:
-			switch k {
-			case 'q', 3:
+		case <-sigCh:
+			return
+		case data, open := <-keyCh:
+			if !open {
 				return
-			case 's':
-				if !st.TwoWay {
-					notify("pull is off for this repo")
-				} else if runScript("pull") {
-					notify("sync requested")
-				}
-			case 'p':
-				if _, err := os.Stat(filepath.Join(gitDir, "syncalibur.pause")); err == nil {
-					if runScript("resume") {
-						notify("resumed")
-					}
-				} else if runScript("pause") {
-					notify("paused")
-				}
-			default:
-				continue
 			}
+			for _, k := range decoder.decode(data) {
+				if k.Name == "ctrl-c" {
+					return
+				}
+				if k.Pasted {
+					continue
+				}
+				switch k.Rune {
+				case 'q', 'Q':
+					return
+				case 's', 'S':
+					switch {
+					case !st.State.Daemon:
+						run("save")
+					case st.State.Paused:
+						notify("paused: press p to resume first")
+					default:
+						run("sync")
+					}
+				case 'p', 'P':
+					if fileExists(filepath.Join(gitDir, "syncalibur.pause")) {
+						run("resume")
+					} else {
+						run("pause")
+					}
+				default:
+					continue
+				}
+				dirty = true
+			}
+		case r := <-results:
+			busy = false
+			if r.Err != nil {
+				notify(r.String())
+				noticeUntil = time.Now().Add(8 * time.Second)
+			} else {
+				notify(r.String())
+			}
+			startRefresh()
+			dirty = true
+		case fresh := <-refreshed:
+			refreshing = false
+			st.State, st.Remotes = fresh.State, fresh.Remotes
 			dirty = true
 		case <-frame.C:
 			wasErr := st.Now.Before(st.ErrUntil)
@@ -609,8 +645,7 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 				}
 			}
 		case <-refresh.C:
-			refreshRepoState(&st, repoRoot)
-			dirty = true
+			startRefresh()
 		case <-winchCh:
 			dirty = true
 		}

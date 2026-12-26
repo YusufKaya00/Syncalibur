@@ -9,6 +9,8 @@ repos.list
 
 # Compiled Go engine binary (built automatically per machine/OS)
 bin/
+/syncalibur-engine
+/syncalibur-engine.exe
 
 # Syncalibur runtime state files
 *.pid
