@@ -308,6 +308,7 @@ test_old_git_conflict() {
   head="$(head_of "${DIR[a]}")"
   pull a && die "'pull' says it worked"
   expect "the conflict is not reported" grep -q "Merge conflict with 'origin/main' in: s.md" "${S}/pull.out"
+  expect "a conflict counts as a file saved meanwhile" test -z "$(G a for-each-ref refs/syncalibur/rescue)"
   expect "HEAD moved" test "$(head_of "${DIR[a]}")" = "${head}"
   expect "an operation is still open" no_operation a
   expect "files changed" clean a

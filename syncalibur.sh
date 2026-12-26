@@ -2108,7 +2108,7 @@ begin_history_change() {
 
 end_history_change() { rm -f "${MERGE_MARKER_FILE}" 2>/dev/null || true; }
 
-operation_in_progress() {
+merge_or_rebase_open() {
   [[ -e "${GIT_DIR}/MERGE_HEAD" || -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" ]]
 }
 
@@ -2199,16 +2199,17 @@ git_operation() {
   CONFLICT_FILES=""
   begin_history_change "${kind}" "${branch}"
   RUN_OUTPUT="$(LANGUAGE=en git "$@" 2>&1)" || rc=1
-  if (( rc )) && operation_in_progress; then
+  if (( rc )) && merge_or_rebase_open; then
     CONFLICT_FILES="$(git -c core.quotePath=false diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ')"
     # Changed but not in conflict: saved by an editor meanwhile
-    if [[ -n "$(git diff --name-only --diff-filter=u 2>/dev/null)" ]] && rescued="$(rescue_worktree)"; then
+    if [[ -n "$(comm -13 <(git diff --name-only --diff-filter=U 2>/dev/null | sort -u) <(git diff --name-only 2>/dev/null | sort -u))" ]] \
+      && rescued="$(rescue_worktree)"; then
       log "▲ Files were saved during a ${kind} that had to be undone; a copy is in ${rescued} (see: git show --stat ${rescued})."
     fi
     git "${kind}" --abort > /dev/null 2>&1 || true
   fi
   # Still in progress: leave the marker for recover_interrupted_sync
-  operation_in_progress || end_history_change
+  merge_or_rebase_open || end_history_change
   return "${rc}"
 }
 
