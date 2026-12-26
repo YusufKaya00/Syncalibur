@@ -2648,6 +2648,92 @@ cmd_pr() {
 
 LAST_SELF_CHECK_TS=0
 
+# What this daemon runs: script and engine file. Another daemon's self-update, install.sh or a manual pull changes it.
+installed_version_id() {
+  printf '%s|%s\n' "$(file_signature "${SCRIPT_PATH}")" "$(file_signature "${GO_ENGINE_BIN}")"
+}
+
+# Starts the daemon again with the script that is on disk now, in the same process (the supervisor stays the same)
+reload_daemon() {
+  stop_self_update
+  trap - EXIT INT TERM
+  cd / || true
+  exec -a syncalibur bash "${SCRIPT_PATH}" run
+}
+
+RUNNING_VERSION_ID=""
+LAST_VERSION_CHECK_TS=0
+reload_if_version_changed() {
+  local now id
+  now="$(date +%s)"
+  (( now - LAST_VERSION_CHECK_TS >= 10 )) || return 0
+  LAST_VERSION_CHECK_TS="${now}"
+  id="$(installed_version_id)"
+  [[ -n "${RUNNING_VERSION_ID}" ]] || RUNNING_VERSION_ID="${id}"
+  [[ "${id}" != "${RUNNING_VERSION_ID}" ]] || return 0
+  # Half an update (another daemon is at it) or somebody's unfinished edit: look again later
+  [[ ! -d "${SELF_REPO_ROOT:-/nonexistent}/.git/syncalibur.updating" ]] || return 0
+  bash -n "${SCRIPT_PATH}" 2>/dev/null || return 0
+  if [[ -n "${SELF_REPO_ROOT}" ]] && ! git -C "${SELF_REPO_ROOT}" diff --quiet HEAD -- "${SCRIPT_PATH}" 2>/dev/null; then
+    return 0
+  fi
+  log "⟳ Syncalibur was updated on this computer; hot-reloading daemon..."
+  reload_daemon
+}
+
+# build_engine <git tree-ish of the Syncalibur clone> <output file>: builds that version aside and tries it out
+build_engine() {
+  local src rc=0
+  src="$(mktemp -d "${TMPDIR:-/tmp}/syncalibur-build.XXXXXX")" || return 1
+  RUN_OUTPUT="could not unpack the new version"
+  if git -C "${SELF_REPO_ROOT}" archive "$1" 2>/dev/null | tar -x -C "${src}" 2>/dev/null && [[ -f "${src}/go.mod" ]]; then
+    # shellcheck disable=SC2016
+    run_captured 600 bash -c 'cd "$1" && exec go build -ldflags="-s -w" -o "$2" ./cmd/syncalibur-engine' _ "${src}" "$2" || rc=1
+    if (( rc == 0 )); then
+      run_captured 20 "$2" version || rc=1
+    fi
+  else
+    rc=1
+  fi
+  rm -rf "${src:?}"
+  (( rc == 0 )) || rm -f "$2"
+  return "${rc}"
+}
+
+install_engine() {
+  chmod +x "$1" 2>/dev/null || true
+  if ! mv -f "$1" "${GO_ENGINE_BIN}" 2>/dev/null; then
+    # Windows can't replace a running program, but it can rename it
+    mv -f "${GO_ENGINE_BIN}" "${GO_ENGINE_BIN}.old" 2>/dev/null
+    mv -f "$1" "${GO_ENGINE_BIN}" 2>/dev/null || { mv -f "${GO_ENGINE_BIN}.old" "${GO_ENGINE_BIN}" 2>/dev/null; return 1; }
+  fi
+  # ensure_go_engine compares it with the source file, which the update has just written
+  touch "${GO_ENGINE_BIN}" 2>/dev/null || true
+  ln -sf "$(basename "${GO_ENGINE_BIN}")" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null \
+    || cp -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" 2>/dev/null || true
+}
+
+SELF_UPDATE_LOCK=""
+SELF_UPDATE_PID=""
+SELF_UPDATE_NOTE_FILE="${GIT_DIR}/syncalibur.update-problem"
+
+# self_update_problem <new version> <text> [details, raises an alert]: once per problem, restarts included
+self_update_problem() {
+  [[ "$(cat "${SELF_UPDATE_NOTE_FILE}" 2>/dev/null)" != "$1 $2" ]] || return 0
+  printf '%s\n' "$1 $2" 2>/dev/null > "${SELF_UPDATE_NOTE_FILE}"
+  log "▲ Self-Update: $2"
+  [[ -z "${3:-}" ]] || trigger_failure_alert "SELF-UPDATE (${SELF_REPO_ROOT})" "$2" "$3"
+}
+
+stop_self_update() {
+  [[ -n "${SELF_UPDATE_PID}" ]] || return 0
+  if kill -0 "${SELF_UPDATE_PID}" 2>/dev/null; then
+    kill_process_tree TERM "${SELF_UPDATE_PID}"
+    rmdir "${SELF_UPDATE_LOCK}" 2>/dev/null
+  fi
+  SELF_UPDATE_PID=""
+}
+
 sync_and_update_self_repo() {
   local now force_upd=0
   # Consume the trigger even when updates are off: a leftover file makes wait_for_fs_change spin
@@ -2655,56 +2741,92 @@ sync_and_update_self_repo() {
     rm -f "${UPD_TRIGGER_FILE}" 2>/dev/null || true
     force_upd=1
   fi
+  reload_if_version_changed
   [[ "${SELF_AUTO_UPDATE}" == "true" ]] || return 0
   [[ -n "${SELF_REPO_ROOT}" && -d "${SELF_REPO_ROOT}/.git" ]] || return 0
+  # Its own daemon pulls it like any other repository; the reload above does the rest
+  [[ "${SELF_REPO_ROOT}" != "${REPO_ROOT}" ]] || return 0
   now="$(date +%s)"
-
-  # External repo daemons never auto-commit Syncalibur's own repo to prevent thundering herd locks.
-  # Syncalibur is committed by its own dedicated daemon when watched.
   if (( ! force_upd )) && (( now - LAST_SELF_CHECK_TS < SELF_CHECK_INTERVAL )); then
     return 0
   fi
   LAST_SELF_CHECK_TS="${now}"
 
   local self_branch self_remote="origin"
-  self_branch="$(git -C "${SELF_REPO_ROOT}" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")"
+  self_branch="$(git -C "${SELF_REPO_ROOT}" symbolic-ref --quiet HEAD 2>/dev/null || echo "")"
+  self_branch="${self_branch#refs/heads/}"
   [[ -n "${self_branch}" ]] || return 0
-
   git -C "${SELF_REPO_ROOT}" remote get-url "${self_remote}" >/dev/null 2>&1 || return 0
-  run_with_timeout 30 git -C "${SELF_REPO_ROOT}" fetch -q "${self_remote}" "${self_branch}" 2>/dev/null || return 0
 
-
-  local local_sha remote_sha behind_cnt
-  local_sha="$(git -C "${SELF_REPO_ROOT}" rev-parse -q --verify HEAD 2>/dev/null || echo "")"
-  remote_sha="$(git -C "${SELF_REPO_ROOT}" rev-parse -q --verify "refs/remotes/${self_remote}/${self_branch}" 2>/dev/null || echo "")"
-  [[ -n "${local_sha}" && -n "${remote_sha}" && "${local_sha}" != "${remote_sha}" ]] || return 0
-
-  behind_cnt="$(git -C "${SELF_REPO_ROOT}" rev-list --count "HEAD..refs/remotes/${self_remote}/${self_branch}" 2>/dev/null || echo 0)"
-  (( behind_cnt > 0 )) || return 0
-
-  log "⇄ Self-Update: Detected ${behind_cnt} new upstream commit(s) in Syncalibur (${local_sha:0:7} -> ${remote_sha:0:7}). Pulling & rebuilding..."
-  local pull_out
-  if pull_out="$(run_with_timeout 60 git -C "${SELF_REPO_ROOT}" pull --rebase --autostash "${self_remote}" "${self_branch}" 2>&1)"; then
-    printf '%s\n' "${pull_out}" >> "${LOG_FILE}"
-    chmod +x "${SCRIPT_PATH}" 2>/dev/null || true
-    rm -f "${GO_ENGINE_BIN}" "${GO_ENGINE_COMPAT_BIN}" "${LOGO_ANSI_FILE}" 2>/dev/null || true
-    ensure_go_engine || true
-    ensure_logo_ansi || true
-    clear_sync_failure
-    send_webhook_notification "summary" "⟳ Syncalibur Self-Updated (${local_sha:0:7} → ${remote_sha:0:7})" "Pulled ${behind_cnt} upstream commit(s), rebuilt Go engine, and hot-reloaded daemon." "${pull_out}"
-    log "✓ Self-Update: Syncalibur updated to ${remote_sha:0:7}; hot-reloading daemon in the background..."
-    trap - EXIT
-    if [[ -x "${GO_ENGINE_BIN}" ]]; then
-      exec "${GO_ENGINE_BIN}" daemon-exec "${SCRIPT_PATH}" run
-    else
-      exec /usr/bin/env bash "${SCRIPT_PATH}" run
-    fi
-  else
-    printf '%s\n' "${pull_out}" >> "${LOG_FILE}"
-    git -C "${SELF_REPO_ROOT}" rebase --abort >/dev/null 2>&1 || true
-    log "▲  Self-Update failed: $(push_error_summary "${pull_out}")"
-    trigger_failure_alert "SELF-UPDATE (${SELF_REPO_ROOT})" "Failed to pull latest Syncalibur update from ${self_remote}/${self_branch}" "${pull_out}"
+  # One daemon of a fleet does the work, the others reload when it is done
+  SELF_UPDATE_LOCK="${SELF_REPO_ROOT}/.git/syncalibur.updating"
+  if ! mkdir "${SELF_UPDATE_LOCK}" 2>/dev/null; then
+    (( now - $(file_mtime_epoch "${SELF_UPDATE_LOCK}") > 1800 )) || return 0
+    touch "${SELF_UPDATE_LOCK}" 2>/dev/null || return 0
   fi
+  # In the background: a build can take minutes. reload_if_version_changed notices the result.
+  (
+    RUN_ID="-update"
+    RUNNING_CHILD_PID=""
+    update_self_repo "${self_remote}" "${self_branch}" "${force_upd}"
+    rmdir "${SELF_UPDATE_LOCK}" 2>/dev/null
+  ) < /dev/null > /dev/null 2>&1 &
+  SELF_UPDATE_PID=$!
+}
+
+# update_self_repo <remote> <branch> <try again>: 0 = updated. The new engine is built and tried out before anything is replaced; when
+# that fails, the old script and the old engine stay.
+update_self_repo() {
+  local upstream="refs/remotes/$1/$2" name="$1/$2" local_sha remote_sha behind new_engine="" self_ssh out
+  self_ssh="$(ssh_command_for "${SELF_REPO_ROOT}")"
+  run_captured 60 env LANGUAGE=en ${self_ssh:+GIT_SSH_COMMAND="${self_ssh}"} \
+    git -C "${SELF_REPO_ROOT}" fetch -q -- "$1" "+refs/heads/$2:${upstream}" || return 1
+
+  local_sha="$(git -C "${SELF_REPO_ROOT}" rev-parse -q --verify HEAD 2>/dev/null || echo "")"
+  remote_sha="$(git -C "${SELF_REPO_ROOT}" rev-parse -q --verify "${upstream}" 2>/dev/null || echo "")"
+  [[ -n "${local_sha}" && -n "${remote_sha}" && "${local_sha}" != "${remote_sha}" ]] || return 1
+  behind="$(git -C "${SELF_REPO_ROOT}" rev-list --count "HEAD..${upstream}" 2>/dev/null || echo 0)"
+  (( behind > 0 )) || return 1
+  if ! git -C "${SELF_REPO_ROOT}" merge-base --is-ancestor HEAD "${upstream}"; then
+    self_update_problem "${remote_sha}" "'${SELF_REPO_ROOT}' has commits of its own, so it is not updated automatically. Merge '${name}' there yourself."
+    return 1
+  fi
+
+  if ! git -C "${SELF_REPO_ROOT}" diff --quiet HEAD "${upstream}" -- cmd go.mod go.sum 2>/dev/null; then
+    if command -v go >/dev/null 2>&1; then
+      # Don't build a version again that failed already
+      (( $3 )) || ! grep -qs "^${remote_sha} .*does not build" "${SELF_UPDATE_NOTE_FILE}" || return 1
+      new_engine="${GO_ENGINE_BIN}.new.$$"
+      mkdir -p "$(dirname "${GO_ENGINE_BIN}")" 2>/dev/null || true
+      log "⇄ Self-Update: ${behind} new commit(s) (${local_sha:0:7} -> ${remote_sha:0:7}). Building the new engine..."
+      if ! build_engine "${upstream}" "${new_engine}"; then
+        self_update_problem "${remote_sha}" "The engine of version ${remote_sha:0:7} does not build here; staying on ${local_sha:0:7}." "${RUN_OUTPUT}"
+        return 1
+      fi
+    elif [[ -x "${GO_ENGINE_BIN}" ]]; then
+      self_update_problem "${remote_sha}" "Version ${remote_sha:0:7} needs a new engine, and Go is not installed; staying on ${local_sha:0:7}." \
+        "Install Go (https://go.dev/dl), then the update runs by itself."
+      return 1
+    fi
+  fi
+
+  # Fast-forward only: it either happens completely or not at all
+  if ! out="$(LANGUAGE=en git -C "${SELF_REPO_ROOT}" merge --ff-only "${upstream}" 2>&1)"; then
+    [[ -z "${new_engine}" ]] || rm -f "${new_engine}"
+    self_update_problem "${remote_sha}" "Cannot update '${SELF_REPO_ROOT}' to ${remote_sha:0:7}: $(push_error_summary "${out}")" "${out}"
+    return 1
+  fi
+  chmod +x "${SCRIPT_PATH}" 2>/dev/null || true
+  if [[ -n "${new_engine}" ]] && ! install_engine "${new_engine}"; then
+    log "▲ Self-Update: could not replace '${GO_ENGINE_BIN}'; it is rebuilt on the next start."
+    rm -f "${new_engine}"
+  fi
+  rm -f "${LOGO_ANSI_FILE}" "${SELF_UPDATE_NOTE_FILE}" 2>/dev/null || true
+  ensure_logo_ansi || true
+  log "✓ Self-Update: Syncalibur updated to ${remote_sha:0:7}."
+  [[ "$(sed -n '2p' "${FAIL_REPORT_FILE}" 2>/dev/null)" == "SELF-UPDATE"* ]] && clear_sync_failure
+  send_webhook_notification "summary" "⟳ Syncalibur Self-Updated (${local_sha:0:7} → ${remote_sha:0:7})" "Pulled ${behind} upstream commit(s) and reloaded the daemon." "${out}"
+  return 0
 }
 
 # ==============================================================================
