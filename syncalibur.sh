@@ -2841,41 +2841,57 @@ nap() {
   NAP_PID=""
 }
 
+WATCHER_ERRORS=0
+# watcher_failed <exit code> <error output>: a watcher that can't watch must not look like "nothing changed"
+watcher_failed() {
+  WATCHER_ERRORS=$(( WATCHER_ERRORS + 1 ))
+  if grep -qiE 'max_user_watches|upper limit|No space left|too many open files' <<< "$2"; then
+    WATCHER_ERRORS=3
+    log "▲ Too many folders to watch; checking every ${POLL_INTERVAL}s instead. To fix: sudo sysctl fs.inotify.max_user_watches=524288"
+  elif (( WATCHER_ERRORS >= 3 )); then
+    log "▲ ${FS_WATCHER} does not work here (exit code $1: $(head -n 1 <<< "$2")); checking every ${POLL_INTERVAL}s instead."
+  fi
+  if (( WATCHER_ERRORS >= 3 )); then
+    FS_WATCHER="polling"
+  fi
+  nap "${POLL_INTERVAL}"
+}
+
+# wait_for_fs_change [seconds]: 0 = look at the files, 1 = the time passed without an event. Events only make things
+# faster: what the watcher misses is found by the daemon's own regular check.
 wait_for_fs_change() {
-  local timeout="${1:-${POLL_INTERVAL}}"
+  local timeout="${1:-${POLL_INTERVAL}}" rc=0 err_file="${GIT_DIR}/syncalibur.watch.$$" err ignored root
   [[ -f "${SYNC_TRIGGER_FILE}" || -f "${UPD_TRIGGER_FILE}" ]] && return 0
+  # Below the watched folder only: the repository itself may live in a folder with one of these names
+  ignored='/(.*/)?((\.git|node_modules)(/|$)|\.#|4913$|\.DS_Store$|[^/]*(~|\.sw[a-z])$)'
 
   case "${FS_WATCHER}" in
     inotifywait)
-      local rc=0
-      run_with_timeout "$(( timeout + 2 ))" inotifywait \
-        -r -q -t "${timeout}" \
-        -e modify,close_write,move,create,delete \
-        --exclude '(/\.git(/|$)|/\.git/.*|/node_modules(/|$)|/vendor(/|$)|/target(/|$)|/\.venv(/|$)|/\.terraform(/|$)|/dist(/|$)|/build(/|$)|\.swp$|\.tmp$|4913$|~|\.DS_Store$)' \
-        "${WATCH_PATH}" >/dev/null 2>&1 || rc=$?
-      if (( rc == 0 )); then
-        return 0
-      elif (( rc != 1 && rc != 2 && rc != 124 )); then
-        # System error (e.g. ENOSPC / too many watches); back off to prevent 100% CPU busy-spin
-        nap 2
-      fi
-      return 1
+      # Relative to the repository, the current folder: the exclude pattern sees the path as given
+      root="."
+      [[ "${SCOPE}" == "." ]] || root="./${SCOPE}"
+      run_with_timeout "$(( timeout + 10 ))" inotifywait -r -q -t "${timeout}" \
+        -e modify,close_write,move,create,delete,attrib --exclude "^\.${ignored}" -- "${root}" > /dev/null 2> "${err_file}" || rc=$?
+      # 2 = no event in time, 1 = error
+      (( rc == 2 )) && rc=124
       ;;
     fswatch)
-      if run_with_timeout "${timeout}" fswatch \
-        -1 -t "${timeout}" \
-        -e '/\.git(/|$)' -e '/node_modules(/|$)' -e '/vendor(/|$)' -e '/target(/|$)' -e '/\.venv(/|$)' -e '/\.terraform(/|$)' -e '\.swp$' -e '\.tmp$' -e '\.DS_Store$' \
-        "${WATCH_PATH}" >/dev/null 2>&1; then
-        return 0
-      fi
-      return 1
+      root="$(printf '%s' "${WATCH_PATH}" | sed 's/[][\.*^$()+?{}|]/\\&/g')"
+      run_with_timeout "${timeout}" fswatch -1 -r -E -e "^${root}${ignored}" "${WATCH_PATH}" > /dev/null 2> "${err_file}" || rc=$?
       ;;
-
     *)
       nap "${timeout}"
       return 0
       ;;
   esac
+  err="$(cat "${err_file}" 2>/dev/null)"
+  rm -f "${err_file}" 2>/dev/null || true
+  case "${rc}" in
+    0) WATCHER_ERRORS=0; return 0 ;;
+    124) WATCHER_ERRORS=0; return 1 ;;
+  esac
+  watcher_failed "${rc}" "${err}"
+  return 0
 }
 
 # ==============================================================================
@@ -2885,7 +2901,8 @@ wait_for_fs_change() {
 log() {
   local line
   line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
-  printf '%s\n' "${line}" >> "${LOG_FILE}"
+  # stderr first: the folder may be gone
+  printf '%s\n' "${line}" 2>/dev/null >> "${LOG_FILE}"
   if [[ "${SYNCALIBUR_BACKGROUND:-0}" != "1" ]]; then
     if [[ -t 1 ]]; then
       format_log_line "${line}"
@@ -5162,6 +5179,106 @@ on_exit() {
   log "○ Syncalibur stopped."
 }
 
+# The daemon's TERM/INT trap: bash runs it at once, because everything slow is waited for with `wait`
+stop_daemon() {
+  stop_running_child
+  stop_self_update
+  rm -f "${GIT_DIR}/syncalibur.out.$$" "${GIT_DIR}/syncalibur.out.$$-update" "${GIT_DIR}/syncalibur.watch.$$" 2>/dev/null
+  exit 0
+}
+
+# Waits while the repository folder is gone; starts over when another one is in its place (restored backup, new clone).
+# This process still sits in the old folder, and git would go on working there.
+check_repo_in_place() {
+  local id=""
+  if [[ . -ef "${REPO_ROOT}" ]]; then
+    [[ -f "${DAEMON_ID_FILE}" ]] && IFS= read -r id < "${DAEMON_ID_FILE}"
+    [[ "${id}" == "${DAEMON_ID}" ]] && return 0
+  fi
+  if [[ -e "${REPO_ROOT}/.git" ]] && git -C "${REPO_ROOT}" rev-parse --absolute-git-dir > /dev/null 2>&1; then
+    log "⟳ The repository folder was replaced; starting over with the new one..."
+    reload_daemon
+  fi
+  if (( ! REPO_GONE )); then
+    REPO_GONE=1
+    # The log file went with the folder
+    echo "▲ '${REPO_ROOT}' is gone (moved, deleted or not mounted). Waiting for it..." >&2
+  fi
+  return 1
+}
+
+# sync_is_stalled <reason>: git is busy or no branch is checked out. Normal for a moment; after 10 minutes somebody
+# should know, because nothing is synced meanwhile.
+STALLED_SINCE=0
+STALL_ALERTED=0
+sync_is_stalled() {
+  local now
+  now="$(date +%s)"
+  notice "▲  $1; paused."
+  (( STALLED_SINCE > 0 )) || STALLED_SINCE="${now}"
+  if (( ! STALL_ALERTED && now - STALLED_SINCE >= ${SYNCALIBUR_STALL_ALERT_SECONDS:-600} )); then
+    STALL_ALERTED=1
+    record_push_state "PAUSED" "$1" "${REPO_ROOT}"
+    trigger_failure_alert "SYNC PAUSED" "Nothing is synced: $1" \
+      "This has lasted for $(( (now - STALLED_SINCE) / 60 )) minutes. Finish or cancel it (git status shows how), or check out a branch."
+  fi
+}
+
+sync_is_not_stalled() {
+  (( STALLED_SINCE > 0 )) && LAST_NOTICE=""
+  STALLED_SINCE=0
+  (( STALL_ALERTED )) || return 0
+  STALL_ALERTED=0
+  rm -f "${PUSH_STATE_FILE}" 2>/dev/null || true
+  [[ "$(sed -n '2p' "${FAIL_REPORT_FILE}" 2>/dev/null)" == "SYNC PAUSED" ]] && clear_sync_failure
+  return 0
+}
+
+# settle_push_state <unpushed commits>: removes a state whose reason is gone (pushed by hand, conflict resolved, ...)
+settle_push_state() {
+  local state=""
+  [[ -f "${PUSH_STATE_FILE}" ]] && IFS='|' read -r state _ < "${PUSH_STATE_FILE}"
+  case "${state}" in
+    BLOCKED_SHIELD | BLOCKED_SYNTAX) [[ -z "${QUARANTINED[*]-}${HELD[*]-}" ]] || return 0 ;;
+    FAILED | OFFLINE | PUSHING) (( $1 == 0 )) || return 0 ;;
+    BLOCKED_CONFLICT | PAUSED) ;;
+    *) return 0 ;;
+  esac
+  rm -f "${PUSH_STATE_FILE}" 2>/dev/null || true
+  record_held_files || true
+  if (( $1 == 0 )) && [[ -f "${FAIL_REPORT_FILE}" ]]; then
+    case "$(sed -n '2p' "${FAIL_REPORT_FILE}")" in
+      "GIT FETCH"* | "SELF-UPDATE"*) ;;
+      *) clear_sync_failure ;;
+    esac
+  fi
+}
+
+# commits_to_push <remote> <branch>: 0 = something has to go out. The number is in UNPUSHED.
+UNPUSHED=0
+commits_to_push() {
+  local urls url sha
+  UNPUSHED="$(unpushed_count "$1" "$2")"
+  sha="$(git rev-parse -q --verify "refs/heads/$2")" || return 1
+  if [[ "$(git rev-parse -q --verify "refs/syncalibur/pr/$2")" == "${sha}" ]]; then
+    # Waiting in a pull request
+    UNPUSHED=0
+    return 1
+  fi
+  (( UNPUSHED > 0 )) && return 0
+  urls="$(get_push_urls "$1")"
+  [[ "${urls}" == *$'\n'* ]] || return 1
+  # Several push URLs: is one of them behind?
+  while IFS= read -r url; do
+    [[ -n "${url}" ]] || continue
+    if ! git merge-base --is-ancestor "${sha}" "$(pushed_ref "${url}" "$2")" 2>/dev/null; then
+      UNPUSHED=1
+      return 0
+    fi
+  done <<< "${urls}"
+  return 1
+}
+
 run_daemon() {
   cd "${REPO_ROOT}" || exit 1
   mkdir -p "$(dirname "${LOG_FILE}")"
@@ -5181,16 +5298,36 @@ run_daemon() {
     exit 1
   fi
   echo "${SYNCALIBUR_SUPERVISOR_PID:-$$}" > "${PID_FILE}"
+  DAEMON_RUNNING=1
   trap on_exit EXIT
-  trap 'exit 0' INT TERM
+  trap stop_daemon INT TERM
+
+  # Lets check_repo_in_place notice that .git was replaced
+  DAEMON_ID_FILE="${GIT_DIR}/syncalibur.daemon-id"
+  DAEMON_ID="$$ ${RANDOM}${RANDOM}"
+  REPO_GONE=0
+  printf '%s\n' "${DAEMON_ID}" > "${DAEMON_ID_FILE}"
+  RUNNING_VERSION_ID="$(installed_version_id)"
+
+  # Windows process ids of the supervisor may mean nothing to this shell: only watch one that can be seen
+  local watch_supervisor=0
+  if [[ -n "${SYNCALIBUR_SUPERVISOR_PID:-}" ]] && kill -0 "${SYNCALIBUR_SUPERVISOR_PID}" 2>/dev/null; then
+    watch_supervisor=1
+  fi
 
   if [[ "${SYNCALIBUR_BACKGROUND:-0}" != "1" && -t 1 ]]; then
     print_syncalibur_dashboard
   fi
 
-  local remote branch busy head snap id_raw git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via
-  local idle_snapshot="" last_hold_snapshot="" next_hold_retry=0 checked_head="" push_pending=0 next_retry=0 retry_delay="${RETRY_BASE}" force_sync=0 fs_changed=1
-  local last_commit_ts=0 last_burst_notice=0
+  local remote branch busy id_raw git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via now rc
+  # look_again: check the files in this cycle (an event, or the last cycle did something). Without it they are still
+  # checked every FULL_CHECK seconds, so an edit can't stay unseen for long, whatever the daemon was doing.
+  local look_again=1 last_look=0 FULL_CHECK=15
+  # idle_snapshot: files that can't be committed and were left alone; hold_snapshot: the last commit failed on these
+  local idle_snapshot="" hold_snapshot="" next_hold_retry=0 hold_delay=15 snap commit_rc fs_event=1
+  local push_pending=0 next_retry=0 retry_delay="${RETRY_BASE}" checked="" blocked_head="" force_sync=0 was_paused=1
+  local last_commit_ts=0 last_pull=0 was_offline=0 wait_secs offline_delay=20
+  (( RETRY_BASE < offline_delay )) && offline_delay="${RETRY_BASE}"
 
   id_raw="$(detect_user_identity)"
   IFS='|' read -r git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via <<< "${id_raw}"
@@ -5203,6 +5340,9 @@ run_daemon() {
 
   log "● Syncalibur started. Repo: ${REPO_ROOT} (scope: ${SCOPE}, watcher: ${FS_WATCHER})"
   log "◆ Targets: $(describe_push_targets_inline "${remote}")"
+  if [[ -n "${REMOTE_OVERRIDE}" && "${REMOTE_OVERRIDE}" != "${remote}" ]]; then
+    log "▲ SYNCALIBUR_REMOTE='${REMOTE_OVERRIDE}' is not a remote name; using '${remote}'."
+  fi
   log "◆ Identity: ${git_user} <${git_email}> (GitHub: ${gh_user:-n/a}, GitLab: ${gl_user:-n/a}, Key: ${ssh_cred})"
   if [[ "${SELF_AUTO_UPDATE}" == "true" && -n "${SELF_REPO_ROOT}" ]]; then
     log "⇄ Self-Update: Watching Syncalibur repo (${SELF_REPO_ROOT}) for local & upstream updates every ${SELF_CHECK_INTERVAL}s."
@@ -5210,21 +5350,52 @@ run_daemon() {
   log "◆  Poll: ${POLL_INTERVAL}s | Debounce: ${DEBOUNCE_WAIT}s | Burst Cooldown: ${BURST_COOLDOWN}s (auto-tidy: ${AUTO_TIDY}, auto-pr: ${AUTO_PR})"
 
   while true; do
+    if (( watch_supervisor )) && ! kill -0 "${SYNCALIBUR_SUPERVISOR_PID}" 2>/dev/null; then
+      log "✕ The supervisor process (${SYNCALIBUR_SUPERVISOR_PID}) is gone; stopping, so that a new daemon can start."
+      exit 1
+    fi
+    if ! check_repo_in_place; then
+      nap "${POLL_INTERVAL}"
+      continue
+    fi
     trim_log
 
     # --- 0) Watch & auto-update Syncalibur's own repository ------------------
     sync_and_update_self_repo
 
+    # Every `continue` below means "not now": look at everything again in the next cycle
+
     # Honor interactive pause toggle from `syncalibur status` / `syncalibur pause`
     if [[ -f "${PAUSE_FILE}" ]]; then
-      push_pending=0
-      next_retry=0
+      was_paused=1 look_again=1 checked="" idle_snapshot="" next_retry=0
       notice "▲  Paused by user. Run 'syncalibur resume' or press [p] in 'syncalibur status' to resume."
       nap "${POLL_INTERVAL}"
       continue
     fi
 
-    force_sync=0
+    recover_interrupted_sync || true
+    if ! branch="$(get_branch)"; then
+      look_again=1 checked=""
+      sync_is_stalled "Detached HEAD, no branch is checked out"
+      nap "${POLL_INTERVAL}"
+      continue
+    fi
+    branch="${branch#heads/}"
+    if busy="$(repo_busy)"; then
+      look_again=1 checked=""
+      sync_is_stalled "Git operation in progress (${busy})"
+      nap "${POLL_INTERVAL}"
+      continue
+    fi
+    sync_is_not_stalled
+
+    if (( was_paused )); then
+      was_paused=0
+      LAST_NOTICE=""
+      if declare -F reattach_undone > /dev/null; then reattach_undone || true; fi
+    fi
+
+    # The trigger is gone only now that this cycle can act on it
     if [[ -f "${SYNC_TRIGGER_FILE}" ]]; then
       rm -f "${SYNC_TRIGGER_FILE}" 2>/dev/null || true
       force_sync=1
@@ -5233,24 +5404,13 @@ run_daemon() {
     # Dynamically resolve current repository mode on every iteration so mode changes
     # from 'syncalibur mode', TUI [m], or .syncalibur/repos.list take effect immediately.
     MODE="$(resolve_current_repo_mode "${REPO_ROOT}")"
-
     remote="$(get_remote)"
-
-    if ! branch="$(get_branch)"; then
-      notice "▲  Detached HEAD; paused until a branch is checked out."
-      nap; continue
-    fi
-    if busy="$(repo_busy)"; then
-      notice "▲  Git operation in progress (${busy}); paused."
-      nap; continue
-    fi
-    LAST_NOTICE=""
 
     # Strict Manual Mode Barrier: In manual mode, background auto-sync, auto-commit,
     # and auto-push are completely disabled. The daemon only acts when force_sync is
     # explicitly triggered (via 'syncalibur sync', 'syncalibur save', or [s] in TUI cockpit).
     if [[ "${MODE}" == "manual" ]] && (( ! force_sync )); then
-      push_pending=0
+      look_again=1 checked="" push_pending=0 idle_snapshot=""
       local unpushed_now=0
       unpushed_now="$(unpushed_count "${remote}" "${branch}" 2>/dev/null || echo 0)"
       if has_changes_in_scope; then
@@ -5260,99 +5420,107 @@ run_daemon() {
       else
         notice "⏸  Manual mode active (idle • on-demand quicksave only)."
       fi
-      if wait_for_fs_change "${POLL_INTERVAL}"; then
-        fs_changed=1
-      else
-        fs_changed=0
-      fi
+      wait_for_fs_change "${POLL_INTERVAL}" || true
       continue
     fi
 
     # --- 1) Bidirectional Sync (fetch remote & fast-forward / rebase) --------
-    if ! safe_bidirectional_sync "${remote}" "${branch}" "${force_sync}"; then
-      if auto_resolve_config_conflicts "${REPO_ROOT}"; then
-        log "✓ Auto-resolved configuration conflict after sync cycle."
-      else
-        push_pending=0
-        nap "${POLL_INTERVAL}"
-        continue
-      fi
+    # A new commit may be the solution of what blocks the pull: don't wait for the interval
+    rc="${force_sync}"
+    last_pull="${LAST_BI_SYNC_TS}" was_offline=0
+    [[ -f "${OFFLINE_FLAG_FILE}" ]] && was_offline=1
+    if (( PULL_BLOCKED )) && [[ "$(git rev-parse -q --verify HEAD)" != "${blocked_head}" ]]; then rc=1; fi
+    safe_bidirectional_sync "${remote}" "${branch}" "${rc}" && rc=0 || rc=$?
+    # 1 = blocked: go on committing local edits, so that nothing stays uncommitted for days, but push nothing
+    if ! on_branch "${branch}"; then
+      look_again=1 checked=""
+      continue
     fi
+    # The watcher did not run meanwhile
+    [[ "${last_pull}" == "${LAST_BI_SYNC_TS}" ]] || look_again=1
+    if (( was_offline )) && [[ ! -f "${OFFLINE_FLAG_FILE}" ]]; then next_retry=0; fi
 
     # --- 2) Stage & commit local file changes --------------------------------
-    if (( fs_changed || force_sync || push_pending )) && has_changes_in_scope; then
-      snap="$(snapshot)"
-      if (( force_sync )) || [[ "${snap}" != "${idle_snapshot}" ]]; then
-        if [[ -n "${last_hold_snapshot}" && "${snap}" == "${last_hold_snapshot}" ]]; then
-          # Snapshot unchanged since last hold/quarantine; check quietly every 15s instead of spamming logs
-          if (( $(date +%s) < next_hold_retry )); then
-            nap "${POLL_INTERVAL}"
+    now="$(date +%s)"
+    if (( look_again || force_sync || now - last_look >= FULL_CHECK )); then
+      look_again=0
+      last_look="${now}"
+      if has_changes_in_scope; then
+        snap="$(snapshot)"
+        if (( ! force_sync )) && [[ "${snap}" == "${idle_snapshot}" ]]; then
+          : # Nothing in it that can be committed
+        elif (( ! force_sync )) && [[ "${snap}" == "${hold_snapshot}" ]] && (( now < next_hold_retry )); then
+          : # The last commit failed; try again later
+        else
+          if [[ "${snap}" != "${hold_snapshot}" ]]; then
+            hold_delay=15
+            log "✦ Changes detected; waiting for writes to settle..."
+          fi
+          (( force_sync )) || wait_for_quiet
+          look_again=1
+          if ! on_branch "${branch}" || repo_busy > /dev/null; then
+            checked=""
             continue
           fi
-        fi
-        log "✦ Changes detected; waiting for writes to settle..."
-        (( ! force_sync )) && wait_for_quiet
-        repo_busy >/dev/null && continue
-        commit_rc=0
-        commit_changes || commit_rc=$?
-        if (( commit_rc == 2 )); then
-          idle_snapshot="$(snapshot)"
-          last_hold_snapshot=""
-        elif (( commit_rc == 0 )); then
-          idle_snapshot="$(snapshot)"
-          last_hold_snapshot=""
-          push_pending=1
-          last_commit_ts="$(date +%s)"
-          if (( $(date +%s) >= next_retry )); then
-            next_retry=0
-            retry_delay="${RETRY_BASE}"
-          fi
-        else
-          last_hold_snapshot="$(snapshot)"
-          idle_snapshot=""
-          next_hold_retry=$(( $(date +%s) + 15 ))
-        fi
-      fi
-    fi
-
-    # --- 3) Detect unpushed commits (startup, manual commits, branch switch) -
-    head="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
-    if (( force_sync )) || [[ -n "${head}" && "${head}" != "${checked_head}" ]]; then
-      checked_head="${head}"
-      if (( $(unpushed_count "${remote}" "${branch}") > 0 )); then
-        push_pending=1
-        (( force_sync )) && next_retry=0
-      fi
-    fi
-
-    # --- 4) Push to remote, batching rapid bursts and auto-squashing/auto-PR --
-    if (( push_pending )) && (( $(date +%s) >= next_retry )); then
-      local now_ts
-      now_ts="$(date +%s)"
-      local time_since_commit=$(( now_ts - last_commit_ts ))
-
-      if (( ! force_sync )) && (( BURST_COOLDOWN > 0 )) && (( last_commit_ts > 0 )) && (( time_since_commit < BURST_COOLDOWN )); then
-        local remaining=$(( BURST_COOLDOWN - time_since_commit ))
-        if (( now_ts - last_burst_notice >= 4 )); then
-          notice "⏳ Batching rapid edits (cooldown: ${remaining}s remaining before push)..."
-          last_burst_notice="${now_ts}"
+          # Taken before the commit: an edit made while it runs has to look like something new
+          snap="$(snapshot)"
+          commit_rc=0
+          commit_changes || commit_rc=$?
+          case "${commit_rc}" in
+            0)
+              idle_snapshot="" hold_snapshot=""
+              last_commit_ts="$(date +%s)"
+              ;;
+            2) idle_snapshot="${snap}" hold_snapshot="" ;;
+            *)
+              idle_snapshot="" hold_snapshot="${snap}"
+              next_hold_retry=$(( $(date +%s) + hold_delay ))
+              # Without a new edit it will hardly work next time either
+              if (( ! fs_event && hold_delay < 240 )); then hold_delay=$(( hold_delay * 2 )); fi
+              ;;
+          esac
         fi
       else
-        local unpushed_cnt=0
-        unpushed_cnt="$(unpushed_count "${remote}" "${branch}")"
+        idle_snapshot="" hold_snapshot="" QUARANTINED=() HELD=()
+      fi
 
+      # --- 3) Anything to push? Also finds commits made by hand, before a pause or while a pull was blocked
+      if commits_to_push "${remote}" "${branch}"; then
+        push_pending=1
+      else
+        push_pending=0
+      fi
+      if (( ! PULL_BLOCKED )) && [[ -z "${hold_snapshot}" ]]; then settle_push_state "${UNPUSHED}"; fi
+    fi
+    if [[ "${checked}" != "${remote}/${branch}@$(git rev-parse -q --verify HEAD)" ]]; then
+      checked="${remote}/${branch}@$(git rev-parse -q --verify HEAD)"
+      if commits_to_push "${remote}" "${branch}"; then push_pending=1; else push_pending=0; fi
+    fi
+    (( PULL_BLOCKED )) && blocked_head="$(git rev-parse -q --verify HEAD)"
+    (( force_sync )) && next_retry=0
+
+    # --- 4) Push to remote, batching rapid bursts and auto-squashing/auto-PR --
+    wait_secs="${POLL_INTERVAL}"
+    now="$(date +%s)"
+    if (( push_pending && ! PULL_BLOCKED && now >= next_retry )); then
+      local remaining=$(( BURST_COOLDOWN - (now - last_commit_ts) ))
+      if (( ! force_sync && BURST_COOLDOWN > 0 && last_commit_ts > 0 && remaining > 0 )); then
+        notice "⏳ Batching rapid edits before the push (${BURST_COOLDOWN}s cooldown)..."
+        (( remaining < wait_secs )) && wait_secs="${remaining}"
+      else
         # Adaptive Burst Detection:
         # If unpushed commits reach TIDY_THRESHOLD (default 3), treat as an active burst/sprint.
         # If fewer than TIDY_THRESHOLD (e.g. 1 or 2 small single commits), keep them separate!
         local was_burst=0
-        if (( unpushed_cnt >= TIDY_THRESHOLD )); then
+        if (( UNPUSHED >= TIDY_THRESHOLD )); then
           was_burst=1
         fi
 
-        if (( was_burst )) && [[ "${AUTO_TIDY}" == "true" ]]; then
-          log "◈ Adaptive Auto-Tidy: Squashing ${unpushed_cnt} burst micro-commits (threshold: ${TIDY_THRESHOLD}) into 1 clean conventional commit..."
+        # Squashing rewrites commits: not when one of them is on a remote already
+        if (( was_burst )) && [[ "${AUTO_TIDY}" == "true" ]] && ! range_is_published "refs/remotes/$(get_fetch_remote "${remote}")/${branch}"; then
+          log "◈ Adaptive Auto-Tidy: Squashing ${UNPUSHED} burst micro-commits (threshold: ${TIDY_THRESHOLD}) into 1 clean conventional commit..."
           cmd_tidy "${REPO_ROOT}" >> "${LOG_FILE}" 2>&1 || true
-          unpushed_cnt="$(unpushed_count "${remote}" "${branch}")"
+          commits_to_push "${remote}" "${branch}" || true
         fi
 
         # Determine target: Pull Request vs Direct Remote Push
@@ -5363,35 +5531,41 @@ run_daemon() {
           should_open_pr=1
         fi
 
+        rc=0
         if (( should_open_pr )); then
-          log "⇄ Auto-PR triggered (${unpushed_cnt} commit(s)); opening/updating Pull Request for '${branch}'..."
-          if cmd_pr "${branch}" >> "${LOG_FILE}" 2>&1; then
-            push_pending=0
-            last_commit_ts=0
-            retry_delay="${RETRY_BASE}"
-          else
-            next_retry=$(( $(date +%s) + retry_delay ))
-            log "↻ Retrying Auto-PR in ${retry_delay}s."
-            retry_delay=$(( retry_delay * 2 > RETRY_MAX ? RETRY_MAX : retry_delay * 2 ))
+          log "⇄ Auto-PR triggered (${UNPUSHED} commit(s)); opening/updating Pull Request for '${branch}'..."
+          cmd_pr "${branch}" >> "${LOG_FILE}" 2>&1 || rc=1
+          if (( rc == 0 )); then
+            git update-ref "refs/syncalibur/pr/${branch}" "refs/heads/${branch}" 2>/dev/null || true
           fi
         else
-          if push_changes "${remote}" "${branch}"; then
-            push_pending=0
-            last_commit_ts=0
-            retry_delay="${RETRY_BASE}"
-          else
-            next_retry=$(( $(date +%s) + retry_delay ))
-            log "↻ Retrying the push in ${retry_delay}s."
-            retry_delay=$(( retry_delay * 2 > RETRY_MAX ? RETRY_MAX : retry_delay * 2 ))
-          fi
+          push_changes "${remote}" "${branch}" || rc=$?
         fi
+
+        look_again=1 checked=""
+        case "${rc}" in
+          0)
+            push_pending=0 last_commit_ts=0 next_retry=0 retry_delay="${RETRY_BASE}"
+            LAST_NOTICE=""
+            ;;
+          3) next_retry=$(( $(date +%s) + offline_delay )) ;;
+          *)
+            # Blocked: the pull decides when it goes on
+            if (( ! PULL_BLOCKED )); then
+              next_retry=$(( $(date +%s) + retry_delay ))
+              (( rc == 4 )) || log "↻ Retrying the push in ${retry_delay}s."
+              retry_delay=$(( retry_delay * 2 > RETRY_MAX ? RETRY_MAX : retry_delay * 2 ))
+            fi
+            ;;
+        esac
       fi
     fi
+    force_sync=0
 
-    if wait_for_fs_change "${POLL_INTERVAL}"; then
-      fs_changed=1
-    else
-      fs_changed=0
+    fs_event=0
+    if wait_for_fs_change "${wait_secs}"; then
+      fs_event=1
+      look_again=1
     fi
   # Hides the lock from every child (alert windows, webhooks, git gc) and from the self-update exec;
   # bash itself keeps holding it on a private close-on-exec copy.
