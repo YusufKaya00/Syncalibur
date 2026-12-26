@@ -115,7 +115,8 @@ teardown() {
   local rc=$? pid
   trap - EXIT
   exec 2>/dev/null
-  for pid in "${PIDS[@]}"; do kill_tree "${pid}"; done
+  # A daemon that the CLI (re)started on its own is not in PIDS
+  for pid in "${PIDS[@]}" $(cat "${S}"/*/.git/syncalibur.pid); do kill_tree "${pid}"; done
   exit "${rc}"
 }
 
