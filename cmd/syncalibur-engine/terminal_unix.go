@@ -44,10 +44,6 @@ func getTerminalSize() (int, int) {
 	return 24, 80
 }
 
-func isProcessAlive(pid int) bool {
-	return syscall.Kill(pid, 0) == nil
-}
-
 func notifyResize(ch chan os.Signal) {
 	signal.Notify(ch, syscall.SIGWINCH)
 }

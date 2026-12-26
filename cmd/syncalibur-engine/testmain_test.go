@@ -6,11 +6,18 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMain gives every test the same surroundings: the developer's own config, proxies and Syncalibur settings
 // must not decide whether the suite is green.
-func TestMain(m *testing.M) { os.Exit(runIsolated(m)) }
+func TestMain(m *testing.M) {
+	if os.Getenv("TEST_ACT_AS_SUPERVISOR") != "" { // a supervisor needs a process of its own, see supervisor_test.go
+		minRestartPause = 50 * time.Millisecond
+		os.Exit(runDaemonSupervisor(os.Args[1]))
+	}
+	os.Exit(runIsolated(m))
+}
 
 func runIsolated(m *testing.M) int {
 	// Child `go build`s keep the real caches, HOME is about to change
@@ -87,4 +94,16 @@ func chdirT(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(old) })
+}
+
+// newClone returns a clone on main that is in sync with its remote.
+func newClone(t *testing.T) string {
+	t.Helper()
+	src := newRepo(t)
+	bare := filepath.Join(t.TempDir(), "remote.git")
+	gitT(t, src, "clone", "-q", "--bare", src, bare)
+	dir := filepath.Join(t.TempDir(), "clone")
+	gitT(t, src, "clone", "-q", bare, dir)
+	dir, _ = filepath.EvalSymlinks(dir)
+	return dir
 }
