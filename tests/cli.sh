@@ -426,6 +426,18 @@ test_hook_blocks_what_is_staged() {
   return 0
 }
 
+# Needs the engine to scan the index, not the files
+test_hook_reads_the_index() {
+  ok "${A}" hook install
+  secret > "${A}/k.txt"
+  git -C "${A}" add k.txt
+  echo harmless > "${A}/k.txt"
+  OUT="$(git -C "${A}" commit -m oops 2>&1)" && die "the staged secret was committed"
+  git -C "${A}" add k.txt
+  secret > "${A}/k.txt"
+  OUT="$(git -C "${A}" commit -m fine 2>&1)" || die "stopped because of a change that is not staged"
+}
+
 test_hook_custom_pattern() {
   echo 'SYNCALIBUR_SENSITIVE_PATTERNS="*.private"' >> "${SYNCALIBUR_CONFIG}"
   ok "${A}" hook install
@@ -649,6 +661,18 @@ test_resolve_by_hand() {
   git -C "${B}" add story.txt
   ok "${B}" resolve
   resolved "${B}" both
+}
+
+test_resolve_during_undo() {
+  diverge
+  git -C "${B}" fetch -q
+  git -C "${B}" merge -q -X ours --no-edit origin/main
+  push "${B}"
+  local tip
+  tip="$(head_of "${B}")"
+  ok "${B}" undo
+  ok "${B}" resolve --ours
+  at "${B}" "${tip}" "resolve after an undo"
 }
 
 test_resolve_nothing() {
