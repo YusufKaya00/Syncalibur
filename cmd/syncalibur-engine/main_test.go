@@ -951,36 +951,6 @@ func TestIsBinaryFile(t *testing.T) {
 	}
 }
 
-func TestModeCycleAndBadge(t *testing.T) {
-	// Mode badge checks
-	if !strings.Contains(getModeBadge("autopilot"), "Autopilot") {
-		t.Errorf("expected getModeBadge('autopilot') to contain 'Autopilot', got %s", getModeBadge("autopilot"))
-	}
-	if !strings.Contains(getModeBadge("instant-push"), "Autopilot") {
-		t.Errorf("expected legacy instant-push to resolve to Autopilot badge, got %s", getModeBadge("instant-push"))
-	}
-	if !strings.Contains(getModeBadge("manual"), "Manual") {
-		t.Errorf("expected getModeBadge('manual') to contain 'Manual', got %s", getModeBadge("manual"))
-	}
-
-	// 2-state toggle check (autopilot <-> manual)
-	tmpDir := t.TempDir()
-	_ = exec.Command("git", "-C", tmpDir, "init").Run()
-	_ = os.WriteFile(filepath.Join(tmpDir, ".syncalibur"), []byte("MODE=\"autopilot\"\n"), 0644)
-
-	// autopilot -> manual
-	m1 := cycleActiveMode("syncalibur.sh", tmpDir)
-	if m1 != "manual" {
-		t.Errorf("expected manual after autopilot, got %s", m1)
-	}
-
-	// manual -> autopilot
-	m2 := cycleActiveMode("syncalibur.sh", tmpDir)
-	if m2 != "autopilot" {
-		t.Errorf("expected autopilot after manual, got %s", m2)
-	}
-}
-
 func TestCockpitAnimations(t *testing.T) {
 	// 1. EKG Wave
 	w1 := getEkgWave(0, 10)

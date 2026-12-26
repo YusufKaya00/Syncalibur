@@ -1,0 +1,274 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// configValue returns the last value given to one of keys in a syncalibur.env / .syncalibur file, read the way
+// load_config in syncalibur.sh reads it: optional "export", quotes, trailing comments.
+func configValue(file string, keys ...string) (string, bool) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", false
+	}
+	value, found := "", false
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		k = strings.TrimSpace(strings.TrimPrefix(k, "export "))
+		if !ok {
+			continue
+		}
+		for _, key := range keys {
+			if strings.EqualFold(k, key) {
+				value, found = unquoteConfigValue(v), true
+			}
+		}
+	}
+	return value, found
+}
+
+func unquoteConfigValue(v string) string {
+	v = strings.TrimSpace(v)
+	if v != "" && (v[0] == '"' || v[0] == '\'') {
+		if end := strings.IndexByte(v[1:], v[0]); end >= 0 {
+			return v[1 : 1+end]
+		}
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] == '#' && (i == 0 || v[i-1] == ' ' || v[i-1] == '\t') {
+			v = v[:i]
+		}
+	}
+	return strings.TrimSpace(v)
+}
+
+// localConfigValue looks a setting up in the repository's own config files, most specific first.
+func localConfigValue(repoRoot string, keys ...string) string {
+	for _, name := range []string{".syncalibur", ".syncalibur.env", "syncalibur.env"} {
+		if v, _ := configValue(filepath.Join(repoRoot, name), keys...); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// installDirs lists where syncalibur.sh, syncalibur.env and repos.list may live, best guess first.
+func installDirs(scriptPath string) []string {
+	var dirs []string
+	add := func(path string, up int) {
+		if real, err := filepath.EvalSymlinks(path); err == nil {
+			path = real
+		}
+		for ; up > 0; up-- {
+			path = filepath.Dir(path)
+		}
+		dirs = append(dirs, path)
+	}
+	if scriptPath != "" {
+		add(scriptPath, 1)
+	}
+	if exe, err := os.Executable(); err == nil {
+		add(exe, 2) // <install>/bin/syncalibur
+	}
+	return dirs
+}
+
+// globalConfigFile is the config the script would use; an explicitly chosen one is never replaced by the default.
+func globalConfigFile(scriptPath string) string {
+	for _, name := range []string{"SYNCALIBUR_CONFIG", "AUTO_SYNC_CONFIG"} {
+		if file := os.Getenv(name); file != "" {
+			return file
+		}
+	}
+	for _, dir := range installDirs(scriptPath) {
+		if file := filepath.Join(dir, "syncalibur.env"); fileExists(file) {
+			return file
+		}
+	}
+	return ""
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func expandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, path[1:])
+		}
+	}
+	return path
+}
+
+func canonicalizeMode(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case "manual", "idle", "sentinel":
+		return "manual"
+	default:
+		return "autopilot"
+	}
+}
+
+// resolveEffectiveRepoMode follows the daemon's order: git config syncalibur.mode, the repository's config files,
+// the fleet list, the environment, the global config.
+func resolveEffectiveRepoMode(repoPath, fleetLineMode string) string {
+	if m := gitConfigMode(repoPath); m != "" {
+		return canonicalizeMode(m)
+	}
+	if m := localConfigValue(repoPath, "MODE", "SYNCALIBUR_MODE"); m != "" {
+		return canonicalizeMode(m)
+	}
+	if fleetLineMode == "" {
+		fleetLineMode = findRepoModeInFleetList(repoPath)
+	}
+	if fleetLineMode != "" {
+		return canonicalizeMode(fleetLineMode)
+	}
+	if m := strings.TrimSpace(os.Getenv("SYNCALIBUR_MODE")); m != "" {
+		return canonicalizeMode(m)
+	}
+	if file := globalConfigFile(""); file != "" {
+		if m, _ := configValue(file, "MODE", "SYNCALIBUR_MODE"); m != "" {
+			return canonicalizeMode(m)
+		}
+	}
+	return "autopilot"
+}
+
+// gitConfigMode reads syncalibur.mode. It only starts git when a config file mentions it: the prompt runs this
+// before every shell command.
+func gitConfigMode(repoRoot string) string {
+	gitDir := resolveGitDirFast(repoRoot)
+	if gitDir == "" {
+		return ""
+	}
+	files := []string{filepath.Join(commonGitDir(gitDir), "config"), filepath.Join(gitDir, "config.worktree")}
+	if home, err := os.UserHomeDir(); err == nil {
+		files = append(files, filepath.Join(home, ".gitconfig"), filepath.Join(home, ".config", "git", "config"))
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		if text := strings.ToLower(string(data)); strings.Contains(text, "[syncalibur") || strings.Contains(text, "[include") {
+			out, err := exec.Command("git", "-C", repoRoot, "config", "--get", "syncalibur.mode").Output()
+			if err != nil {
+				return ""
+			}
+			return strings.TrimSpace(string(out))
+		}
+	}
+	return ""
+}
+
+type fleetRepoConfig struct {
+	Path     string
+	Mode     string
+	Remote   string
+	Interval string
+}
+
+// parseFleetEntry reads one line of repos.list: `path [mode=manual] [remote=x]`. The path ends at the first " [" and
+// may contain spaces; '#' starts a comment only at the line start or after a space. The old form without brackets
+// (`path mode=manual`, `path manual`) still works.
+func parseFleetEntry(line string) *fleetRepoConfig {
+	line = strings.TrimSpace(line)
+	for i := 0; i < len(line); i++ {
+		if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			line = strings.TrimSpace(line[:i])
+			break
+		}
+	}
+	if line == "" {
+		return nil
+	}
+	cfg := &fleetRepoConfig{Remote: "origin"}
+	apply := func(attr string) bool {
+		k, v, ok := strings.Cut(attr, "=")
+		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
+		switch {
+		case ok && k == "mode":
+			cfg.Mode = canonicalizeMode(v)
+		case ok && k == "remote":
+			cfg.Remote = v
+		case ok && k == "interval":
+			cfg.Interval = v
+		case !ok && (k == "manual" || k == "autopilot"):
+			cfg.Mode = k
+		default:
+			return false
+		}
+		return true
+	}
+
+	path, attrs, bracketed := strings.Cut(line, " [")
+	if bracketed {
+		for _, attr := range strings.Split(attrs, "[") {
+			apply(strings.Trim(strings.TrimSpace(attr), "]"))
+		}
+	} else if !fileExists(expandHome(path)) {
+		for {
+			i := strings.LastIndexAny(path, " \t")
+			if i < 0 || !apply(path[i+1:]) {
+				break
+			}
+			path = strings.TrimSpace(path[:i])
+		}
+	}
+	cfg.Path = expandHome(strings.TrimSpace(path))
+	if abs, err := filepath.Abs(cfg.Path); err == nil {
+		cfg.Path = abs
+	}
+	return cfg
+}
+
+func findRepoModeInFleetList(repoRoot string) string {
+	files := []string{os.Getenv("SYNCALIBUR_FLEET_LIST")}
+	if files[0] == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			files = append(files, filepath.Join(home, ".config", "syncalibur", "repos.list"))
+		}
+		for _, dir := range installDirs("") {
+			files = append(files, filepath.Join(dir, "repos.list"))
+		}
+	}
+	abs, err := filepath.Abs(repoRoot)
+	if err != nil {
+		abs = repoRoot
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if cfg := parseFleetEntry(line); cfg != nil && cfg.Path == abs && cfg.Mode != "" {
+				return cfg.Mode
+			}
+		}
+	}
+	return ""
+}
+
+// commonGitDir is the directory a worktree shares with its main checkout.
+func commonGitDir(gitDir string) string {
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return gitDir
+	}
+	dir := strings.TrimSpace(string(data))
+	if filepath.IsAbs(dir) {
+		return dir
+	}
+	return filepath.Join(gitDir, dir)
+}
