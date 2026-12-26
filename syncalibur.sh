@@ -1928,38 +1928,20 @@ safe_bidirectional_sync() {
 
 render_auto_pr_body() {
   local repo_dir="$1" base_branch="$2" head_branch="$3" pr_title="$4" trigger_reason="${5:-Protected Branch Auto-PR (\`GH006\`)}"
-  local diff_range="refs/remotes/origin/${base_branch}..HEAD"
-  local head_sha base_sha
-  head_sha="$(git -C "${repo_dir}" rev-parse -q --verify HEAD 2>/dev/null || echo "")"
-  base_sha="$(git -C "${repo_dir}" rev-parse -q --verify "refs/remotes/origin/${base_branch}" 2>/dev/null || echo "")"
-  if [[ -z "${base_sha}" || "${head_sha}" == "${base_sha}" ]]; then
+  local remote="origin" base_ref diff_range stat_summary file_line total=0
+  git -C "${repo_dir}" remote 2>/dev/null | grep -qx "origin" || remote="$(get_remote "${repo_dir}")"
+  base_ref="refs/remotes/${remote}/${base_branch}"
+  # Three dots: what this branch changed, not what happened on the base meanwhile
+  if git -C "${repo_dir}" merge-base "${base_ref}" HEAD >/dev/null 2>&1; then
+    diff_range="${base_ref}...HEAD"
+  else
+    base_ref=""
     diff_range="HEAD~1..HEAD"
   fi
-
-  local stat_summary changed_list file_line
-  stat_summary="$(git -C "${repo_dir}" diff --shortstat "${diff_range}" 2>/dev/null || echo "1 file changed")"
+  stat_summary="$(git -C "${repo_dir}" diff --shortstat "${diff_range}" 2>/dev/null || true)"
   stat_summary="${stat_summary#"${stat_summary%%[![:space:]]*}"}"
 
-  local chk_go=" " chk_sh=" " chk_inst=" " chk_docs=" " chk_app=" "
-  changed_list=""
-  while IFS= read -r file_line; do
-    [[ -z "${file_line}" ]] && continue
-    changed_list="${changed_list}- \`${file_line}\`"$'\n'
-    case "${file_line}" in
-      cmd/syncalibur-engine/*|*.go) chk_go="x" ;;
-      syncalibur.sh) chk_sh="x" ;;
-      install.sh|.github/*) chk_inst="x" ;;
-      README.md|*.env.example|*.list.example|docs/*|*.md) chk_docs="x" ;;
-      *) chk_app="x" ;;
-    esac
-  done < <(git -C "${repo_dir}" diff --name-only "${diff_range}" 2>/dev/null)
-
-  if [[ -z "${changed_list}" ]]; then
-    changed_list="- \`$(git -C "${repo_dir}" log -1 --name-only --pretty=format: HEAD 2>/dev/null | head -n 1 || echo "repository files")\`"$'\n'
-    chk_app="x"
-  fi
-
-  cat << EOF
+  cat << EOT
 ## ◈ Summary
 
 **${pr_title}**
@@ -1968,84 +1950,126 @@ render_auto_pr_body() {
 | :--- | :--- |
 | **Trigger** | ${trigger_reason} |
 | **Branches** | \`${head_branch}\` → \`${base_branch}\` |
-| **Diff Stat** | \`${stat_summary:-auto-sync}\` |
-| **Sync Engine** | Syncalibur Autonomous Git Daemon |
+| **Changes** | ${stat_summary:-none} |
 
----
+## ◆ Commits
 
-## ◆ Changed Files & Diff Telemetry
+$(git -C "${repo_dir}" log --max-count=50 --pretty=format:'- %h %s' ${base_ref:+"${base_ref}..HEAD"} ${base_ref:---max-count=1} 2>/dev/null)
 
-${changed_list}
----
+## ◆ Changed Files
 
-## ◆ Component Area
-
-- [${chk_go}] **Go Core Engine** (\`cmd/syncalibur-engine/main.go\`)
-- [${chk_sh}] **Daemon & Service Supervisor** (\`syncalibur.sh\`)
-- [${chk_inst}] **Public Installer & Packaging** (\`install.sh\`, \`.github/\`)
-- [${chk_docs}] **Documentation & Config Templates** (\`README.md\`, \`syncalibur.env.example\`, \`repos.list.example\`)
-- [${chk_app}] **Application / Repository Code** (watched project files)
-
----
-
-## ⛨ Verification & Safety Checklist
-
-- [x] Secret & large-file safety shield verified (no \`.env\`, \`.pem\`, \`.key\`, \`.tfstate\`, or binaries > ${MAX_FILE_SIZE_MB} MiB)
-- [x] Personal \`syncalibur.env\` and \`repos.list\` files are **not** included in this PR
-- [x] \`bash -n syncalibur.sh && bash -n install.sh\` passes without syntax errors
-- [x] \`go build ./cmd/syncalibur-engine\` compiles cleanly with zero external dependencies
-- [x] \`syncalibur doctor\` passes all 10 diagnostic checks
-EOF
+EOT
+  while IFS= read -r file_line; do
+    total=$(( total + 1 ))
+    (( total <= 100 )) && printf -- '- `%s`\n' "${file_line}"
+  done < <(git -C "${repo_dir}" -c core.quotePath=false diff --name-only "${diff_range}" 2>/dev/null)
+  (( total > 100 )) && printf -- '- ... and %s more\n' "$(( total - 100 ))"
+  printf '\n_Opened by Syncalibur. No tests or builds were run for this pull request._\n'
 }
 
 cmd_pr() {
+  local dry_run=0 base_branch="" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      "") ;;
+      --dry-run | --preview) dry_run=1 ;;
+      -*) usage_error "'pr' does not know '${arg}'."; return 2 ;;
+      *)
+        if is_repo_path_arg "${arg}"; then
+          continue
+        elif [[ -n "${base_branch}" ]]; then
+          usage_error "'pr' takes one base branch."
+          return 2
+        fi
+        base_branch="${arg}"
+        ;;
+    esac
+  done
   cd "${REPO_ROOT}" || return 1
-  local dry_run=0 base_branch="main"
-  if [[ "${1:-}" == "--dry-run" || "${1:-}" == "--preview" ]]; then
-    dry_run=1
-    base_branch="${2:-main}"
-  elif [[ -n "${1:-}" ]]; then
-    base_branch="$1"
-    if [[ "${2:-}" == "--dry-run" || "${2:-}" == "--preview" ]]; then
-      dry_run=1
+  assert_git_operable "${REPO_ROOT}" || return 1
+
+  local remote cur_branch pr_branch="" pr_title pr_body out ref ahead rc=0
+  remote="$(sync_remote)"
+  cur_branch="$(get_branch)" || return 1
+  if [[ -z "${remote}" ]]; then
+    echo -e "${C_RED}✕ This repository has no remote to open a pull request on.${C_RESET}" >&2
+    return 1
+  fi
+  if [[ -z "${base_branch}" ]]; then
+    base_branch="$(git symbolic-ref -q --short "refs/remotes/${remote}/HEAD" 2>/dev/null || true)"
+    base_branch="${base_branch#"${remote}"/}"
+    if [[ -z "${base_branch}" ]]; then
+      base_branch="$(run_with_timeout 15 git ls-remote --symref "${remote}" HEAD 2>/dev/null | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p' | head -n 1)"
+    fi
+    if [[ -z "${base_branch}" ]]; then
+      echo -e "${C_RED}✕ Could not find out the default branch of '${remote}'.${C_RESET} Name it: syncalibur pr <base branch>" >&2
+      return 1
     fi
   fi
 
-  local cur_branch pr_branch pr_title pr_body pr_url
-  cur_branch="$(get_branch || echo main)"
-  pr_title="$(git log -1 --pretty=%s 2>/dev/null || echo "feat: automated Syncalibur update")"
+  if git rev-parse -q --verify "refs/remotes/${remote}/${base_branch}" >/dev/null 2>&1; then
+    ahead="$(git rev-list --count "refs/remotes/${remote}/${base_branch}..HEAD" 2>/dev/null || echo 0)"
+    if (( ahead == 0 )); then
+      echo -e "${C_AMBER}▲ No commits that '${base_branch}' does not have already; there is nothing to propose.${C_RESET}"
+      [[ -n "$(git status --porcelain 2>/dev/null)" ]] && echo "  Your changes are not committed yet: syncalibur commit"
+      return 1
+    fi
+  fi
 
   if [[ "${cur_branch}" == "${base_branch}" ]]; then
-    pr_branch="sync/pr-$(date '+%Y%m%d-%H%M%S')"
+    # Update a request that is still open instead of opening another one for the same commits
+    while IFS= read -r ref; do
+      git merge-base --is-ancestor "${ref}" HEAD 2>/dev/null || continue
+      git merge-base --is-ancestor "${ref}" "refs/remotes/${remote}/${base_branch}" 2>/dev/null && continue
+      pr_branch="${ref#"refs/remotes/${remote}/"}"
+      break
+    done < <(git for-each-ref --sort=-refname --format='%(refname)' "refs/remotes/${remote}/sync/pr-*" 2>/dev/null)
+    [[ -n "${pr_branch}" ]] || pr_branch="sync/pr-$(date '+%Y%m%d-%H%M%S')"
   else
     pr_branch="${cur_branch}"
   fi
-
-  pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${base_branch}" "${pr_branch}" "${pr_title}" "Manual / CLI Pull Request (\`syncalibur pr\`)")"
+  pr_title="$(git log -1 --pretty=%s)"
+  pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${base_branch}" "${pr_branch}" "${pr_title}" "\`syncalibur pr\`")"
 
   if (( dry_run )); then
     printf '%s\n' "${pr_body}"
     return 0
   fi
-
-  echo "↗ Pushing branch '${pr_branch}' to origin..."
-  git push --recurse-submodules=on-demand -u origin "HEAD:refs/heads/${pr_branch}" || return 1
-
-  if command -v gh >/dev/null 2>&1; then
-    echo "⇄ Opening GitHub Pull Request (${pr_branch} -> ${base_branch}) with Syncalibur PR Template..."
-    pr_url="$(gh pr create --base "${base_branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" 2>&1)" && {
-      echo "✓ Pull Request created: ${pr_url}"
-      send_webhook_notification "summary" "⇄ Pull Request Opened ($(basename "${REPO_ROOT}"))" "${pr_title}" "${pr_url}"
-      return 0
-    }
-    echo "▲  ${pr_url}" >&2
-  elif command -v glab >/dev/null 2>&1; then
-    echo "⇄ Opening GitLab Merge Request (${pr_branch} -> ${base_branch}) with Syncalibur PR Template..."
-    glab mr create --target-branch "${base_branch}" --source-branch "${pr_branch}" --title "${pr_title}" --description "${pr_body}" --yes && return 0
-  else
-    echo "ℹ  Install 'gh' (GitHub CLI) or 'glab' (GitLab CLI) to create PRs directly from the terminal."
-    printf '\n%s\n' "${pr_body}"
+  if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
+    echo -e "${C_AMBER}▲ You have uncommitted changes; they are not part of this pull request.${C_RESET}"
   fi
+
+  echo "↗ Pushing to branch '${pr_branch}' on ${remote}..."
+  # No -u: it would make the current branch pull from the request's branch from now on
+  if ! run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand "${remote}" "HEAD:refs/heads/${pr_branch}"; then
+    echo -e "${C_RED}✕ The push failed; no pull request was opened.${C_RESET}" >&2
+    return 1
+  fi
+
+  local tool=""
+  if command -v gh >/dev/null 2>&1 && ! [[ "$(git remote get-url "${remote}" 2>/dev/null)" == *gitlab* ]]; then
+    tool="gh"
+    out="$(gh pr create --base "${base_branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" 2>&1)" || rc=$?
+  elif command -v glab >/dev/null 2>&1; then
+    tool="glab"
+    out="$(glab mr create --target-branch "${base_branch}" --source-branch "${pr_branch}" --title "${pr_title}" --description "${pr_body}" --yes 2>&1)" || rc=$?
+  else
+    echo -e "${C_AMBER}▲ The branch is pushed, but no pull request was opened: 'gh' (GitHub) or 'glab' (GitLab) is not installed.${C_RESET}"
+    echo "  Open it on the website: '${pr_branch}' into '${base_branch}'. This text is ready to paste:"
+    printf '\n%s\n' "${pr_body}"
+    return 1
+  fi
+  if (( rc != 0 )) && grep -qi 'already exists' <<< "${out}"; then
+    echo "✓ Updated the open pull request for '${pr_branch}'."
+    return 0
+  elif (( rc != 0 )); then
+    printf '%s\n' "${out}" >&2
+    echo -e "${C_RED}✕ The branch '${pr_branch}' is pushed, but '${tool}' could not open the pull request (see above).${C_RESET}" >&2
+    return 1
+  fi
+  echo "✓ Pull request opened: ${out}"
+  send_webhook_notification "summary" "⇄ Pull Request Opened ($(basename "${REPO_ROOT}"))" "${pr_title}" "${out}"
+  return 0
 }
 
 # ==============================================================================
