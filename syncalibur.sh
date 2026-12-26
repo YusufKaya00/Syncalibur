@@ -3531,6 +3531,7 @@ push_error_summary() {
 }
 
 PUSH_LIMIT=""
+NO_REMOTE_TOLD=0
 
 describe_url() {
   local parsed slug
@@ -3609,10 +3610,12 @@ push_changes() {
     urls="$(get_push_urls "${remote}")"
   fi
   if [[ -z "${urls}" ]]; then
-    notice "ℹ No remote to push to; commits stay on this computer. To add one: git remote add origin <url>"
+    (( NO_REMOTE_TOLD )) || log "ℹ No remote to push to; commits stay on this computer. To add one: git remote add origin <url>"
+    NO_REMOTE_TOLD=1
     rm -f "${PUSH_STATE_FILE}" 2>/dev/null || true
     return 4
   fi
+  NO_REMOTE_TOLD=0
 
   if [[ "$(git rev-parse -q --verify "refs/syncalibur/pr/${branch}")" == "$(git rev-parse -q --verify "refs/heads/${branch}")" ]]; then
     record_synced "waiting in a pull request"
