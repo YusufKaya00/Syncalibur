@@ -3891,141 +3891,156 @@ cmd_shield() {
   esac
 }
 
-resolve_current_repo_mode() {
-  local target_repo="${1:-${REPO_ROOT}}"
-  local m=""
-
-  # 1. Check repo-local .syncalibur or syncalibur.env (per-repo explicit configuration)
-  local cfg
-  for cfg in "${target_repo}/.syncalibur" "${target_repo}/.syncalibur.env" "${target_repo}/syncalibur.env"; do
-    if [[ -f "${cfg}" ]]; then
-      local found_mode
-      found_mode="$(grep -iE '^(MODE|SYNCALIBUR_MODE)=' "${cfg}" 2>/dev/null | tail -n1 || true)"
-      if [[ "${found_mode}" =~ [=\"][[:space:]]*([a-zA-Z0-9_-]+) ]]; then
-        m="${BASH_REMATCH[1]}"
-        break
-      fi
+# The MODE value in a config file, as written; empty when there is none
+config_file_mode() {
+  local file="$1" line found=""
+  [[ -f "${file}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?(SYNCALIBUR_)?[Mm][Oo][Dd][Ee][[:space:]]*=[[:space:]]*[\"\']?([A-Za-z0-9_-]+) ]]; then
+      found="${BASH_REMATCH[3]}"
     fi
+  done < "${file}"
+  printf '%s' "${found}"
+}
+
+# The mode=... of this repository's line in repos.list; the path is compared literally, it may hold any character
+fleet_list_mode() {
+  local repo="$1" line
+  [[ -f "${FLEET_LIST_FILE}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ "${line}" == "${repo}"[[:space:]]* ]] || continue
+    line="${line#"${repo}"}"
+    if [[ "${line}" =~ mode=([A-Za-z0-9_-]+) ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done < "${FLEET_LIST_FILE}"
+}
+
+# Prints "<value>|<where it comes from>". First match wins: this machine's own setting (.git/config), the
+# repository's file, repos.list, the environment, the global config.
+find_repo_mode() {
+  local repo="$1" value cfg
+  value="$(git -C "${repo}" config --local --get syncalibur.mode 2>/dev/null || true)"
+  [[ -n "${value}" ]] && { printf '%s|%s\n' "${value}" "this machine only (.git/config)"; return 0; }
+  for cfg in .syncalibur .syncalibur.env syncalibur.env; do
+    value="$(config_file_mode "${repo}/${cfg}")"
+    [[ -n "${value}" ]] && { printf '%s|%s\n' "${value}" "${cfg} in the repository"; return 0; }
   done
-
-  # 2. Check repos.list (fleet entry with mode=...)
-  if [[ -z "${m}" && -f "${FLEET_LIST_FILE}" ]]; then
-    local fleet_line
-    fleet_line="$(grep -E "^[[:space:]]*${target_repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null | head -n1 || true)"
-    if [[ "${fleet_line}" =~ mode=([a-zA-Z0-9_-]+) ]]; then
-      m="${BASH_REMATCH[1]}"
-    fi
+  value="$(fleet_list_mode "${repo}")"
+  [[ -n "${value}" ]] && { printf '%s|%s\n' "${value}" "${FLEET_LIST_FILE}"; return 0; }
+  # Exported = really from the environment. Otherwise it is a copy of a config file from when this process started.
+  if [[ -n "${SYNCALIBUR_MODE:-}" && "$(declare -p SYNCALIBUR_MODE 2>/dev/null)" =~ ^declare\ -[a-z]*x ]]; then
+    printf '%s|%s\n' "${SYNCALIBUR_MODE}" "the environment (SYNCALIBUR_MODE)"
+    return 0
   fi
+  value="$(config_file_mode "${CONFIG_FILE:-/dev/null}")"
+  [[ -n "${value}" ]] && { printf '%s|%s\n' "${value}" "${CONFIG_FILE}"; return 0; }
+  printf 'autopilot|default\n'
+}
 
-  # 3. Check environment variable
-  if [[ -z "${m}" && -n "${SYNCALIBUR_MODE:-}" ]]; then
-    m="${SYNCALIBUR_MODE}"
-  fi
-
-  # 4. Check global config file
-  if [[ -z "${m}" && -f "${CONFIG_FILE}" ]]; then
-    local g_mode
-    g_mode="$(grep -iE '^(MODE|SYNCALIBUR_MODE)=' "${CONFIG_FILE}" 2>/dev/null | tail -n1 || true)"
-    if [[ "${g_mode}" =~ [=\"][[:space:]]*([a-zA-Z0-9_-]+) ]]; then
-      m="${BASH_REMATCH[1]}"
-    fi
-  fi
-
-  case "${m}" in
-    manual | idle | sentinel)
-      printf '%s\n' "manual"
-      ;;
-    *)
-      printf '%s\n' "autopilot"
-      ;;
+resolve_current_repo_mode() {
+  local found
+  found="$(find_repo_mode "${1:-${REPO_ROOT}}")"
+  case "${found%%|*}" in
+    [Mm][Aa][Nn][Uu][Aa][Ll] | idle | sentinel) printf '%s\n' "manual" ;;
+    *) printf '%s\n' "autopilot" ;;
   esac
 }
 
 cmd_mode() {
-  local target_mode=""
-  local is_global=0
-  local current_repo
-  current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-
+  local target="" where="repo" show=0 arg
   for arg in "$@"; do
-    if [[ "${arg}" == "--global" || "${arg}" == "-g" ]]; then
-      is_global=1
-    elif [[ -z "${target_mode}" && "${arg}" != -* ]]; then
-      target_mode="${arg}"
-    fi
+    case "${arg}" in
+      --global | -g) where="global" ;;
+      --local) where="local" ;;
+      status) show=1 ;;
+      autopilot) target="autopilot" ;;
+      manual | idle | sentinel) target="manual" ;;
+      *)
+        is_repo_path_arg "${arg}" && continue
+        usage_error "'${arg}' is not a mode. Use: syncalibur mode autopilot | manual | status"
+        return 2
+        ;;
+    esac
   done
+  cd "${REPO_ROOT}" || return 1
 
-  # Determine current active mode and provenance for this repository
-  local current_source="global syncalibur.env"
-  if [[ -f "${current_repo}/.syncalibur" ]] && grep -qiE '^(MODE|SYNCALIBUR_MODE)=' "${current_repo}/.syncalibur"; then
-    current_source="${current_repo}/.syncalibur"
-  elif [[ -f "${current_repo}/syncalibur.env" ]] && grep -qiE '^(MODE|SYNCALIBUR_MODE)=' "${current_repo}/syncalibur.env"; then
-    current_source="${current_repo}/syncalibur.env"
-  elif [[ -f "${FLEET_LIST_FILE}" ]] && grep -E "^[[:space:]]*${current_repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null | grep -qiE 'mode='; then
-    current_source="repos.list (fleet)"
-  fi
-
-  if [[ -z "${target_mode}" ]]; then
-    local eff_mode
-    eff_mode="$(resolve_current_repo_mode "${current_repo}")"
-    print_syncalibur_dashboard
-    echo -e "${C_GOLD}${C_BOLD}◈ Syncalibur Operating Architecture:${C_RESET}"
-    echo -e "  Current Operating Mode : ${C_CYAN}${C_BOLD}${eff_mode}${C_RESET} [source: ${current_source}]"
-    echo -e "  Debounce Settle Time   : ${BURST_COOLDOWN}s • zero-data-loss sentinel active"
+  local found value
+  if [[ -z "${target}" ]] || (( show )); then
+    found="$(find_repo_mode "${REPO_ROOT}")"
+    value="${found%%|*}"
+    echo -e "${C_CYAN}◈ Syncalibur Mode${C_RESET} [$(basename "${REPO_ROOT}")]"
+    echo -e "  Mode : ${C_BOLD}$(resolve_current_repo_mode "${REPO_ROOT}")${C_RESET} ${C_SLATE}(from: ${found#*|})${C_RESET}"
+    case "${value}" in
+      autopilot | manual | idle | sentinel) ;;
+      *) echo -e "  ${C_AMBER}▲ '${value}' is not a mode that exists, so autopilot is used.${C_RESET}" ;;
+    esac
     echo ""
-    echo -e "  ${C_CYAN}${C_BOLD}1. ⚡ autopilot${C_RESET} ${C_SLATE}(Continuous Stream & Workstation Flight Recorder) [Varsayılan]${C_RESET}"
-    echo -e "     • 5s sessizlikte AST commit atar, Shannon Secret Shield korur, doğrudan remote'lara pushlar."
-    echo -e "     • Time Machine: Her adımda yerel kurtarma halkası oluşturur ('syncalibur undo')."
-    echo -e "     • Asla arka planda habersiz PR açmaz; bildirim kirliliği ve korku yaratmaz."
+    echo "  autopilot  commits and pushes on its own, and pulls what other machines pushed"
+    echo "  manual     does nothing in the background; 'syncalibur save [msg]' commits and pushes"
     echo ""
-    echo -e "  ${C_GOLD}${C_BOLD}2. ⏸ manual${C_RESET} ${C_SLATE}(On-Demand Quicksave Only)${C_RESET}"
-    echo -e "     • Arka plan commit atmaz. Yalnızca 'syncalibur save [mesaj]' veya TUI'den [s] tetiklendiğinde senkronize eder."
-    echo ""
-    echo -e "  ${C_SLATE}Hızlı Komutlar:${C_RESET}"
-    echo -e "    Anlık Hızlı Kayıt     : ${C_GOLD}syncalibur save [mesaj]${C_RESET}"
-    echo -e "    Time Machine Geri Al  : ${C_GOLD}syncalibur undo [adım]${C_RESET}"
-    echo -e "    Modu Değiştir         : ${C_GOLD}syncalibur mode <autopilot | manual>${C_RESET}"
+    echo -e "  Change it : ${C_GOLD}syncalibur mode autopilot | manual${C_RESET}   for this repository, on all your machines"
+    echo -e "              ${C_GOLD}  ... --local${C_RESET}                     on this machine only"
+    echo -e "              ${C_GOLD}  ... --global${C_RESET}                    the default for repositories without their own setting"
     return 0
   fi
 
-  case "${target_mode}" in
-    manual | idle | sentinel) target_mode="manual" ;;
-    *) target_mode="autopilot" ;;
+  case "${where}" in
+    global)
+      if [[ -z "${CONFIG_FILE}" || ! -f "${CONFIG_FILE}" || "$(basename "${CONFIG_FILE}")" == "syncalibur.env.example" ]]; then
+        echo -e "${C_RED}✕ There is no global config file yet. Run 'syncalibur install' first.${C_RESET}" >&2
+        return 1
+      fi
+      write_config_mode "${CONFIG_FILE}" "SYNCALIBUR_MODE" "${target}" || return 1
+      echo -e "${C_GREEN}✓ Default mode is now '${target}' (${CONFIG_FILE}).${C_RESET}"
+      ;;
+    local)
+      git config --local syncalibur.mode "${target}" || return 1
+      echo -e "${C_GREEN}✓ Mode is now '${target}' for $(basename "${REPO_ROOT}"), on this machine only.${C_RESET}"
+      ;;
+    *)
+      write_config_mode "${REPO_ROOT}/.syncalibur" "MODE" "${target}" || return 1
+      echo -e "${C_GREEN}✓ Mode is now '${target}' for $(basename "${REPO_ROOT}") (.syncalibur).${C_RESET}"
+      if git config --local --get syncalibur.mode >/dev/null 2>&1; then
+        git config --local --unset-all syncalibur.mode
+        echo -e "  ${C_SLATE}This machine's own setting (--local) was removed, so that the new one counts.${C_RESET}"
+      fi
+      if ! git check-ignore -q .syncalibur 2>/dev/null; then
+        echo -e "  ${C_AMBER}▲ .syncalibur is synced like any other file, so this changes your other machines too.${C_RESET}"
+        echo -e "    ${C_SLATE}Only here? 'syncalibur mode ${target} --local', and undo the change to .syncalibur.${C_RESET}"
+      fi
+      ;;
   esac
-
-  if (( is_global )); then
-    local cfg_file="${CONFIG_FILE:-${SCRIPT_DIR}/syncalibur.env}"
-    if [[ -f "${cfg_file}" ]]; then
-      if grep -q "^SYNCALIBUR_MODE=" "${cfg_file}"; then
-        safe_sed_i "s/^SYNCALIBUR_MODE=.*/SYNCALIBUR_MODE=\"${target_mode}\"/" "${cfg_file}"
-      else
-        echo "SYNCALIBUR_MODE=\"${target_mode}\"" >> "${cfg_file}"
-      fi
-      echo -e "${C_GREEN}✓ Syncalibur global varsayılan modu '${target_mode}' olarak ayarlandı (${cfg_file}).${C_RESET}"
-    fi
-  else
-    local repo_cfg="${current_repo}/.syncalibur"
-    if [[ -f "${repo_cfg}" ]]; then
-      if grep -qiE '^(MODE|SYNCALIBUR_MODE)=' "${repo_cfg}"; then
-        safe_sed_i "s/^(MODE|SYNCALIBUR_MODE)=.*/MODE=\"${target_mode}\"/" "${repo_cfg}"
-      else
-        echo "MODE=\"${target_mode}\"" >> "${repo_cfg}"
-      fi
-    else
-      cat > "${repo_cfg}" << EOF
-# Syncalibur per-repository configuration
-MODE="${target_mode}"
-EOF
-    fi
-    echo -e "${C_GREEN}✓ '${current_repo}' için Syncalibur modu '${target_mode}' olarak ayarlandı (.syncalibur).${C_RESET}"
-    if [[ -f "${FLEET_LIST_FILE}" ]] && grep -qE "^[[:space:]]*${current_repo}([[:space:]]|$)" "${FLEET_LIST_FILE}"; then
-      safe_sed_i "s|^[[:space:]]*(${current_repo})([[:space:]].*)?$|\1 [mode=${target_mode}]|" "${FLEET_LIST_FILE}"
-    fi
+  found="$(find_repo_mode "${REPO_ROOT}")"
+  if [[ "$(resolve_current_repo_mode "${REPO_ROOT}")" != "${target}" ]]; then
+    echo -e "  ${C_AMBER}▲ $(basename "${REPO_ROOT}") stays in '${found%%|*}': that comes from ${found#*|}.${C_RESET}"
+  elif daemon_pid >/dev/null; then
+    echo -e "  ${C_SLATE}The running daemon picks it up within a few seconds.${C_RESET}"
   fi
+}
 
-  if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null)" 2>/dev/null; then
-    echo -e "  ${C_CYAN}↻ Arka plan servisi yeni modla yeniden başlatılıyor...${C_RESET}"
-    cmd_restart
+# Sets the mode in a config file: replaces the line that is there, or adds one
+write_config_mode() {
+  local file="$1" key="$2" value="$3" line content="" written=0
+  if [[ -f "${file}" ]]; then
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?(SYNCALIBUR_)?[Mm][Oo][Dd][Ee][[:space:]]*= ]]; then
+        (( written )) && continue
+        line="${key}=\"${value}\""
+        written=1
+      fi
+      content+="${line}"$'\n'
+    done < "${file}"
+  else
+    content="# Syncalibur per-repository configuration"$'\n'
+  fi
+  (( written )) || content+="${key}=\"${value}\""$'\n'
+  # Written in place: the file may be a symlink, and its permissions matter (it can hold tokens)
+  if ! printf '%s' "${content}" > "${file}"; then
+    echo -e "${C_RED}✕ Could not write ${file}${C_RESET}" >&2
+    return 1
   fi
 }
 
