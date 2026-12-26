@@ -527,9 +527,9 @@ test_no_remote_is_no_failure() {
   start a
   echo x > "${DIR[a]}/x.txt"
   wait_for 25 "the notice" logged a "No remote to push to"
-  expect "x.txt is not committed" G a cat-file -e HEAD:x.txt
+  wait_for 25 "the local commit" eval 'G a cat-file -e HEAD:x.txt 2> /dev/null'
   echo y > "${DIR[a]}/y.txt"
-  wait_for 25 "the second commit" G a cat-file -e HEAD:y.txt
+  wait_for 25 "the second commit" eval 'G a cat-file -e HEAD:y.txt 2> /dev/null'
   sleep 3
   expect "the notice was repeated" test "$(times_logged a "No remote to push to")" -eq 1
   expect "reported as a failure" not logged a "Push failed"
@@ -579,7 +579,7 @@ test_pause_keeps_queued_commits() {
   sed -i.orig 's/BURST_COOLDOWN=1/BURST_COOLDOWN=6/' "${S}/a.env"
   start a
   echo x > "${DIR[a]}/x.txt"
-  wait_for 25 "the commit" G a cat-file -e HEAD:x.txt
+  wait_for 25 "the commit" eval 'G a cat-file -e HEAD:x.txt 2> /dev/null'
   sync a pause > /dev/null
   wait_for 10 "the pause" logged a "Paused by user"
   expect "test setup: pushed before the pause" not on_remote x.txt
