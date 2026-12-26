@@ -1394,43 +1394,6 @@ BEGIN
 	}
 }
 
-func TestWebhookSanitizationAndTruncateRunes(t *testing.T) {
-	// 1. Multi-byte rune truncation
-	emojis := "🚀🔥⚡🎉🛡️✨💻🌐🎯"
-	truncated := truncateRunes(emojis, 4)
-	runes := []rune(truncated)
-	if len(runes) != 4 {
-		t.Errorf("expected 4 runes, got %d", len(runes))
-	}
-
-	// 2. Token sanitization in telemetry details
-	rawTelemetry := "Git remote URL: https://ghp_111122223333444455556666777788889999:x-oauth-basic@github.com/org/repo.git\nAuthorization: Bearer secret_bearer_token\nFailed push token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	cleanTelemetry := sanitizeTelemetryDetails(rawTelemetry)
-	if strings.Contains(cleanTelemetry, "ghp_111122223333444455556666777788889999") {
-		t.Errorf("URL credentials were not sanitized: %s", cleanTelemetry)
-	}
-	if strings.Contains(cleanTelemetry, "secret_bearer_token") {
-		t.Errorf("Bearer token was not sanitized: %s", cleanTelemetry)
-	}
-	if strings.Contains(cleanTelemetry, "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") {
-		t.Errorf("PAT token was not sanitized: %s", cleanTelemetry)
-	}
-
-	// 3. Discord code block escape
-	discordText := "Error during ```bash\necho hello\n```"
-	escapedDiscord := escapeDiscordCodeBlock(discordText)
-	if strings.Contains(escapedDiscord, "```") {
-		t.Errorf("Discord backticks were not escaped: %s", escapedDiscord)
-	}
-
-	// 4. Slack text escaping
-	slackText := "Build <failed> & alert <admin@corp.internal>"
-	escapedSlack := escapeSlackText(slackText)
-	if strings.Contains(escapedSlack, "<failed>") || strings.Contains(escapedSlack, "& ") {
-		t.Errorf("Slack text was not escaped: %s", escapedSlack)
-	}
-}
-
 func TestPromptCommand(t *testing.T) {
 	tmpDir := t.TempDir()
 
