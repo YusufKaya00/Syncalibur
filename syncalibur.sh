@@ -2158,71 +2158,169 @@ trim_log() {
   rm -f "${tmp}"
 }
 
+# printable <name>: a file name as one harmless line
+printable() { printf '%s' "$1" | LC_ALL=C tr '\000-\037\177' '?'; }
+
+# git_subcommand <argv...>: which git command a process runs ("" if unclear)
+git_subcommand() {
+  local word seen=0 skip=0
+  for word in "$@"; do
+    if (( ! seen )); then
+      case "${word##*/}" in
+        git) seen=1 ;;
+        git-*) printf '%s\n' "${word##*/git-}"; return 0 ;;
+      esac
+      continue
+    fi
+    if (( skip )); then skip=0; continue; fi
+    case "${word}" in
+      -C | -c | --git-dir | --work-tree | --namespace | --config-env) skip=1 ;;
+      -*) ;;
+      *) printf '%s\n' "${word}"; return 0 ;;
+    esac
+  done
+}
+
+# git_process_matters <cwd> <subcommand> <roots...>: could this git process hold a lock in one of the roots?
+git_process_matters() {
+  local cwd="$1" root
+  case "$2" in
+    # Readers, often left open for hours in a pager or by an editor plugin
+    log | show | diff | blame | annotate | grep | shortlog | whatchanged | cat-file | ls-files | ls-tree | rev-list | help \
+      | daemon | fsmonitor--daemon | credential-cache--daemon | upload-pack | http-backend | instaweb) return 1 ;;
+  esac
+  shift 2
+  for root in "$@"; do
+    [[ "${cwd}" == "${root}" || "${cwd}" == "${root}/"* ]] && return 0
+  done
+  return 1
+}
+
+# Is a git command that may hold a lock working in this repository? 'git commit -a' closes index.lock while the editor
+# is open, so looking for a process that has the file open is not enough.
+git_process_in_repo() {
+  local dir pid="" comm cwd word
+  local -a roots=("${REPO_ROOT}" "${GIT_DIR}" "${GIT_COMMON_DIR:-${GIT_DIR}}") argv=()
+
+  case "${OS_KERNEL:-}" in
+    MINGW* | MSYS* | CYGWIN*)
+      # No way to ask for its directory: any running git counts
+      ps -W 2>/dev/null | grep -qiE '[\\/]git\.exe'
+      return $?
+      ;;
+  esac
+
+  while IFS= read -r dir; do
+    [[ "${dir}" == "worktree "* ]] && roots+=("${dir#worktree }")
+  done < <(git -C "${REPO_ROOT}" worktree list --porcelain 2>/dev/null)
+
+  if [[ -r /proc/self/comm ]]; then
+    for dir in /proc/[0-9]*; do
+      { IFS= read -r comm < "${dir}/comm"; } 2>/dev/null || continue
+      [[ "${comm}" == git || "${comm}" == git-* ]] || continue
+      cwd="$(readlink "${dir}/cwd" 2>/dev/null)" || continue
+      argv=()
+      { while IFS= read -r -d '' word; do argv+=("${word}"); done < "${dir}/cmdline"; } 2>/dev/null
+      git_process_matters "${cwd}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" "${roots[@]}" && return 0
+    done
+  elif command -v lsof >/dev/null 2>&1; then
+    while IFS= read -r word; do
+      case "${word}" in
+        p*) pid="${word#p}" ;;
+        n*)
+          read -r -a argv <<< "$(ps -o args= -p "${pid}" 2>/dev/null)"
+          git_process_matters "${word#n}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" "${roots[@]}" && return 0
+          ;;
+      esac
+    done < <(lsof -a -c git -d cwd -Fpn 2>/dev/null)
+  fi
+  return 1
+}
+
 is_lock_held_by_process() {
-  local lock_file="$1"
-  [[ ! -e "${lock_file}" ]] && return 1
-  if command -v fuser >/dev/null 2>&1; then
-    fuser "${lock_file}" >/dev/null 2>&1 && return 0
-    return 1
+  local lock_file="$1" fd real_lock
+  [[ -e "${lock_file}" ]] || return 1
+  git_process_in_repo && return 0
+  # Not fuser on macOS: it exits 0 there even when nobody has the file open
+  if [[ "${OS_KERNEL:-}" != Darwin* ]] && command -v fuser >/dev/null 2>&1; then
+    fuser "${lock_file}" >/dev/null 2>&1
+    return $?
   fi
   if command -v lsof >/dev/null 2>&1; then
-    lsof -t "${lock_file}" >/dev/null 2>&1 && return 0
-    return 1
+    lsof -t "${lock_file}" >/dev/null 2>&1
+    return $?
   fi
-  if [[ -d "/proc" ]]; then
-    local real_lock
-    real_lock="$(readlink -f "${lock_file}" 2>/dev/null || echo "${lock_file}")"
+  if [[ -d "/proc/self/fd" ]]; then
+    real_lock="$(resolve_path "${lock_file}")"
     for fd in /proc/[0-9]*/fd/*; do
-      [[ ! -e "${fd}" ]] && continue
-      local target
-      target="$(readlink "${fd}" 2>/dev/null || true)"
-      if [[ "${target}" == "${real_lock}" ]]; then
-        return 0
-      fi
-    done 2>/dev/null
+      [[ "$(readlink "${fd}" 2>/dev/null)" == "${real_lock}" ]] && return 0
+    done
     return 1
   fi
   # If no inspection tool exists on this platform, assume lock is held (do not delete)
   return 0
 }
 
-# Removes an index.lock left behind by a dead git process.
+# heal_stale_index_lock [lock file]: removes a lock left behind by a git process that died (power loss, kill -9).
+# Ten minutes, because a commit message editor or a hook can keep a lock for a while.
 heal_stale_index_lock() {
-  local lock="${GIT_DIR}/index.lock" mtime age
+  local lock="${1:-${GIT_DIR}/index.lock}" mtime age
+  [[ -e "${lock}" ]] || return 0
   mtime="$(file_mtime_epoch "${lock}")"
   # 0 = the lock is already gone: a live git just finished, and the next lock belongs to someone else
   (( mtime > 0 )) || return 0
   age=$(( $(date +%s) - mtime ))
-  if (( age > 60 )) && ! is_lock_held_by_process "${lock}"; then
-    log "▲ Auto-healed stale '${lock}' (${age}s old; no process holding fd)."
-    rm -f "${lock}" 2>/dev/null || true
-  fi
+  (( age > 600 )) || return 0
+  is_lock_held_by_process "${lock}" && return 0
+  # Looking for its owner took a moment: the file may be a new, live lock by now
+  [[ "$(file_mtime_epoch "${lock}")" == "${mtime}" ]] || return 0
+  rm -f "${lock:?}" 2>/dev/null || return 0
+  log "▲ Removed the stale lock '${lock}' (${age}s old, no git process is using this repository)."
+}
+
+# A leftover HEAD.lock or ref lock stops every commit or fetch the same way
+heal_stale_ref_locks() {
+  local dir lock nullglob_state
+  local -a locks=()
+  nullglob_state="$(shopt -p nullglob || true)"
+  shopt -s nullglob
+  for dir in "${GIT_DIR}" "${GIT_COMMON_DIR:-${GIT_DIR}}"; do
+    locks+=("${dir}/HEAD.lock" "${dir}/packed-refs.lock"
+      "${dir}/refs/"*.lock "${dir}/refs/"*/*.lock "${dir}/refs/"*/*/*.lock "${dir}/refs/"*/*/*/*.lock "${dir}/refs/"*/*/*/*/*.lock)
+    [[ "${GIT_COMMON_DIR:-${GIT_DIR}}" == "${GIT_DIR}" ]] && break
+  done
+  eval "${nullglob_state}"
+  for lock in "${locks[@]}"; do
+    [[ -e "${lock}" ]] && heal_stale_index_lock "${lock}"
+  done
+  return 0
+}
+
+# Does this git output say that another git process holds a lock?
+is_lock_error() {
+  [[ "$1" == *"index.lock"* || "$1" == *"HEAD.lock"* || "$1" == *"packed-refs.lock"* || "$1" == *"Another git process"* ]] && return 0
+  [[ "$1" =~ /refs/[^[:space:]]*\.lock ]]
 }
 
 run_git_with_backoff() {
-  local max_attempts=5 delay=1 attempt=1
-  while (( attempt <= max_attempts )); do
-    local err_file
-    err_file="$(mktemp "${TMPDIR:-/tmp}/syncalibur-git-err.XXXXXX")"
-    if "$@" 2>"${err_file}"; then
-      rm -f "${err_file}"
-      return 0
-    fi
-    local err_msg
-    err_msg="$(cat "${err_file}")"
-    rm -f "${err_file}"
-
-    if [[ "${err_msg}" =~ "index.lock" || "${err_msg}" =~ "Another git process is running" ]]; then
-      heal_stale_index_lock
-      sleep "${delay}"
-      delay=$(( delay * 2 ))
-      (( attempt++ ))
-    else
-      echo "${err_msg}" >&2
+  local max_attempts=5 delay=1 attempt=1 rc err_msg err_file
+  err_file="$(mktemp "${TMPDIR:-/tmp}/syncalibur-git-err.XXXXXX" 2>/dev/null)" || err_file="${GIT_DIR}/syncalibur.git-err.$$"
+  while true; do
+    rc=0
+    "$@" 2>"${err_file}" || rc=$?
+    err_msg="$(cat "${err_file}" 2>/dev/null)"
+    if (( rc == 0 || attempt >= max_attempts )) || ! is_lock_error "${err_msg}"; then
+      rm -f "${err_file:?}"
+      (( rc == 0 )) && return 0
+      printf '%s\n' "${err_msg}" >&2
       return 1
     fi
+    heal_stale_index_lock
+    heal_stale_ref_locks
+    sleep "${delay}"
+    delay=$(( delay * 2 ))
+    attempt=$(( attempt + 1 ))
   done
-  return 1
 }
 
 auto_resolve_config_conflicts() {
@@ -2309,43 +2407,50 @@ CFG_EOF
 }
 
 assert_git_operable() {
-  local repo_dir="${1:-${REPO_ROOT}}"
+  local repo_dir="${1:-${REPO_ROOT}}" busy
   if ! git -C "${repo_dir}" rev-parse --git-dir >/dev/null 2>&1; then
     echo -e "${C_RED}✕ Not a git repository: '${repo_dir}'${C_RESET}" >&2
     return 1
   fi
-  if ! git -C "${repo_dir}" symbolic-ref -q HEAD >/dev/null 2>&1; then
-    echo -e "${C_RED}✕ Detached HEAD state detected in '${repo_dir}'. Syncalibur requires an active named branch (e.g. main/dev) to prevent orphaned commits.${C_RESET}" >&2
+  # Before the branch check: HEAD is detached during a rebase, and 'go back to a branch' would be the wrong advice
+  if busy="$(repo_busy)"; then
+    case "${busy}" in
+      MERGE_HEAD | rebase-merge | rebase-apply)
+        echo -e "${C_AMBER}▲ Git ${busy} in progress in '$(basename "${repo_dir}")'.${C_RESET}" >&2
+        echo -e "  ${C_CYAN}• To cancel: run 'syncalibur abort'${C_RESET}" >&2
+        echo -e "  ${C_CYAN}• To resolve: run 'syncalibur resolve' (or 'syncalibur resolve --ours' / '--theirs')${C_RESET}" >&2
+        ;;
+      *.lock)
+        echo -e "${C_AMBER}▲ Another git command is running in '$(basename "${repo_dir}")' (${busy}). Try again when it is done.${C_RESET}" >&2
+        ;;
+      *)
+        echo -e "${C_AMBER}▲ A git operation is unfinished in '$(basename "${repo_dir}")' (${busy}). Finish or abort it with git first.${C_RESET}" >&2
+        ;;
+    esac
     return 1
   fi
-  local busy
-  if busy="$(repo_busy)"; then
-    if [[ "${busy}" == "MERGE_HEAD" || "${busy}" == "rebase-merge" || "${busy}" == "rebase-apply" ]]; then
-      echo -e "${C_AMBER}▲ Git ${busy} in progress in '$(basename "${repo_dir}")'.${C_RESET}" >&2
-      echo -e "  ${C_CYAN}• To cancel: run 'syncalibur abort'${C_RESET}" >&2
-      echo -e "  ${C_CYAN}• To resolve: run 'syncalibur resolve' (or 'syncalibur resolve --ours' / '--theirs')${C_RESET}" >&2
-    else
-      echo -e "${C_AMBER}▲ Git repository is currently busy with operation '${busy}'. Syncalibur auto-operation paused until resolved.${C_RESET}" >&2
-    fi
+  if ! git -C "${repo_dir}" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    echo -e "${C_RED}✕ No branch is checked out in '${repo_dir}' (detached HEAD): commits made now could get lost.${C_RESET}" >&2
+    echo -e "  ${C_CYAN}• Go back to a branch ('git checkout main'), or make one here ('git checkout -b my-branch')${C_RESET}" >&2
     return 1
   fi
   return 0
 }
 
+# While a git operation is unfinished in this repository, prints what is in the way and returns 0
 repo_busy() {
-  local marker
-  # 1. Stale index.lock recovery: if index.lock is >60s old and no active process holds fd, auto-heal
+  local marker nullglob_state common="${GIT_COMMON_DIR:-${GIT_DIR}}"
   heal_stale_index_lock
+  heal_stale_ref_locks
 
-  # Auto-heal orphaned AUTO_MERGE left behind by git pull/rebase when no active merge/rebase exists
-  if [[ -f "${GIT_DIR}/AUTO_MERGE" ]]; then
-    if [[ ! -e "${GIT_DIR}/MERGE_HEAD" && ! -d "${GIT_DIR}/rebase-merge" && ! -d "${GIT_DIR}/rebase-apply" ]]; then
-      rm -f "${GIT_DIR}/AUTO_MERGE" 2>/dev/null || true
-    fi
+  # Orphaned AUTO_MERGE left behind by git pull/rebase when nothing is in progress any more
+  if [[ -f "${GIT_DIR}/AUTO_MERGE" && ! -e "${GIT_DIR}/MERGE_HEAD" && ! -e "${GIT_DIR}/CHERRY_PICK_HEAD" &&
+    ! -e "${GIT_DIR}/REVERT_HEAD" && ! -d "${GIT_DIR}/rebase-merge" && ! -d "${GIT_DIR}/rebase-apply" ]]; then
+    rm -f "${GIT_DIR:?}/AUTO_MERGE" 2>/dev/null || true
   fi
 
-  # 2. Check for active merge conflict that only involves syncalibur config files
-  if [[ -f "${GIT_DIR}/MERGE_HEAD" || -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" ]]; then
+  # A merge of ours that conflicts only in Syncalibur's config files
+  if [[ -e "${GIT_DIR}/syncalibur.merging" ]]; then
     auto_resolve_config_conflicts "${REPO_ROOT}" >/dev/null 2>&1 || true
   fi
 
@@ -2362,13 +2467,10 @@ repo_busy() {
     "${GIT_DIR}/sequencer"
     "${GIT_DIR}/AUTO_MERGE"
   )
-  local nullglob_state
   nullglob_state="$(shopt -p nullglob || true)"
   shopt -s nullglob
-  local head_locks=( "${GIT_DIR}/refs/heads/"*.lock )
+  markers+=("${common}/refs/heads/"*.lock "${common}/refs/heads/"*/*.lock "${common}/refs/heads/"*/*/*.lock)
   eval "${nullglob_state}"
-
-  markers+=( "${head_locks[@]}" )
 
   for marker in "${markers[@]}"; do
     if [[ -e "${marker}" ]]; then

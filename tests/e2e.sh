@@ -414,7 +414,7 @@ test_second_daemon_refused() {
 
 test_stale_index_lock() {
   : > "${DIR[a]}/.git/index.lock"
-  touch -d "2 minutes ago" "${DIR[a]}/.git/index.lock"
+  touch -d "20 minutes ago" "${DIR[a]}/.git/index.lock"
   start a
   echo x > "${DIR[a]}/x.txt"
   wait_for 25 "x.txt on the remote despite a stale lock" remote_is x.txt x
@@ -428,7 +428,7 @@ test_live_index_lock() {
   PIDS+=("$!")
   local holder=$!
   exec 7>&-
-  touch -d "5 minutes ago" "${DIR[a]}/.git/index.lock"
+  touch -d "20 minutes ago" "${DIR[a]}/.git/index.lock"
   echo x > "${DIR[a]}/x.txt"
   wait_for 15 "the daemon to notice the lock" logged a "Git operation in progress (index.lock)"
   holds_for 4 "a live index.lock is left alone" test -e "${DIR[a]}/.git/index.lock"
