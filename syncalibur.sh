@@ -2948,6 +2948,67 @@ upstream_ref() {
   printf '%s\n' "${ref}"
 }
 
+# Creates a new ref <prefix><epoch>-<n>. Names sort by age, also within one second. Prints the name.
+create_backup_ref() {
+  local prefix="$1" target="$2" now n=0 ref
+  now="$(date +%s)"
+  while (( n < 1000 )); do
+    ref="$(printf '%s%s-%03d' "${prefix}" "${now}" "${n}")"
+    n=$(( n + 1 ))
+    git rev-parse -q --verify "${ref}" >/dev/null 2>&1 && continue
+    # The empty old value makes git refuse a ref that someone else created just now
+    if git update-ref "${ref}" "${target}" "" 2>/dev/null; then
+      printf '%s\n' "${ref}"
+      return 0
+    fi
+    git rev-parse -q --verify "${ref}" >/dev/null 2>&1 || return 1
+  done
+  return 1
+}
+
+# create_commit <tree> <parent> <message>...: a commit without touching HEAD, index or files; prints its id
+create_commit() {
+  local tree="$1" parent="$2" part
+  shift 2
+  local -a args=()
+  for part in "$@"; do args+=(-m "${part}"); done
+  [[ "$(git config --bool commit.gpgsign 2>/dev/null)" == "true" ]] && args+=(-S)
+  git commit-tree "${tree}" -p "${parent}" "${args[@]}"
+}
+
+# 'undo' pauses auto-sync; whatever ends the undo ends that pause too, but never one the user asked for
+lift_undo_pause() {
+  [[ "$(cat "${PAUSE_FILE}" 2>/dev/null)" == "undo" ]] || return 1
+  rm -f "${PAUSE_FILE}"
+}
+
+# 'undo' of commits that are already on the remote leaves the branch behind it. Committing there would either bring
+# the undone work back through a pull or end in a conflict, so go back to the undone commit first (files stay as they
+# are, new edits become a normal commit on top). Returns 0 only when HEAD moved.
+reattach_undone() {
+  local undone_file="${GIT_DIR}/syncalibur.undone" at_file="${GIT_DIR}/syncalibur.undone_at"
+  local tip branch upstream head
+  [[ -f "${undone_file}" ]] || return 1
+  repo_busy >/dev/null && return 1
+  tip="$(head -n 1 "${undone_file}" 2>/dev/null)"
+  head="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+  branch="$(get_branch || true)"
+
+  if [[ "${tip}" =~ ^[0-9a-f]{40,64}$ && "$(cat "${at_file}" 2>/dev/null)" == "${head} ${branch}" ]] \
+    && upstream="$(upstream_ref)" \
+    && git merge-base --is-ancestor "${head}" "${tip}" 2>/dev/null \
+    && git merge-base --is-ancestor "${tip}" "${upstream}" 2>/dev/null; then
+    if ! git reset -q --soft "${tip}" 2>/dev/null; then
+      log "✕ Could not move '${branch}' back to $(git rev-parse --short "${tip}"); will try again."
+      return 1
+    fi
+    rm -f "${undone_file}" "${at_file}"
+    log "↺ The undone commit(s) are already on the remote: '${branch}' is back at $(git rev-parse --short "${tip}"). Edits made since then stay as they are."
+    return 0
+  fi
+  rm -f "${undone_file}" "${at_file}"
+  return 1
+}
 
 # Names the files the last commit_changes left out, and why. HELD_BACK = how many, HELD_LEFT = changed files it
 # should have committed but did not.
@@ -3334,244 +3395,368 @@ cmd_commit() {
 }
 
 cmd_tidy() {
-  local current_repo="${1:-${REPO_ROOT}}"
-  [[ -d "${current_repo}" ]] || current_repo="${PWD}"
-  current_repo="$(cd "${current_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${current_repo}")"
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
-
-  local branch upstream unpushed_cnt rem
-  branch="$(git branch --show-current 2>/dev/null || echo "main")"
-  upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo "")"
-  if [[ -z "${upstream}" ]] || ! git rev-parse --verify "${upstream}" >/dev/null 2>&1; then
-    rem="$(get_remote 2>/dev/null || echo "origin")"
-    if git rev-parse --verify "refs/remotes/${rem}/${branch}" >/dev/null 2>&1; then
-      upstream="refs/remotes/${rem}/${branch}"
-    elif git rev-parse --verify "refs/remotes/origin/${branch}" >/dev/null 2>&1; then
-      upstream="refs/remotes/origin/${branch}"
-    elif git rev-parse --verify "origin/${branch}" >/dev/null 2>&1; then
-      upstream="origin/${branch}"
-    fi
+  if (( $# > 1 )) || { [[ -n "${1:-}" ]] && ! is_repo_arg "$1"; }; then
+    usage_error "'tidy' takes no options."
+    return 2
   fi
+  cd "${REPO_ROOT}" || return 1
+  assert_git_operable "${REPO_ROOT}" || return 1
 
-  if [[ -z "${upstream}" ]] || ! git rev-parse --verify "${upstream}" >/dev/null 2>&1; then
-    echo -e "${C_AMBER}▲ No upstream tracking branch found for '${branch}'; cannot safely determine unpushed boundary.${C_RESET}"
+  local branch
+  branch="$(get_branch)" || return 1
+  if ! upstream_ref >/dev/null; then
+    echo -e "${C_AMBER}▲ '${branch}' is not on a remote yet, so it is unclear which commits may be squashed. Push it once first.${C_RESET}"
     return 1
   fi
 
-  unpushed_cnt="$(git rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)"
-  if (( unpushed_cnt <= 1 )); then
-    echo -e "  ${C_SLATE}• Only ${unpushed_cnt} unpushed commit(s); tidy squash not needed.${C_RESET}"
+  # Only commits that no remote has, whatever branch they are on there. Everything older stays as it is.
+  local count old base
+  old="$(git rev-parse HEAD)"
+  count="$(git rev-list --count HEAD --not --remotes 2>/dev/null)" || return 1
+  if (( count <= 1 )); then
+    echo -e "  ${C_SLATE}• ${count} unpushed commit(s); nothing to squash.${C_RESET}"
     return 0
   fi
-
-  echo -e "${C_CYAN}◈ Syncalibur Tidy Squash${C_RESET} [${unpushed_cnt} unpushed commits -> 1 clean Conventional Commit]"
-
-  # 1. Create a safe rollback reference
-  local backup_tag="refs/syncalibur/backup-HEAD-$(date +%s)"
-  git update-ref "${backup_tag}" HEAD
-  echo -e "  ${C_SLATE}⛨ Safety Checkpoint created: ${backup_tag}${C_RESET}"
-
-  # 2. Collect commit messages for rollup body
-  local rollup_body
-  rollup_body="$(printf 'Rollup of %d unpushed local commits:\n%s' "${unpushed_cnt}" "$(git log --pretty=format:'- %s' "${upstream}..HEAD")")"
-
-  # 3. Soft reset to upstream
-  git reset --soft "${upstream}"
-
-  # 4. Generate unified AST Conventional Commit title
-  local macro_msg
-  if ensure_go_engine; then
-    macro_msg="$("${GO_ENGINE_BIN}" commit-msg "${current_repo}" 2>/dev/null || true)"
+  if [[ -n "$(git rev-list --merges --max-count=1 HEAD --not --remotes)" ]]; then
+    echo -e "${C_AMBER}▲ Not squashed: there is a merge among the ${count} unpushed commits. Nothing was changed.${C_RESET}"
+    return 1
   fi
-  if [[ -z "${macro_msg}" ]]; then
-    macro_msg="feat($(basename "${current_repo}")): tidy development milestone"
+  if ! base="$(git rev-parse -q --verify "HEAD~${count}^{commit}")"; then
+    echo -e "${C_AMBER}▲ Not squashed: '${branch}' shares no history with the remote. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+  if ! git diff --cached --quiet; then
+    echo -e "${C_AMBER}▲ Not squashed: there are staged changes that would end up in the squashed commit. Commit or unstage them first.${C_RESET}"
+    return 1
   fi
 
-  # 5. Commit with clean title and rollup body
-  git commit -m "${macro_msg}" -m "${rollup_body}"
-  echo -e "  ${C_GREEN}✓ Squashed ${unpushed_cnt} commits -> ${macro_msg}${C_RESET}"
-  echo -e "  ${C_SLATE}Hint: To undo this tidy operation anytime: run 'syncalibur undo' (or git reset --hard ${backup_tag})${C_RESET}"
+  echo -e "${C_CYAN}◈ Syncalibur Tidy Squash${C_RESET} [${count} unpushed commits -> 1]"
+  local backup
+  if ! backup="$(create_backup_ref "refs/syncalibur/backup-HEAD-" HEAD)"; then
+    echo -e "  ${C_RED}✕ Could not save a backup of the commits. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+
+  # The engine writes the message from what is staged, so HEAD has to step back while it looks
+  local title body new
+  body="$(printf 'Squashed %d commits:\n%s' "${count}" "$(git log --pretty=format:'- %s' "${base}..HEAD")")"
+  title="$(
+    trap 'git reset -q --soft "${old}" 2>/dev/null; exit 1' INT TERM HUP
+    if ensure_go_engine && git reset -q --soft "${base}" 2>/dev/null; then
+      "${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}" 2>/dev/null | head -n 1
+      # Only if nobody (the daemon) committed in between
+      [[ "$(git rev-parse HEAD)" == "${base}" ]] && git reset -q --soft "${old}"
+    fi
+  )"
+  [[ -n "${title}" ]] || title="chore: ${count} small commits"
+  if ! new="$(create_commit "${old}^{tree}" "${base}" "${title}" "${body}")" \
+    || ! git update-ref -m "syncalibur tidy" HEAD "${new}" "${old}"; then
+    echo -e "  ${C_RED}✕ Not squashed: git could not write the new commit. Your commits are at ${backup}${C_RESET}"
+    return 1
+  fi
+  echo -e "  ${C_GREEN}✓ Squashed ${count} commits -> ${title}${C_RESET}"
+  echo -e "  ${C_SLATE}To get the single commits back before the push: git reset --soft ${backup}${C_RESET}"
 }
 
 cmd_checkpoint() {
-  local cur_git_root
-  cur_git_root="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
-  local current_repo="${cur_git_root:-${1:-${REPO_ROOT}}}"
-  [[ -d "${current_repo}" ]] || current_repo="${PWD}"
-  current_repo="$(cd "${current_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${current_repo}")"
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
+  local action="list" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      save | create) action="save" ;;
+      list | --list) action="list" ;;
+      *) is_repo_arg "${arg}" || { usage_error "'checkpoint' does not know '${arg}' (list, save)."; return 2; } ;;
+    esac
+  done
+  cd "${REPO_ROOT}" || return 1
 
-  local subcmd="${2:-list}"
-  if [[ "${1:-}" == "save" || "${1:-}" == "create" || "${subcmd}" == "save" || "${subcmd}" == "create" ]]; then
-    local tag_name="refs/syncalibur/checkpoint-$(date +%s)"
-    git update-ref "${tag_name}" HEAD
-    echo -e "${C_GREEN}✓ Safety checkpoint created:${C_RESET} ${tag_name} [$(git log -1 --pretty=format:'%h - %s' HEAD)]"
+  if [[ "${action}" == "save" ]]; then
+    local ref
+    if ! git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+      echo -e "${C_RED}✕ No commit yet, so there is nothing to save a checkpoint of.${C_RESET}" >&2
+      return 1
+    fi
+    if ! ref="$(create_backup_ref "refs/syncalibur/checkpoint-" HEAD)"; then
+      echo -e "${C_RED}✕ Could not create the checkpoint.${C_RESET}" >&2
+      return 1
+    fi
+    echo -e "${C_GREEN}✓ Checkpoint created:${C_RESET} ${ref} [$(git log -1 --pretty=format:'%h - %s' HEAD)]"
+    [[ -n "$(git status --porcelain 2>/dev/null)" ]] \
+      && echo -e "  ${C_SLATE}It holds the last commit, not your uncommitted changes.${C_RESET}"
     return 0
   fi
 
-  echo -e "${C_CYAN}◈ Syncalibur Safety Checkpoints (Time Machine)${C_RESET} [$(basename "${current_repo}")]"
-  local refs
-  refs="$(git for-each-ref --sort=-creatordate --format='%(refname) %(creatordate:relative) (commit: %(objectname:short))' 'refs/syncalibur/*' 2>/dev/null)"
-  if [[ -z "${refs}" ]]; then
-    echo -e "  ${C_SLATE}• No checkpoints recorded yet in this repository.${C_RESET}"
-    echo -e "  ${C_SLATE}  Checkpoints are automatically created before 'syncalibur tidy' or via 'syncalibur checkpoint save'.${C_RESET}"
+  echo -e "${C_CYAN}◈ Syncalibur Safety Checkpoints (Time Machine)${C_RESET} [$(basename "${REPO_ROOT}")]"
+  # Commit dates say nothing about when a checkpoint was made; the names start with the time
+  local -a rows=()
+  local row name stamp sha subject kind shown=0
+  while IFS= read -r row; do
+    [[ -n "${row}" ]] && rows+=("${row}")
+  done < <(
+    git for-each-ref --format='%(refname) %(objectname:short) %(contents:subject)' refs/syncalibur/ 2>/dev/null \
+      | while IFS=' ' read -r name sha subject; do
+        stamp="${name##*/}"
+        stamp="${stamp#checkpoint-}" stamp="${stamp#backup-HEAD-}" stamp="${stamp#backup-resolve-}" stamp="${stamp#redo-}"
+        printf '%s %s %s %s\n' "${stamp:0:10}" "${name}" "${sha}" "${subject}"
+      done | sort -s -k1,1rn -k2,2r
+  )
+  if (( ${#rows[@]} == 0 )); then
+    echo -e "  ${C_SLATE}• No checkpoints yet. Every auto-commit, 'tidy', 'undo' and 'syncalibur checkpoint save' makes one.${C_RESET}"
     return 0
   fi
-  local idx=1
-  while IFS= read -r line; do
-    echo -e "  ${C_WHITE}[${idx}]${C_RESET} ${line}"
-    idx=$(( idx + 1 ))
-    (( idx > 10 )) && break
-  done <<< "${refs}"
-  echo -e "  ${C_SLATE}Hint: Run 'syncalibur undo' to safely revert to the most recent checkpoint.${C_RESET}"
+  for row in "${rows[@]}"; do
+    shown=$(( shown + 1 ))
+    (( shown > 15 )) && break
+    IFS=' ' read -r stamp name sha subject <<< "${row}"
+    case "${name}" in
+      */timeline/*) kind="auto-commit" ;;
+      */checkpoint-*) kind="saved by you" ;;
+      */backup-HEAD-*) kind="before tidy" ;;
+      */backup-resolve-*) kind="before resolve" ;;
+      */redo-*) kind="undone" ;;
+      *) kind="other" ;;
+    esac
+    printf '  [%s] %s %-14s %s %s\n' "${shown}" "$(epoch_to_text "${stamp}")" "${kind}" "${sha}" "${subject}"
+  done
+  (( ${#rows[@]} > 15 )) && echo -e "  ${C_SLATE}... and $(( ${#rows[@]} - 15 )) older${C_RESET}"
+  echo -e "  ${C_SLATE}Look at one: git show <id>. Get a file back from it: git checkout <id> -- <file>${C_RESET}"
+}
+
+epoch_to_text() {
+  date -d "@$1" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$1" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$1"
 }
 
 cmd_undo() {
-  local steps="1" target_repo=""
-  while [[ $# -gt 0 ]]; do
-    if [[ "$1" =~ ^[0-9]+$ ]]; then
-      steps="$1"
-    elif [[ -d "$1" ]]; then
-      target_repo="$1"
-    fi
-    shift
+  local steps="" revert=0 arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --revert) revert=1 ;;
+      *)
+        if [[ "${arg}" =~ ^[0-9]{1,6}$ ]] && [[ -z "${steps}" ]] && (( 10#${arg} > 0 )); then
+          steps=$(( 10#${arg} ))
+        elif [[ "${arg}" =~ ^[0-9]+$ ]] || ! is_repo_arg "${arg}"; then
+          usage_error "'undo' takes a number of commits (1 or more) and --revert, not '${arg}'."
+          return 2
+        fi
+        ;;
+    esac
   done
+  cd "${REPO_ROOT}" || return 1
+  assert_git_operable "${REPO_ROOT}" || return 1
 
-  local current_repo
-  if [[ -n "${target_repo}" ]]; then
-    current_repo="$(cd "${target_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${target_repo}")"
-  else
-    current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
+  if (( revert )); then
+    undo_with_revert "${steps}"
+    return $?
   fi
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
+  steps="${steps:-1}"
 
-  local commit_cnt
-  commit_cnt="$(git rev-list --count HEAD 2>/dev/null || echo 0)"
-  if (( commit_cnt <= 1 )); then
-    echo -e "${C_AMBER}▲ Cannot undo: Repository has only 1 commit or history is empty.${C_RESET}"
+  local old target upstream="" base paused_here=0 redo_ref
+  # Pause first: the daemon must not commit between looking at HEAD and moving it
+  if [[ ! -f "${PAUSE_FILE}" ]]; then
+    printf 'undo\n' > "${PAUSE_FILE}" && paused_here=1
+  fi
+  old="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+  if ! target="$(git rev-parse -q --verify "HEAD~${steps}^{commit}" 2>/dev/null)"; then
+    (( paused_here )) && rm -f "${PAUSE_FILE}"
+    echo -e "${C_AMBER}▲ Cannot undo ${steps} commit(s): the history has no commit before that. Nothing was changed.${C_RESET}"
     return 1
   fi
 
-  local current_sha target_sha
-  current_sha="$(git rev-parse --short HEAD 2>/dev/null)"
-  target_sha="$(git rev-parse --short "HEAD~${steps}" 2>/dev/null)"
+  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Time Machine Undo${C_RESET} [${steps} commit(s): $(git rev-parse --short "${old}") ➔ $(git rev-parse --short "${target}")]"
+  git log --pretty=format:'  - %h %s' "${target}..${old}" | head -n 10
+  echo
 
-  if [[ -z "${target_sha}" ]]; then
-    echo -e "${C_RED}✕ Target commit HEAD~${steps} not found in history.${C_RESET}"
+  if ! redo_ref="$(create_backup_ref "refs/syncalibur/redo-" "${old}")" || ! git reset -q --soft "${target}"; then
+    [[ -n "${redo_ref}" ]] && git update-ref -d "${redo_ref}" 2>/dev/null
+    (( paused_here )) && rm -f "${PAUSE_FILE}"
+    echo -e "  ${C_RED}✕ Undo failed. Nothing was changed.${C_RESET}"
     return 1
   fi
 
-  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Time Machine Undo${C_RESET} [Rolling back ${steps} commit(s): ${current_sha} ➔ ${target_sha}]"
-
-  # Record redo ref so developer can recover if needed
-  local redo_ref="refs/syncalibur/redo-$(date +%s)"
-  git update-ref "${redo_ref}" HEAD 2>/dev/null || true
-
-  # Non-destructive soft reset preserves all unstaged/staged file modifications
-  if git reset --soft "HEAD~${steps}" 2>/dev/null; then
-    # Prune latest timeline ref that pointed to the undone commit
-    local latest_tl
-    latest_tl="$(git for-each-ref --sort=-creatordate --format='%(refname)' 'refs/syncalibur/timeline/*' 2>/dev/null | head -n 1)"
-    if [[ -n "${latest_tl}" ]]; then
-      git update-ref -d "${latest_tl}" 2>/dev/null || true
+  # The undone commits that are on the remote: the newest one is where 'resume' has to go back to
+  local undone_file="${GIT_DIR}/syncalibur.undone" on_remote=""
+  if upstream="$(upstream_ref)" && base="$(git merge-base "${old}" "${upstream}" 2>/dev/null)"; then
+    if [[ "${base}" != "${target}" ]] && git merge-base --is-ancestor "${target}" "${base}"; then
+      on_remote="${base}"
     fi
-
-    local g_dir
-    g_dir="$(git rev-parse --git-dir 2>/dev/null || echo ".git")"
-    [[ "${g_dir}" != /* ]] && g_dir="${current_repo}/${g_dir}"
-    touch "${g_dir}/syncalibur.pause" 2>/dev/null || true
-
-    echo -e "  ${C_GREEN}✓ Rolled back to ${target_sha}! (working tree preserved via soft reset)${C_RESET}"
-    echo -e "  ${C_SLATE}Redo reference saved at: ${redo_ref} (run 'syncalibur redo' to re-apply)${C_RESET}"
-    echo -e "  ${C_AMBER}⏸ Auto-sync paused (.git/syncalibur.pause). Run '${C_CYAN}syncalibur resume${C_AMBER}' when ready to resume.${C_RESET}"
-    return 0
-
+    # A second undo: the first one's commit is newer, keep it
+    local earlier
+    earlier="$(head -n 1 "${undone_file}" 2>/dev/null || true)"
+    if [[ -n "${earlier}" ]] && git merge-base --is-ancestor "${old}" "${earlier}" 2>/dev/null \
+      && git merge-base --is-ancestor "${earlier}" "${upstream}" 2>/dev/null; then
+      on_remote="${earlier}"
+    fi
+  fi
+  if [[ -n "${on_remote}" ]]; then
+    atomic_write_file "${undone_file}" "${on_remote}"
+    atomic_write_file "${GIT_DIR}/syncalibur.undone_at" "${target} $(get_branch)"
   else
-    echo -e "  ${C_RED}✕ Soft reset to HEAD~${steps} failed.${C_RESET}"
+    rm -f "${undone_file}" "${GIT_DIR}/syncalibur.undone_at"
+  fi
+
+  echo -e "  ${C_GREEN}✓ Rolled back. Your files are unchanged; the undone changes are staged.${C_RESET}"
+  echo -e "  ${C_SLATE}'syncalibur redo' brings the commit(s) back.${C_RESET}"
+  if [[ -n "${on_remote}" ]]; then
+    echo -e "  ${C_AMBER}▲ These commits are already on the remote, and this undo does not remove them there.${C_RESET}"
+    echo -e "    'syncalibur resume' goes back to them and commits your new edits on top."
+    echo -e "    'syncalibur undo --revert' takes them back everywhere, with a new commit."
+  fi
+  echo -e "  ${C_AMBER}⏸ Auto-sync is paused.${C_RESET} 'syncalibur resume' turns it on again."
+}
+
+# Takes the last N commits back with a new commit, so the other machines get it too.
+undo_with_revert() {
+  local steps="$1" old target new count subject tip
+  if ! git diff --cached --quiet && [[ ! -f "${GIT_DIR}/syncalibur.undone" ]]; then
+    echo -e "${C_AMBER}▲ There are staged changes. Run 'syncalibur save' or unstage them first. Nothing was changed.${C_RESET}"
     return 1
+  fi
+
+  # After a plain undo, "take them back" means the commits that were undone
+  if [[ -f "${GIT_DIR}/syncalibur.undone" ]]; then
+    old="$(git rev-parse HEAD)"
+    tip="$(head -n 1 "${GIT_DIR}/syncalibur.undone")"
+    count="$(git rev-list --count --first-parent "${old}..${tip}" 2>/dev/null || echo 0)"
+    if ! git diff --cached --quiet "${tip}" 2>/dev/null; then
+      echo -e "${C_AMBER}▲ There are staged changes besides the undone commits. Run 'syncalibur redo' first, then 'syncalibur undo --revert N'. Nothing was changed.${C_RESET}"
+      return 1
+    fi
+    if reattach_undone; then
+      steps="${steps:-${count}}"
+      (( steps > 0 )) || steps=1
+    fi
+    if ! git diff --cached --quiet; then
+      echo -e "${C_AMBER}▲ There are staged changes. Run 'syncalibur save' or unstage them first.${C_RESET}"
+      return 1
+    fi
+  fi
+  steps="${steps:-1}"
+
+  old="$(git rev-parse -q --verify HEAD)" || return 1
+  if ! target="$(git rev-parse -q --verify "HEAD~${steps}^{commit}" 2>/dev/null)"; then
+    echo -e "${C_AMBER}▲ Cannot take back ${steps} commit(s): the history has no commit before that. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Undo (new commit)${C_RESET} [taking back ${steps} commit(s)]"
+  git log --first-parent --pretty=format:'  - %h %s' "${target}..${old}" | head -n 10
+  echo
+
+  if (( steps == 1 )); then
+    subject="Revert \"$(git log -1 --pretty=%s "${old}")\""
+  else
+    subject="Revert the last ${steps} commits"
+  fi
+  # Taking back the newest N commits gives exactly the files of HEAD~N. A fast-forward to that commit is all or
+  # nothing: git refuses if it would overwrite an uncommitted edit.
+  local out
+  if ! new="$(create_commit "${target}^{tree}" "${old}" "${subject}" \
+    "$(printf 'This takes back:\n%s' "$(git log --first-parent --pretty=format:'- %h %s' "${target}..${old}")")")"; then
+    echo -e "  ${C_RED}✕ Git could not write the new commit. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+  if ! out="$(git merge --ff-only "${new}" 2>&1)"; then
+    printf '%s\n' "${out}" | sed 's/^/    /'
+    echo -e "  ${C_RED}✕ Not taken back: you have uncommitted edits in the same files. Run 'syncalibur save' first.${C_RESET}"
+    return 1
+  fi
+  record_timeline_checkpoint 2>/dev/null || true
+  echo -e "  ${C_GREEN}✓ Taken back in commit $(git rev-parse --short HEAD): ${subject}${C_RESET}"
+
+  lift_undo_pause || true
+  if [[ -f "${PAUSE_FILE}" ]]; then
+    echo -e "  ${C_AMBER}⏸ Auto-sync is paused, so it is not pushed yet.${C_RESET} 'syncalibur save' pushes it now."
+  elif daemon_pid >/dev/null && [[ "$(resolve_current_repo_mode "${REPO_ROOT}")" == "autopilot" ]]; then
+    touch "${SYNC_TRIGGER_FILE}"
+    echo -e "  ${C_SLATE}The running daemon pushes it now.${C_RESET}"
+  else
+    echo -e "  ${C_AMBER}▲ Not pushed yet.${C_RESET} 'syncalibur save' pushes it."
   fi
 }
 
 cmd_redo() {
-  local target_repo=""
-  local list_mode=0
-  local steps=1
-
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --list|-l|list)
-        list_mode=1
-        ;;
-      [0-9]*)
-        steps="$1"
-        ;;
+  local list_mode=0 steps="" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --list | -l | list) list_mode=1 ;;
       *)
-        if [[ -d "$1" ]]; then
-          target_repo="$1"
+        if [[ "${arg}" =~ ^[0-9]{1,6}$ ]] && [[ -z "${steps}" ]] && (( 10#${arg} > 0 )); then
+          steps=$(( 10#${arg} ))
+        elif [[ "${arg}" =~ ^[0-9]+$ ]] || ! is_repo_arg "${arg}"; then
+          usage_error "'redo' takes a number (1 or more) or --list, not '${arg}'."
+          return 2
         fi
         ;;
     esac
-    shift
   done
+  steps="${steps:-1}"
+  cd "${REPO_ROOT}" || return 1
 
-  local current_repo
-  if [[ -n "${target_repo}" ]]; then
-    current_repo="$(cd "${target_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${target_repo}")"
-  else
-    current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  fi
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
+  # Newest undo first. Refs that HEAD already contains are done with.
+  local -a refs=()
+  local ref head
+  head="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+  while IFS= read -r ref; do
+    [[ -z "${ref}" ]] && continue
+    [[ -n "${head}" ]] && git merge-base --is-ancestor "${ref}" "${head}" 2>/dev/null && continue
+    refs+=("${ref}")
+  done < <(git for-each-ref --sort=-refname --format='%(refname)' 'refs/syncalibur/redo-*' 2>/dev/null)
 
   if (( list_mode )); then
-    echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Redo Stack (refs/syncalibur/redo-*):${C_RESET}"
+    echo -e "${C_CYAN}${C_BOLD}◈ Undone commits, newest undo first:${C_RESET}"
     local count=0
-    while IFS= read -r line; do
-      [[ -z "${line}" ]] && continue
-      count=$((count + 1))
-      local r_ref r_sha r_subj
-      r_ref="$(awk '{print $1}' <<< "${line}")"
-      r_sha="$(awk '{print $2}' <<< "${line}")"
-      r_subj="$(cut -d' ' -f3- <<< "${line}")"
-      echo -e "  [${count}] ${C_GREEN}${r_sha}${C_RESET} - ${r_subj} (${C_SLATE}${r_ref}${C_RESET})"
-    done < <(git for-each-ref --sort=-creatordate --format='%(refname) %(objectname:short) %(contents:subject)' 'refs/syncalibur/redo-*' 2>/dev/null)
-    if (( count == 0 )); then
-      echo -e "  ${C_SLATE}(Redo stack is empty)${C_RESET}"
+    for ref in ${refs[@]+"${refs[@]}"}; do
+      count=$(( count + 1 ))
+      printf '  [%s] %s\n' "${count}" "$(git log -1 --pretty=format:'%h - %s' "${ref}")"
+    done
+    (( count > 0 )) || echo -e "  ${C_SLATE}(nothing to redo)${C_RESET}"
+    return 0
+  fi
+
+  assert_git_operable "${REPO_ROOT}" || return 1
+  if (( ${#refs[@]} < steps )); then
+    echo -e "${C_AMBER}▲ Cannot redo: there are ${#refs[@]} undo(s) to bring back.${C_RESET} 'syncalibur redo --list' shows them."
+    return 1
+  fi
+  local target_ref="${refs[steps - 1]}" target_sha
+  target_sha="$(git rev-parse --short "${target_ref}")"
+  if ! git merge-base --is-ancestor "${head}" "${target_ref}" 2>/dev/null; then
+    echo -e "${C_AMBER}▲ Not redone: there are new commits since that undo, and going back would drop them.${C_RESET}"
+    echo -e "  The undone work is safe in commit ${target_sha}. To bring it in as well: git merge ${target_sha}"
+    return 1
+  fi
+
+  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Time Machine Redo${C_RESET} [$(git rev-parse --short HEAD) ➔ ${target_sha}]"
+  if ! git reset -q --soft "${target_ref}"; then
+    echo -e "${C_RED}✕ Redo failed. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+  local i
+  for (( i = 0; i < steps; i++ )); do
+    git update-ref -d "${refs[i]}" 2>/dev/null || true
+  done
+  record_timeline_checkpoint 2>/dev/null || true
+  echo -e "  ${C_GREEN}✓ Back at ${target_sha}. Your files are unchanged.${C_RESET}"
+
+  local undone_file="${GIT_DIR}/syncalibur.undone" undone
+  undone="$(head -n 1 "${undone_file}" 2>/dev/null || true)"
+  if [[ -n "${undone}" ]]; then
+    if git merge-base --is-ancestor "${undone}" HEAD 2>/dev/null; then
+      rm -f "${undone_file}" "${GIT_DIR}/syncalibur.undone_at"
+    else
+      atomic_write_file "${GIT_DIR}/syncalibur.undone_at" "$(git rev-parse HEAD) $(get_branch)"
     fi
-    return 0
   fi
 
-  local target_ref
-  target_ref="$(git for-each-ref --sort=-creatordate --format='%(refname)' 'refs/syncalibur/redo-*' 2>/dev/null | sed -n "${steps}p")"
-
-  if [[ -z "${target_ref}" ]]; then
-    echo -e "${C_AMBER}▲ Cannot redo: No matching checkpoint found in redo stack (index: ${steps}).${C_RESET}"
-    echo -e "  Run '${C_CYAN}syncalibur redo --list${C_RESET}' to inspect available redo checkpoints."
-    return 1
+  if (( ${#refs[@]} > steps )) && git merge-base --is-ancestor HEAD "${refs[steps]}" 2>/dev/null; then
+    echo -e "  ${C_SLATE}There is an earlier undo as well; 'syncalibur redo' brings that back too.${C_RESET}"
+    if [[ -f "${PAUSE_FILE}" ]]; then
+      echo -e "  ${C_AMBER}⏸ Auto-sync stays paused.${C_RESET} 'syncalibur resume' turns it on."
+    fi
+  elif lift_undo_pause; then
+    echo -e "  ${C_GREEN}▶ Auto-sync is on again (it was paused by 'undo').${C_RESET}"
+  elif [[ -f "${PAUSE_FILE}" ]]; then
+    echo -e "  ${C_AMBER}⏸ Auto-sync is still paused, as you asked.${C_RESET} 'syncalibur resume' turns it on."
   fi
-
-  local target_sha current_sha
-  target_sha="$(git rev-parse --short "${target_ref}" 2>/dev/null)"
-  current_sha="$(git rev-parse --short HEAD 2>/dev/null)"
-
-  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Time Machine Redo${C_RESET} [Advancing ${current_sha} ➔ ${target_sha} via ${target_ref}]"
-
-  if git reset --soft "${target_ref}" 2>/dev/null; then
-    git update-ref -d "${target_ref}" 2>/dev/null || true
-    record_timeline_checkpoint "${current_repo}" 2>/dev/null || true
-
-    echo -e "  ${C_GREEN}✓ Re-applied commit ${target_sha}! (working tree preserved via soft reset)${C_RESET}"
-    local remaining_count
-    remaining_count="$(git for-each-ref --format='%(refname)' 'refs/syncalibur/redo-*' 2>/dev/null | wc -l)"
-    echo -e "  ${C_SLATE}Remaining redo checkpoints: ${remaining_count}${C_RESET}"
-    return 0
-  else
-    echo -e "${C_RED}✕ Soft reset to ${target_sha} failed.${C_RESET}"
-    return 1
-  fi
+  return 0
 }
 
 cmd_prompt() {
