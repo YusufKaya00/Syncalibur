@@ -731,9 +731,25 @@ for arg in "$@"; do
 done
 [[ "${SYNCALIBUR_CMD}" == "help" || -z "${SYNCALIBUR_CMD}" ]] && HELP_REQUESTED=1
 
+# Git sets these for hooks, and they override both the current directory and 'git -C'. GIT_INDEX_FILE has to stay for
+# the two commands our hooks run: 'git commit -a' and 'git commit <file>' use a temporary index.
+if [[ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}" ]]; then
+  env_git_dir="$(git rev-parse --absolute-git-dir 2>/dev/null || true)"
+  unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_PREFIX
+  SELF_REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ "${env_git_dir}" != "$(git rev-parse --absolute-git-dir 2>/dev/null || true)" ]] && (( ! HELP_REQUESTED )); then
+    echo "✕ GIT_DIR or GIT_WORK_TREE is set and points at another repository than the folder you are in. Unset it first." >&2
+    exit 2
+  fi
+fi
+case "${SYNCALIBUR_CMD}" in
+  check | preflight | commit-msg) ;;
+  *) unset GIT_INDEX_FILE ;;
+esac
+
 # Prints the repository a command names or runs in; returns 1 for "use the configured one", 2 for a bad path.
 resolve_command_repo() {
-  local cmd="${1:-}" arg path top
+  local cmd="${1:-}" arg path top words_are_text=0 skip_next=0
   shift || true
   case "${cmd}" in
     save | quicksave | push | commit | check | preflight | shield | shields | noshield | undo | recover | redo | prompt \
@@ -741,14 +757,24 @@ resolve_command_repo() {
       | sync | pause | resume | abort | resolve | alert | commit-msg) ;;
     *) return 1 ;;
   esac
+  # 'syncalibur save notes' is a message and 'syncalibur pr develop' a branch, even next to a folder of that name
+  case "${cmd}" in save | quicksave | push | commit | mode | hook | pr | release) words_are_text=1 ;; esac
 
   for arg in "$@"; do
+    if (( skip_next )); then
+      skip_next=0
+      continue
+    fi
     case "${arg}" in
+      --) break ;;
+      -m | --message) skip_next=1; continue ;;
       -*) continue ;;
       /* | . | .. | ./* | ../* | "~" | "~/"*) ;;
+      # Subcommands and counts, not folders that happen to have the same name
+      on | off | toggle | enable | disable | arm | disarm | status | list | save | create | ours | theirs | abort) continue ;;
       *)
-        # 'syncalibur save notes' is a message, even next to a folder called notes
-        case "${cmd}" in save | quicksave | push | commit | mode | hook | pr | release) continue ;; esac
+        (( words_are_text )) && continue
+        [[ "${arg}" =~ ^[0-9]+$ ]] && continue
         [[ -d "${arg}" ]] || continue
         ;;
     esac
@@ -760,24 +786,42 @@ resolve_command_repo() {
       return 2
     fi
     if ! top="$(git -C "${path}" rev-parse --show-toplevel 2>/dev/null)"; then
-      echo "✕ '${arg}' is not inside a git repository." >&2
+      explain_no_repo "${path}" || echo "✕ '${arg}' is not inside a git repository." >&2
       return 2
     fi
     printf '%s\n' "${top}"
     return 0
   done
 
-  top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
+  if ! top="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+    # A shell prompt shows nothing there instead of an error
+    [[ "${cmd}" == "prompt" ]] && return 1
+    # Standing in a repository that git refuses to work in must not turn into "use the configured one"
+    explain_no_repo "." && return 2
+    return 1
+  fi
   # Looking at things from inside the install folder (README: 'cd ~/Syncalibur; ./syncalibur.sh status') means the
   # configured repository, unless Syncalibur's own clone is being watched as well.
   if [[ -n "${SELF_REPO_ROOT}" && "$(resolve_path "${top}")" == "$(resolve_path "${SELF_REPO_ROOT}")" ]]; then
     case "${cmd}" in
-      status | ui | watch | logs | log | doctor | alert | prompt)
+      status | ui | watch | logs | log | doctor | alert | pause | resume | sync)
         [[ -f "$(git -C "${top}" rev-parse --absolute-git-dir)/syncalibur.log" ]] || return 1
         ;;
     esac
   fi
   printf '%s\n' "${top}"
+}
+
+# Says why git does not accept a folder that does belong to a repository; returns 1 if it simply is not one
+explain_no_repo() {
+  local err
+  err="$(LC_ALL=C git -C "$1" rev-parse --show-toplevel 2>&1 >/dev/null)"
+  case "${err}" in
+    *"dubious ownership"* | *"unsafe repository"*) printf '✕ Git does not trust this repository:\n%s\n' "${err}" >&2 ;;
+    *"must be run in a work tree"*) echo "✕ This is a .git folder or a bare repository. Go to the folder with your files first." >&2 ;;
+    *"current working directory"*) echo "✕ The folder you are in does not exist any more." >&2 ;;
+    *) return 1 ;;
+  esac
 }
 
 WATCH_PATH="${SYNCALIBUR_REPO_PATH:-${SYNCALIBUR_REPO_DIR:-${AUTO_SYNC_REPO_PATH:-}}}"
@@ -817,7 +861,7 @@ esac
 repo_is_optional() {
   (( HELP_REQUESTED )) && return 0
   case "${SYNCALIBUR_CMD}" in
-    version | --version | -v | uninstall | fleet | notify | telegram-test | webhook-test) return 0 ;;
+    version | --version | -v | uninstall | fleet | notify | telegram-test | webhook-test | prompt) return 0 ;;
   esac
   return 1
 }
@@ -847,7 +891,13 @@ fi
 WATCH_PATH="$(resolve_path "${WATCH_PATH}")"
 
 if ! REPO_ROOT="$(git -C "${WATCH_PATH}" rev-parse --show-toplevel 2>/dev/null)"; then
-  if [[ "${SYNCALIBUR_CMD}" == "install" ]] || { [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && ! repo_is_optional; }; then
+  init_allowed=0
+  case "${SYNCALIBUR_CMD}" in
+    install) init_allowed=1 ;;
+    # Not for commands that only look: 'status' must not turn a folder into a repository
+    start | restart | run) [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && init_allowed="${WATCH_PATH_CONFIGURED}" ;;
+  esac
+  if (( init_allowed )); then
     (( INSTALL_FORCE )) || refuse_too_broad "${WATCH_PATH}"
     echo "✦  '${WATCH_PATH}' is not a git repository yet; initializing with 'git init -b main'..."
     git -C "${WATCH_PATH}" init -b main >/dev/null 2>&1 || {
@@ -2990,38 +3040,20 @@ take_rewritten_upstream() {
 
 render_auto_pr_body() {
   local repo_dir="$1" base_branch="$2" head_branch="$3" pr_title="$4" trigger_reason="${5:-Protected Branch Auto-PR (\`GH006\`)}"
-  local diff_range="refs/remotes/origin/${base_branch}..HEAD"
-  local head_sha base_sha
-  head_sha="$(git -C "${repo_dir}" rev-parse -q --verify HEAD 2>/dev/null || echo "")"
-  base_sha="$(git -C "${repo_dir}" rev-parse -q --verify "refs/remotes/origin/${base_branch}" 2>/dev/null || echo "")"
-  if [[ -z "${base_sha}" || "${head_sha}" == "${base_sha}" ]]; then
+  local remote="origin" base_ref diff_range stat_summary file_line total=0
+  git -C "${repo_dir}" remote 2>/dev/null | grep -qx "origin" || remote="$(get_remote "${repo_dir}")"
+  base_ref="refs/remotes/${remote}/${base_branch}"
+  # Three dots: what this branch changed, not what happened on the base meanwhile
+  if git -C "${repo_dir}" merge-base "${base_ref}" HEAD >/dev/null 2>&1; then
+    diff_range="${base_ref}...HEAD"
+  else
+    base_ref=""
     diff_range="HEAD~1..HEAD"
   fi
-
-  local stat_summary changed_list file_line
-  stat_summary="$(git -C "${repo_dir}" diff --shortstat "${diff_range}" 2>/dev/null || echo "1 file changed")"
+  stat_summary="$(git -C "${repo_dir}" diff --shortstat "${diff_range}" 2>/dev/null || true)"
   stat_summary="${stat_summary#"${stat_summary%%[![:space:]]*}"}"
 
-  local chk_go=" " chk_sh=" " chk_inst=" " chk_docs=" " chk_app=" "
-  changed_list=""
-  while IFS= read -r file_line; do
-    [[ -z "${file_line}" ]] && continue
-    changed_list="${changed_list}- \`${file_line}\`"$'\n'
-    case "${file_line}" in
-      cmd/syncalibur-engine/*|*.go) chk_go="x" ;;
-      syncalibur.sh) chk_sh="x" ;;
-      install.sh|.github/*) chk_inst="x" ;;
-      README.md|*.env.example|*.list.example|docs/*|*.md) chk_docs="x" ;;
-      *) chk_app="x" ;;
-    esac
-  done < <(git -C "${repo_dir}" diff --name-only "${diff_range}" 2>/dev/null)
-
-  if [[ -z "${changed_list}" ]]; then
-    changed_list="- \`$(git -C "${repo_dir}" log -1 --name-only --pretty=format: HEAD 2>/dev/null | head -n 1 || echo "repository files")\`"$'\n'
-    chk_app="x"
-  fi
-
-  cat << EOF
+  cat << EOT
 ## ◈ Summary
 
 **${pr_title}**
@@ -3030,84 +3062,126 @@ render_auto_pr_body() {
 | :--- | :--- |
 | **Trigger** | ${trigger_reason} |
 | **Branches** | \`${head_branch}\` → \`${base_branch}\` |
-| **Diff Stat** | \`${stat_summary:-auto-sync}\` |
-| **Sync Engine** | Syncalibur Autonomous Git Daemon |
+| **Changes** | ${stat_summary:-none} |
 
----
+## ◆ Commits
 
-## ◆ Changed Files & Diff Telemetry
+$(git -C "${repo_dir}" log --max-count=50 --pretty=format:'- %h %s' ${base_ref:+"${base_ref}..HEAD"} ${base_ref:---max-count=1} 2>/dev/null)
 
-${changed_list}
----
+## ◆ Changed Files
 
-## ◆ Component Area
-
-- [${chk_go}] **Go Core Engine** (\`cmd/syncalibur-engine/main.go\`)
-- [${chk_sh}] **Daemon & Service Supervisor** (\`syncalibur.sh\`)
-- [${chk_inst}] **Public Installer & Packaging** (\`install.sh\`, \`.github/\`)
-- [${chk_docs}] **Documentation & Config Templates** (\`README.md\`, \`syncalibur.env.example\`, \`repos.list.example\`)
-- [${chk_app}] **Application / Repository Code** (watched project files)
-
----
-
-## ⛨ Verification & Safety Checklist
-
-- [x] Secret & large-file safety shield verified (no \`.env\`, \`.pem\`, \`.key\`, \`.tfstate\`, or binaries > ${MAX_FILE_SIZE_MB} MiB)
-- [x] Personal \`syncalibur.env\` and \`repos.list\` files are **not** included in this PR
-- [x] \`bash -n syncalibur.sh && bash -n install.sh\` passes without syntax errors
-- [x] \`go build ./cmd/syncalibur-engine\` compiles cleanly with zero external dependencies
-- [x] \`syncalibur doctor\` passes all 10 diagnostic checks
-EOF
+EOT
+  while IFS= read -r file_line; do
+    total=$(( total + 1 ))
+    (( total <= 100 )) && printf -- '- `%s`\n' "${file_line}"
+  done < <(git -C "${repo_dir}" -c core.quotePath=false diff --name-only "${diff_range}" 2>/dev/null)
+  (( total > 100 )) && printf -- '- ... and %s more\n' "$(( total - 100 ))"
+  printf '\n_Opened by Syncalibur. No tests or builds were run for this pull request._\n'
 }
 
 cmd_pr() {
+  local dry_run=0 base_branch="" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      "") ;;
+      --dry-run | --preview) dry_run=1 ;;
+      -*) usage_error "'pr' does not know '${arg}'."; return 2 ;;
+      *)
+        if is_repo_path_arg "${arg}"; then
+          continue
+        elif [[ -n "${base_branch}" ]]; then
+          usage_error "'pr' takes one base branch."
+          return 2
+        fi
+        base_branch="${arg}"
+        ;;
+    esac
+  done
   cd "${REPO_ROOT}" || return 1
-  local dry_run=0 base_branch="main"
-  if [[ "${1:-}" == "--dry-run" || "${1:-}" == "--preview" ]]; then
-    dry_run=1
-    base_branch="${2:-main}"
-  elif [[ -n "${1:-}" ]]; then
-    base_branch="$1"
-    if [[ "${2:-}" == "--dry-run" || "${2:-}" == "--preview" ]]; then
-      dry_run=1
+  assert_git_operable "${REPO_ROOT}" || return 1
+
+  local remote cur_branch pr_branch="" pr_title pr_body out ref ahead rc=0
+  remote="$(sync_remote)"
+  cur_branch="$(get_branch)" || return 1
+  if [[ -z "${remote}" ]]; then
+    echo -e "${C_RED}✕ This repository has no remote to open a pull request on.${C_RESET}" >&2
+    return 1
+  fi
+  if [[ -z "${base_branch}" ]]; then
+    base_branch="$(git symbolic-ref -q --short "refs/remotes/${remote}/HEAD" 2>/dev/null || true)"
+    base_branch="${base_branch#"${remote}"/}"
+    if [[ -z "${base_branch}" ]]; then
+      base_branch="$(run_with_timeout 15 git ls-remote --symref "${remote}" HEAD 2>/dev/null | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p' | head -n 1)"
+    fi
+    if [[ -z "${base_branch}" ]]; then
+      echo -e "${C_RED}✕ Could not find out the default branch of '${remote}'.${C_RESET} Name it: syncalibur pr <base branch>" >&2
+      return 1
     fi
   fi
 
-  local cur_branch pr_branch pr_title pr_body pr_url
-  cur_branch="$(get_branch || echo main)"
-  pr_title="$(git log -1 --pretty=%s 2>/dev/null || echo "feat: automated Syncalibur update")"
+  if git rev-parse -q --verify "refs/remotes/${remote}/${base_branch}" >/dev/null 2>&1; then
+    ahead="$(git rev-list --count "refs/remotes/${remote}/${base_branch}..HEAD" 2>/dev/null || echo 0)"
+    if (( ahead == 0 )); then
+      echo -e "${C_AMBER}▲ No commits that '${base_branch}' does not have already; there is nothing to propose.${C_RESET}"
+      [[ -n "$(git status --porcelain 2>/dev/null)" ]] && echo "  Your changes are not committed yet: syncalibur commit"
+      return 1
+    fi
+  fi
 
   if [[ "${cur_branch}" == "${base_branch}" ]]; then
-    pr_branch="sync/pr-$(date '+%Y%m%d-%H%M%S')"
+    # Update a request that is still open instead of opening another one for the same commits
+    while IFS= read -r ref; do
+      git merge-base --is-ancestor "${ref}" HEAD 2>/dev/null || continue
+      git merge-base --is-ancestor "${ref}" "refs/remotes/${remote}/${base_branch}" 2>/dev/null && continue
+      pr_branch="${ref#"refs/remotes/${remote}/"}"
+      break
+    done < <(git for-each-ref --sort=-refname --format='%(refname)' "refs/remotes/${remote}/sync/pr-*" 2>/dev/null)
+    [[ -n "${pr_branch}" ]] || pr_branch="sync/pr-$(date '+%Y%m%d-%H%M%S')"
   else
     pr_branch="${cur_branch}"
   fi
-
-  pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${base_branch}" "${pr_branch}" "${pr_title}" "Manual / CLI Pull Request (\`syncalibur pr\`)")"
+  pr_title="$(git log -1 --pretty=%s)"
+  pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${base_branch}" "${pr_branch}" "${pr_title}" "\`syncalibur pr\`")"
 
   if (( dry_run )); then
     printf '%s\n' "${pr_body}"
     return 0
   fi
-
-  echo "↗ Pushing branch '${pr_branch}' to origin..."
-  git push --recurse-submodules=on-demand -u origin "HEAD:refs/heads/${pr_branch}" || return 1
-
-  if command -v gh >/dev/null 2>&1; then
-    echo "⇄ Opening GitHub Pull Request (${pr_branch} -> ${base_branch}) with Syncalibur PR Template..."
-    pr_url="$(gh pr create --base "${base_branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" 2>&1)" && {
-      echo "✓ Pull Request created: ${pr_url}"
-      send_webhook_notification "summary" "⇄ Pull Request Opened ($(basename "${REPO_ROOT}"))" "${pr_title}" "${pr_url}"
-      return 0
-    }
-    echo "▲  ${pr_url}" >&2
-  elif command -v glab >/dev/null 2>&1; then
-    echo "⇄ Opening GitLab Merge Request (${pr_branch} -> ${base_branch}) with Syncalibur PR Template..."
-    glab mr create --target-branch "${base_branch}" --source-branch "${pr_branch}" --title "${pr_title}" --description "${pr_body}" --yes && return 0
-  else
-    echo "ℹ  Install 'gh' (GitHub CLI) or 'glab' (GitLab CLI) to create PRs directly from the terminal."
-    printf '\n%s\n' "${pr_body}"
+  if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
+    echo -e "${C_AMBER}▲ You have uncommitted changes; they are not part of this pull request.${C_RESET}"
   fi
+
+  echo "↗ Pushing to branch '${pr_branch}' on ${remote}..."
+  # No -u: it would make the current branch pull from the request's branch from now on
+  if ! run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand "${remote}" "HEAD:refs/heads/${pr_branch}"; then
+    echo -e "${C_RED}✕ The push failed; no pull request was opened.${C_RESET}" >&2
+    return 1
+  fi
+
+  local tool=""
+  if command -v gh >/dev/null 2>&1 && ! [[ "$(git remote get-url "${remote}" 2>/dev/null)" == *gitlab* ]]; then
+    tool="gh"
+    out="$(gh pr create --base "${base_branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" 2>&1)" || rc=$?
+  elif command -v glab >/dev/null 2>&1; then
+    tool="glab"
+    out="$(glab mr create --target-branch "${base_branch}" --source-branch "${pr_branch}" --title "${pr_title}" --description "${pr_body}" --yes 2>&1)" || rc=$?
+  else
+    echo -e "${C_AMBER}▲ The branch is pushed, but no pull request was opened: 'gh' (GitHub) or 'glab' (GitLab) is not installed.${C_RESET}"
+    echo "  Open it on the website: '${pr_branch}' into '${base_branch}'. This text is ready to paste:"
+    printf '\n%s\n' "${pr_body}"
+    return 1
+  fi
+  if (( rc != 0 )) && grep -qi 'already exists' <<< "${out}"; then
+    echo "✓ Updated the open pull request for '${pr_branch}'."
+    return 0
+  elif (( rc != 0 )); then
+    printf '%s\n' "${out}" >&2
+    echo -e "${C_RED}✕ The branch '${pr_branch}' is pushed, but '${tool}' could not open the pull request (see above).${C_RESET}" >&2
+    return 1
+  fi
+  echo "✓ Pull request opened: ${out}"
+  send_webhook_notification "summary" "⇄ Pull Request Opened ($(basename "${REPO_ROOT}"))" "${pr_title}" "${out}"
+  return 0
 }
 
 # ==============================================================================
@@ -4122,21 +4196,6 @@ lock_commits() {
   echo "$$" > "${dir}/pid"
 }
 
-descendants_of() {
-  local table pid ppid parents=" $1 " found=1
-  table="$(ps -A -o pid= -o ppid= 2>/dev/null)" || return 0
-  while (( found )); do
-    found=0
-    while read -r pid ppid; do
-      if [[ "${parents}" == *" ${ppid} "* && "${parents}" != *" ${pid} "* ]]; then
-        parents="${parents}${pid} "
-        found=1
-      fi
-    done <<< "${table}"
-  done
-  printf '%s\n' "${parents# "$1" }"
-}
-
 # git_commit <index file> <message> <output file>: 'git commit' of exactly that index. A hook or signing prompt that waits
 # for input gets none, and is stopped after COMMIT_TIMEOUT seconds (returns 124).
 git_commit() {
@@ -4862,87 +4921,353 @@ create_missing_remotes() {
 # Domain 1.0: Developer Push Ergonomics, Safety Checks & History Hygiene
 # ==============================================================================
 
+usage_error() {
+  echo "✕ $1" >&2
+  echo "  See 'syncalibur --help'." >&2
+  return 2
+}
+
+# True for an argument that resolve_command_repo took as the repository
+is_repo_arg() {
+  [[ "$1" != -* && -d "$(normalize_path_input "$1")" ]]
+}
+
+# Same, for commands whose bare words are a message: only something written as a path counts
+is_repo_path_arg() {
+  # shellcheck disable=SC2088 # a literal ~ is meant
+  case "$1" in
+    /* | . | .. | ./* | ../* | "~" | "~/"*) is_repo_arg "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# The remote two-way sync pulls from
+sync_remote() {
+  if git remote 2>/dev/null | grep -qx "origin"; then echo "origin"; else get_remote; fi
+}
+
+# The remote-tracking ref of the current branch; fails when there is none (never pushed, no remote)
+upstream_ref() {
+  local branch ref
+  branch="$(get_branch)" || return 1
+  ref="refs/remotes/$(sync_remote)/${branch}"
+  git rev-parse -q --verify "${ref}^{commit}" >/dev/null 2>&1 || return 1
+  printf '%s\n' "${ref}"
+}
+
+# Creates a new ref <prefix><epoch>-<n>. Names sort by age, also within one second. Prints the name.
+create_backup_ref() {
+  local prefix="$1" target="$2" now n=0 ref
+  now="$(date +%s)"
+  while (( n < 1000 )); do
+    ref="$(printf '%s%s-%03d' "${prefix}" "${now}" "${n}")"
+    n=$(( n + 1 ))
+    git rev-parse -q --verify "${ref}" >/dev/null 2>&1 && continue
+    # The empty old value makes git refuse a ref that someone else created just now
+    if git update-ref "${ref}" "${target}" "" 2>/dev/null; then
+      printf '%s\n' "${ref}"
+      return 0
+    fi
+    git rev-parse -q --verify "${ref}" >/dev/null 2>&1 || return 1
+  done
+  return 1
+}
+
+# create_commit <tree> <parent> <message>...: a commit without touching HEAD, index or files; prints its id
+create_commit() {
+  local tree="$1" parent="$2" part
+  shift 2
+  local -a args=()
+  for part in "$@"; do args+=(-m "${part}"); done
+  [[ "$(git config --bool commit.gpgsign 2>/dev/null)" == "true" ]] && args+=(-S)
+  git commit-tree "${tree}" -p "${parent}" "${args[@]}"
+}
+
+# 'undo' pauses auto-sync; whatever ends the undo ends that pause too, but never one the user asked for
+lift_undo_pause() {
+  [[ "$(cat "${PAUSE_FILE}" 2>/dev/null)" == "undo" ]] || return 1
+  rm -f "${PAUSE_FILE}"
+}
+
+# 'undo' of commits that are already on the remote leaves the branch behind it. Committing there would either bring
+# the undone work back through a pull or end in a conflict, so go back to the undone commit first (files stay as they
+# are, new edits become a normal commit on top). Returns 0 only when HEAD moved.
+reattach_undone() {
+  local undone_file="${GIT_DIR}/syncalibur.undone" at_file="${GIT_DIR}/syncalibur.undone_at"
+  local tip branch upstream head
+  [[ -f "${undone_file}" ]] || return 1
+  repo_busy >/dev/null && return 1
+  tip="$(head -n 1 "${undone_file}" 2>/dev/null)"
+  head="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+  branch="$(get_branch || true)"
+
+  if [[ "${tip}" =~ ^[0-9a-f]{40,64}$ && "$(cat "${at_file}" 2>/dev/null)" == "${head} ${branch}" ]] \
+    && upstream="$(upstream_ref)" \
+    && git merge-base --is-ancestor "${head}" "${tip}" 2>/dev/null \
+    && git merge-base --is-ancestor "${tip}" "${upstream}" 2>/dev/null; then
+    if ! git reset -q --soft "${tip}" 2>/dev/null; then
+      log "✕ Could not move '${branch}' back to $(git rev-parse --short "${tip}"); will try again."
+      return 1
+    fi
+    rm -f "${undone_file}" "${at_file}"
+    log "↺ The undone commit(s) are already on the remote: '${branch}' is back at $(git rev-parse --short "${tip}"). Edits made since then stay as they are."
+    return 0
+  fi
+  rm -f "${undone_file}" "${at_file}"
+  return 1
+}
+
+# Names the files the last commit_changes left out, and why. HELD_BACK = how many, HELD_LEFT = changed files it
+# should have committed but did not.
+HELD_BACK=0
+HELD_LEFT=0
+report_held_files() {
+  local path reason known item
+  local -a secrets=() broken=()
+  secrets=(${QUARANTINED[@]+"${QUARANTINED[@]}"})
+  broken=(${HELD[@]+"${HELD[@]}"})
+  HELD_BACK=$(( ${#secrets[@]} + ${#broken[@]} ))
+  HELD_LEFT=0
+
+  for path in ${secrets[@]+"${secrets[@]}"}; do
+    printf '  %s⛨ Held back: %s (looks like it contains a password or key)%s\n' "${C_RED}" "${path}" "${C_RESET}"
+  done
+  for path in ${broken[@]+"${broken[@]}"}; do
+    printf '  %s▲ Held back: %s (syntax error or conflict markers)%s\n' "${C_AMBER}" "${path}" "${C_RESET}"
+  done
+  while IFS= read -r -d '' path; do
+    known=0
+    for item in ${secrets[@]+"${secrets[@]}"} ${broken[@]+"${broken[@]}"}; do
+      [[ "${item}" == "${path}" ]] && { known=1; break; }
+    done
+    (( known )) && continue
+    if reason="$(block_reason "${path}")"; then
+      HELD_BACK=$(( HELD_BACK + 1 ))
+      printf '  %s▲ Held back: %s (%s)%s\n' "${C_AMBER}" "${path}" "${reason}" "${C_RESET}"
+    else
+      HELD_LEFT=$(( HELD_LEFT + 1 ))
+    fi
+  done < <(changed_paths)
+
+  (( HELD_BACK > 0 )) || return 0
+  echo -e "  ${C_AMBER}${C_BOLD}${HELD_BACK} file(s) held back${C_RESET} and not committed. Fix them or add them to .gitignore."
+  if (( ${#secrets[@]} + ${#broken[@]} > 0 )); then
+    echo -e "  ${C_SLATE}False alarm? 'syncalibur save --no-shield' commits them anyway, this one time.${C_RESET}"
+  fi
+}
+
+# The commit step of 'save' and 'commit'. COMMIT_RESULT becomes:
+#   clean      nothing to commit
+#   committed  something was committed (HELD_BACK may still be > 0)
+#   held       nothing was committed, because every changed file was held back
+#   failed     git add or git commit failed
+COMMIT_RESULT=""
+commit_for_user() {
+  local rc=0 changes
+  HELD_BACK=0
+  if ! changes="$(git status --porcelain -uall -- "${SCOPE}")"; then
+    COMMIT_RESULT="failed"
+    return 0
+  fi
+  if [[ -z "${changes}" ]]; then
+    COMMIT_RESULT="clean"
+    return 0
+  fi
+  commit_changes "$@" || rc=$?
+  report_held_files
+  if (( rc == 0 )); then
+    COMMIT_RESULT="committed"
+  elif (( HELD_BACK > 0 )) && (( rc == 2 || HELD_LEFT == 0 )); then
+    COMMIT_RESULT="held"
+  elif (( rc == 2 )); then
+    COMMIT_RESULT="clean"
+    echo -e "  ${C_SLATE}• Nothing to commit here. Changes inside a submodule have to be committed in the submodule.${C_RESET}"
+  else
+    COMMIT_RESULT="failed"
+  fi
+}
+
+# Options shared by 'save' and 'commit'; sets ARG_*
+parse_save_args() {
+  ARG_MESSAGE="" ARG_TIDY=0 ARG_DRY_RUN=0 ARG_NO_SHIELD=0
+  local repo_seen=0 words_only=0
+  while (( $# > 0 )); do
+    if (( ! words_only )); then
+      case "$1" in
+        --) words_only=1; shift; continue ;;
+        --tidy) ARG_TIDY=1; shift; continue ;;
+        --dry-run) ARG_DRY_RUN=1; shift; continue ;;
+        --no-shield | --skip-shield | --noshield) ARG_NO_SHIELD=1; shift; continue ;;
+        -m | --message)
+          if (( $# < 2 )); then usage_error "'$1' needs a message."; return 2; fi
+          ARG_MESSAGE="${ARG_MESSAGE:+${ARG_MESSAGE} }$2"
+          shift 2
+          continue
+          ;;
+        --message=*) ARG_MESSAGE="${ARG_MESSAGE:+${ARG_MESSAGE} }${1#--message=}"; shift; continue ;;
+        -*[[:space:]]*) ;; # a message like "- fix the list"
+        -*) usage_error "Unknown option '$1'."; return 2 ;;
+      esac
+      if (( ! repo_seen )) && is_repo_path_arg "$1"; then
+        repo_seen=1
+        shift
+        continue
+      fi
+    fi
+    ARG_MESSAGE="${ARG_MESSAGE:+${ARG_MESSAGE} }$1"
+    shift
+  done
+}
+
+# What to put into push_state once everything that can be pushed is pushed
+record_synced_state() {
+  local -a leaking=() unfinished=()
+  leaking=(${QUARANTINED[@]+"${QUARANTINED[@]}"})
+  unfinished=(${HELD[@]+"${HELD[@]}"})
+  record_push_state "IN_SYNC" "$1"
+  if (( ${#leaking[@]} > 0 )); then
+    record_push_state "BLOCKED_SHIELD" "${#leaking[@]} file(s) held back, the rest syncs"
+  elif (( ${#unfinished[@]} > 0 )); then
+    record_push_state "BLOCKED_SYNTAX" "${#unfinished[@]} file(s) held back, the rest syncs"
+  fi
+}
+
 cmd_check() {
-  local target_repo="" no_shield=0
-  while [[ $# -gt 0 ]]; do
+  local no_shield=0 staged=0 repo_seen=0
+  while (( $# > 0 )); do
     case "$1" in
-      --no-shield | --skip-shield | --noshield)
-        no_shield=1
-        shift
-        ;;
+      --no-shield | --skip-shield | --noshield) no_shield=1 ;;
+      --staged | --staged-only) staged=1 ;;
       *)
-        if [[ -z "${target_repo}" ]]; then
-          target_repo="$1"
+        if (( ! repo_seen )) && is_repo_arg "$1"; then
+          repo_seen=1
+        else
+          usage_error "'check' does not know '$1'."
+          return 2
         fi
-        shift
         ;;
     esac
+    shift
   done
+  cd "${REPO_ROOT}" || return 1
+  (( no_shield )) && export SYNCALIBUR_DISABLE_SHIELDS="true"
 
-  [[ -z "${target_repo}" ]] && target_repo="${REPO_ROOT}"
-  [[ -d "${target_repo}" ]] || target_repo="${PWD}"
-  target_repo="$(cd "${target_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${target_repo}")"
+  if (( staged )); then
+    check_staged
+    return $?
+  fi
 
-  echo -e "${C_CYAN}◈ Syncalibur Preflight & Safety Inspection${C_RESET} [$(basename "${target_repo}") @ $(git -C "${target_repo}" branch --show-current 2>/dev/null || echo "detached")]"
+  echo -e "${C_CYAN}◈ Syncalibur Preflight & Safety Inspection${C_RESET} [$(basename "${REPO_ROOT}") @ $(get_branch || echo "detached HEAD")]"
   echo "────────────────────────────────────────────────────────────────────────"
 
-  # 1. Secret Shield & Syntax Hold via Go engine
+  # 1. Secrets, syntax and conflict markers
+  local pf_rc=0
   if ensure_go_engine; then
-    local -a pf_shield_args=()
-    local skip_shield=0
-    if (( no_shield )) || are_shields_disabled "${target_repo}"; then
-      skip_shield=1
-      pf_shield_args=("--no-shield")
-    fi
-    local pf_raw pf_rc=0
-    pf_raw="$("${GO_ENGINE_BIN}" preflight "${target_repo}" "${pf_shield_args[@]}" 2>&1)" || pf_rc=$?
-    if (( skip_shield )); then
-      echo -e "  ${C_AMBER}⛨ Secret Shield : Bypassed (Shields Disabled • test mode active)${C_RESET}"
-      echo -e "  ${C_AMBER}▲ Syntax Hold   : Bypassed (Shields Disabled • test mode active)${C_RESET}"
+    local pf_raw
+    pf_raw="$(run_preflight 2>&1)" || pf_rc=$?
+    if (( pf_rc == 0 )) && are_shields_disabled; then
+      echo -e "  ${C_AMBER}⛨ Secret Shield : OFF (test mode, nothing is scanned; 'syncalibur shield on' turns it on)${C_RESET}"
+      echo -e "  ${C_AMBER}▲ Syntax Hold   : OFF${C_RESET}"
     elif (( pf_rc == 0 )); then
-      echo -e "  ${C_GREEN}⛨ Secret Shield : Clean (0 credentials detected)${C_RESET}"
-      echo -e "  ${C_GREEN}▲ Syntax Hold   : Valid (universal lexical balance passed)${C_RESET}"
+      echo -e "  ${C_GREEN}⛨ Secret Shield : Clean${C_RESET}"
+      echo -e "  ${C_GREEN}▲ Syntax Hold   : Valid${C_RESET}"
     else
-      echo -e "  ${C_AMBER}▲ Preflight Notice:${C_RESET}"
-      echo "${pf_raw}"
+      printf '%s\n' "${pf_raw}"
     fi
-  fi
-
-  # 2. Working Tree Changes
-  local changed_cnt unpushed_cnt remotes_desc branch
-  branch="$(git -C "${target_repo}" branch --show-current 2>/dev/null || echo "main")"
-  changed_cnt="$(git -C "${target_repo}" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
-  unpushed_cnt="$(cd "${target_repo}" && unpushed_count "$(get_remote)" "${branch}")"
-  remotes_desc="$(cd "${target_repo}" && describe_push_targets_inline "$(get_remote)")"
-
-  echo -e "  ${C_CYAN}✦ Working Tree  : ${changed_cnt} changed file(s)${C_RESET}"
-  if (( changed_cnt > 0 )); then
-    git -C "${target_repo}" -c core.quotePath=false status --short 2>/dev/null | head -n 8 | while IFS= read -r line; do
-      echo -e "    ${C_SLATE}• ${line}${C_RESET}"
-    done
-    if (( changed_cnt > 8 )); then
-      echo -e "    ${C_SLATE}... and $(( changed_cnt - 8 )) more file(s)${C_RESET}"
-    fi
-  fi
-
-  # 3. Proposed Commit Message
-  if ensure_go_engine && (( changed_cnt > 0 )); then
-    local proposed_msg
-    proposed_msg="$("${GO_ENGINE_BIN}" commit-msg "${target_repo}" 2>/dev/null || true)"
-    if [[ -n "${proposed_msg}" ]]; then
-      echo -e "  ${C_GOLD}✦ Proposed Msg  : ${proposed_msg}${C_RESET}"
-    fi
-  fi
-
-  # 4. Remote & Sync Status
-  echo -e "  ${C_CYAN}⇄ Remote Status : Behind: 0 | Ahead: ${unpushed_cnt} unpushed commit(s)${C_RESET}"
-  echo -e "  ${C_CYAN}↗ Push Targets  : ${remotes_desc}${C_RESET}"
-  echo "────────────────────────────────────────────────────────────────────────"
-  if (( changed_cnt > 0 || unpushed_cnt > 0 )); then
-    echo -e "  ${C_GREEN}Status: Ready to sync.${C_RESET} Run '${C_CYAN}syncalibur push${C_RESET}' to commit and push."
   else
-    echo -e "  ${C_GREEN}Status: All files committed and remotes up to date.${C_RESET}"
+    pf_rc=5
+    echo -e "  ${C_RED}⛨ Secret scan unavailable: the Syncalibur engine is missing. Install Go or run 'syncalibur install'.${C_RESET}"
   fi
+
+  # 2. Changed files, and those that never get committed
+  local changed_cnt line path reason
+  changed_cnt="$(git status --porcelain -uall -- "${SCOPE}" 2>/dev/null | wc -l | tr -d ' ')"
+  echo -e "  ${C_CYAN}✦ Working Tree  : ${changed_cnt} changed file(s)${C_RESET}"
+  git -c core.quotePath=false status --short -uall -- "${SCOPE}" 2>/dev/null | head -n 8 | while IFS= read -r line; do
+    printf '    %s• %s%s\n' "${C_SLATE}" "${line}" "${C_RESET}"
+  done
+  (( changed_cnt > 8 )) && echo -e "    ${C_SLATE}... and $(( changed_cnt - 8 )) more file(s)${C_RESET}"
+  while IFS= read -r -d '' path; do
+    if reason="$(block_reason "${path}")"; then
+      printf '    %s▲ will be left out: %s (%s)%s\n' "${C_AMBER}" "${path}" "${reason}" "${C_RESET}"
+    fi
+  done < <(changed_paths)
+
+  # 3. Proposed commit message
+  if (( changed_cnt > 0 )) && ensure_go_engine; then
+    local proposed_msg
+    proposed_msg="$("${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}" 2>/dev/null | head -n 1)"
+    [[ -n "${proposed_msg}" ]] && printf '  %s✦ Proposed Msg  : %s%s\n' "${C_GOLD}" "${proposed_msg}" "${C_RESET}"
+  fi
+
+  # 4. Remote
+  local remote branch upstream ahead=0 behind=0
+  remote="$(get_remote)"
+  branch="$(get_branch || echo HEAD)"
+  ahead="$(unpushed_count "${remote}" "${branch}")"
+  if upstream="$(upstream_ref)"; then
+    behind="$(git rev-list --count "HEAD..${upstream}" 2>/dev/null || echo 0)"
+    echo -e "  ${C_CYAN}⇄ Remote Status : Behind: ${behind} | Ahead: ${ahead} commit(s), as of the last fetch${C_RESET}"
+  else
+    echo -e "  ${C_CYAN}⇄ Remote Status : '${branch}' is not on a remote yet | Ahead: ${ahead} commit(s)${C_RESET}"
+  fi
+  echo -e "  ${C_CYAN}↗ Push Targets  : $(describe_push_targets_inline "${remote}")${C_RESET}"
+  echo "────────────────────────────────────────────────────────────────────────"
+
+  case "${pf_rc}" in
+    0 | 4) ;;
+    2) echo -e "  ${C_AMBER}Status: files with syntax errors or conflict markers will be held back.${C_RESET}"; return 2 ;;
+    3) echo -e "  ${C_RED}Status: files that look like they contain secrets will be held back.${C_RESET}"; return 3 ;;
+    *) echo -e "  ${C_RED}Status: the scan could not run, so nothing would be committed.${C_RESET}"; return 1 ;;
+  esac
+  if (( behind > 0 && ahead > 0 )); then
+    echo -e "  ${C_AMBER}Status: this branch and the remote both have new commits.${C_RESET} 'syncalibur save' combines them."
+  elif (( changed_cnt > 0 || ahead > 0 )); then
+    echo -e "  ${C_GREEN}Status: Ready to sync.${C_RESET} 'syncalibur save' commits and pushes."
+  elif (( behind > 0 )); then
+    echo -e "  ${C_AMBER}Status: the remote has ${behind} new commit(s).${C_RESET} 'syncalibur pull' gets them."
+  else
+    echo -e "  ${C_GREEN}Status: All files are committed and pushed.${C_RESET}"
+  fi
+}
+
+# The engine's scan with this repository's settings
+run_preflight() {
+  local -a args=()
+  are_shields_disabled && args+=("--no-shield")
+  [[ "${SYNCALIBUR_PROTECT_SYNTAX:-true}" == "false" ]] && args+=("--no-syntax")
+  [[ "${SCOPE}" != "." ]] && args+=("--scope" "${SCOPE}")
+  "${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" ${args[@]+"${args[@]}"} "$@"
+}
+
+# What the pre-commit hook runs: only what is about to be committed, quiet when it is fine.
+# 127 = no engine, so the hook can tell "not scanned" from "found something".
+check_staged() {
+  local rc=0 out path pattern name found=0
+  ensure_go_engine || return 127
+  # 'git commit' takes the whole index, also outside a watched subfolder
+  local SCOPE="."
+  out="$(run_preflight --staged-only 2>&1)" || rc=$?
+  if (( rc != 0 )); then
+    printf '%s\n' "${out}"
+  fi
+  # The engine does not know the user's own SYNCALIBUR_SENSITIVE_PATTERNS
+  if (( rc == 0 || rc == 2 || rc == 4 )) && ! are_shields_disabled && [[ "${EFFECTIVE_SENSITIVE}" != "${DEFAULT_SENSITIVE_PATTERNS}" ]]; then
+    while IFS= read -r -d '' path; do
+      name="${path##*/}"
+      case "${name}" in *.example | *.sample | *.template | *.dist | *.default | *.skel) continue ;; esac
+      for pattern in ${SENSITIVE_PATTERNS[@]+"${SENSITIVE_PATTERNS[@]}"}; do
+        # shellcheck disable=SC2053 # these are globs
+        if [[ "${name}" == ${pattern} || "${path}" == ${pattern} ]]; then
+          printf '⛨ %s: looks sensitive (matches %s)\n' "${path}" "${pattern}"
+          found=1
+          break
+        fi
+      done
+    done < <(git diff --cached --name-only -z --no-renames --diff-filter=d)
+    (( found )) && return 3
+  fi
+  return "${rc}"
 }
 
 cmd_save() {
@@ -4950,965 +5275,1379 @@ cmd_save() {
 }
 
 cmd_push() {
-  local custom_msg="" tidy_mode=0 dry_run=0 no_shield=0 target_repo=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --tidy) tidy_mode=1; shift ;;
-      --dry-run) dry_run=1; shift ;;
-      --no-shield | --skip-shield | --noshield) no_shield=1; shift ;;
+  parse_save_args "$@" || return $?
+  cd "${REPO_ROOT}" || return 1
+  assert_git_operable "${REPO_ROOT}" || return 1
+
+  local branch remote targets_desc unpushed sync_rc=0 reachable=1
+  branch="$(get_branch)" || return 1
+  remote="$(get_remote)"
+  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Quicksave & Push${C_RESET} [$(basename "${REPO_ROOT}") @ ${branch}]"
+  # Exported, so that the pre-commit hook of this one commit knows as well
+  (( ARG_NO_SHIELD )) && export SYNCALIBUR_DISABLE_SHIELDS="true"
+
+  if (( ARG_DRY_RUN )); then
+    echo -e "  ${C_AMBER}✦ --dry-run: nothing is committed or pushed${C_RESET}"
+    cmd_check
+    return $?
+  fi
+  are_shields_disabled && echo -e "  ${C_AMBER}⚠ Shields are off: files are not checked for secrets or syntax errors${C_RESET}"
+
+  # 1. Commit
+  reattach_undone || true
+  commit_for_user ${ARG_MESSAGE:+"${ARG_MESSAGE}"}
+  case "${COMMIT_RESULT}" in
+    failed)
+      record_push_state "FAILED" "commit failed"
+      echo -e "  ${C_RED}✕ Committing failed, so nothing was pushed. Details: ${LOG_FILE}${C_RESET}"
+      return 1
+      ;;
+    clean) echo -e "  ${C_SLATE}• Working tree clean (no new changes to commit)${C_RESET}" ;;
+  esac
+
+  if [[ -z "${remote}" && "${AUTO_CREATE_REMOTE}" != "true" ]]; then
+    echo -e "  ${C_RED}✕ Not pushed: this repository has no remote.${C_RESET} Add one: git remote add origin <url>"
+    return 1
+  fi
+
+  # 2. Get the other machines' commits
+  if [[ "${BIDIRECTIONAL_SYNC}" == "true" && -n "${remote}" ]]; then
+    safe_bidirectional_sync "${remote}" "${branch}" 1 || sync_rc=$?
+    case "${sync_rc}" in
+      0) ;;
+      3) reachable=0 ;; # the push says what is wrong, if there is something to push
       *)
-        if [[ -z "${target_repo}" && -d "$1" ]] && git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1; then
-          target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
-        elif [[ -z "${custom_msg}" ]]; then
-          custom_msg="$1"
-        else
-          custom_msg="${custom_msg} $1"
-        fi
-        shift
+        echo -e "  ${C_RED}✕ Not pushed: the remote has new commits that could not be combined with yours.${C_RESET}"
+        echo -e "    ${C_CYAN}syncalibur resolve${C_RESET} shows the files and lets you choose. Your commits are safe."
+        return 1
         ;;
     esac
-  done
-
-  local current_repo
-  if [[ -n "${target_repo}" ]]; then
-    current_repo="${target_repo}"
-  else
-    current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  fi
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
-
-  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Quicksave & Push${C_RESET} [$(basename "${current_repo}") @ $(git branch --show-current 2>/dev/null || echo "main")]"
-
-  if (( dry_run )); then
-    echo -e "  ${C_AMBER}✦ Running in --dry-run mode (no changes will be committed or pushed)${C_RESET}"
-    cmd_check "${current_repo}"
-    return 0
   fi
 
-  # If tidy mode requested, tidy unpushed commits first
-  if (( tidy_mode )); then
-    cmd_tidy "${current_repo}" || true
+  if (( ARG_TIDY )); then
+    cmd_tidy || echo -e "  ${C_AMBER}▲ Commits were not squashed; pushing them as they are.${C_RESET}"
   fi
 
-  # 1. Run Pre-flight Safety Gate
-  if ensure_go_engine; then
-    local -a pf_shield_args=()
-    local skip_shield=0
-    if (( no_shield )) || are_shields_disabled "${current_repo}"; then
-      skip_shield=1
-      pf_shield_args=("--no-shield")
-    fi
-    local pf_raw pf_rc=0
-    pf_raw="$("${GO_ENGINE_BIN}" preflight "${current_repo}" "${pf_shield_args[@]}" 2>&1)" || pf_rc=$?
-    if (( ! skip_shield )); then
-      if (( pf_rc == 2 )); then
-        echo -e "  ${C_AMBER}▲ [SYNTAX HOLD] Incomplete syntax detected; push halted:${C_RESET}"
-        echo "${pf_raw}"
-        record_push_state "BLOCKED_SYNTAX" "syntax hold active" "${current_repo}"
-        trigger_failure_alert "SYNTAX HOLD (PUSH BLOCKED)" "Incomplete syntax detected; push halted" "${pf_raw}"
-        return 1
-      elif (( pf_rc == 3 )); then
-        echo -e "  ${C_RED}⛨ [SECRET SHIELD] High-entropy credential detected in files:${C_RESET}"
-        echo "${pf_raw}"
-        echo -e "  ${C_SLATE}Hint: Move credentials to .env or add to .gitignore before pushing.${C_RESET}"
-        echo -e "  ${C_SLATE}Or run 'syncalibur shield off' / press [x] in cockpit to allow test passwords.${C_RESET}"
-        record_push_state "BLOCKED_SHIELD" "high-entropy credential detected" "${current_repo}"
-        trigger_failure_alert "SECRET SHIELD (PUSH BLOCKED)" "High-entropy credential detected; push halted to protect repository" "${pf_raw}"
-        return 1
-      elif (( pf_rc == 4 )); then
-        echo -e "  ${C_AMBER}☸ [DEVOPS ADVISORY] Infrastructure lint warnings detected (non-blocking).${C_RESET}"
-      fi
-      echo -e "  ${C_GREEN}⛨ Secret Shield : Clean${C_RESET}"
-      echo -e "  ${C_GREEN}▲ Syntax Hold   : Valid${C_RESET}"
-    else
-      echo -e "  ${C_AMBER}⚠ Shields Bypassed (--no-shield active: test secrets allowed)${C_RESET}"
-    fi
-  fi
-
-  # 2. Stage & Commit if changes exist
-  local branch remote
-  branch="$(get_branch || echo "main")"
-  remote="$(get_remote)"
-
-  if has_changes_in_scope; then
-    if [[ -n "${custom_msg}" ]]; then
-      local valid_save_files=() p reason
-      while IFS= read -r -d '' p; do
-        if ! reason="$(block_reason "${p}")"; then
-          valid_save_files+=("${p}")
-        else
-          echo -e "  ${C_AMBER}⛨ [QUARANTINE] '${p}' (${reason}); excluded from commit.${C_RESET}"
-        fi
-      done < <(changed_paths)
-      if (( ${#valid_save_files[@]} > 0 )); then
-        run_git_with_backoff git add -- "${valid_save_files[@]}" 2>/dev/null || true
-        run_git_with_backoff git commit -m "${custom_msg}"
-        record_timeline_checkpoint
-        echo -e "  ${C_GREEN}✓ Committed     : ${custom_msg}${C_RESET}"
-      else
-        echo -e "  ${C_AMBER}▲ All modified files were quarantined or held; commit skipped.${C_RESET}"
-      fi
-    else
-      commit_changes || true
-    fi
-  else
-    echo -e "  ${C_SLATE}• Working tree clean (no new changes to commit)${C_RESET}"
-  fi
-
-  # 3. Pull if behind (safe bidirectional rebase)
-  if [[ "${BIDIRECTIONAL_SYNC}" == "true" ]]; then
-    safe_bidirectional_sync "${remote}" "${branch}" 1 || true
-  fi
-
-  # 4. Push to all remotes
-  local unpushed targets_desc
+  # 3. Push
   unpushed="$(unpushed_count "${remote}" "${branch}")"
   targets_desc="$(describe_push_targets_inline "${remote}")"
   if (( unpushed > 0 )); then
     echo -e "  ${C_CYAN}↗ Pushing ${unpushed} commit(s) -> ${targets_desc}...${C_RESET}"
-    record_push_state "PUSHING" "${targets_desc}" "${current_repo}"
-    if push_changes "${remote}" "${branch}"; then
-      record_push_state "IN_SYNC" "${targets_desc}" "${current_repo}"
-      echo -e "  ${C_GREEN}✓ PUSH SUCCESS  : ${branch} -> ${targets_desc} (all remotes in sync).${C_RESET}"
-      return 0
-    else
-      record_push_state "FAILED" "push to ${remote} failed" "${current_repo}"
-      echo -e "  ${C_RED}✕ PUSH FAILED   : Push to remote failed (diagnostic alert triggered).${C_RESET}"
+    record_push_state "PUSHING" "${targets_desc}"
+    if ! push_changes "${remote}" "${branch}"; then
+      if grep -qs '^PUSHING|' "${PUSH_STATE_FILE}"; then
+        record_push_state "FAILED" "push to ${remote} failed"
+      fi
+      echo -e "  ${C_RED}✕ PUSH FAILED   : your work is committed on this machine, but not on the remote.${C_RESET}"
       return 1
     fi
-  else
+    record_synced_state "${targets_desc}"
+    echo -e "  ${C_GREEN}✓ PUSH SUCCESS  : ${branch} -> ${targets_desc}${C_RESET}"
+  elif (( reachable )); then
     clear_sync_failure
-    record_push_state "IN_SYNC" "${targets_desc}" "${current_repo}"
-    echo -e "  ${C_GREEN}✓ IN SYNC       : 0 unpushed commits (branch '${branch}' is fully pushed to ${targets_desc}).${C_RESET}"
-    return 0
+    record_synced_state "${targets_desc}"
+    echo -e "  ${C_GREEN}✓ IN SYNC       : nothing to push ('${branch}' is on ${targets_desc}).${C_RESET}"
+  else
+    echo -e "  ${C_AMBER}▲ Nothing to push. '${remote}' could not be reached to look for new commits.${C_RESET}"
   fi
+
+  if lift_undo_pause; then
+    echo -e "  ${C_GREEN}▶ Auto-sync is on again (it was paused by 'undo').${C_RESET}"
+  fi
+  if [[ "${COMMIT_RESULT}" == "held" ]]; then
+    echo -e "  ${C_RED}✕ Nothing new was committed: every changed file was held back.${C_RESET}"
+    return 1
+  fi
+  return 0
 }
 
 cmd_commit() {
-  local custom_msg="" dry_run=0 no_shield=0
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --dry-run) dry_run=1; shift ;;
-      --no-shield | --skip-shield | --noshield) no_shield=1; shift ;;
-      *)
-        if [[ -z "${custom_msg}" ]]; then
-          custom_msg="$1"
-        else
-          custom_msg="${custom_msg} $1"
-        fi
-        shift
-        ;;
-    esac
-  done
-
-  local current_repo
-  current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
-
-  echo -e "${C_CYAN}◈ Syncalibur Local Commit${C_RESET} [$(basename "${current_repo}") @ $(git branch --show-current 2>/dev/null || echo "main")]"
-
-  if (( dry_run )); then
-    cmd_check "${current_repo}"
-    return 0
+  parse_save_args "$@" || return $?
+  if (( ARG_TIDY )); then
+    usage_error "'commit' has no --tidy; run 'syncalibur tidy' afterwards."
+    return 2
   fi
+  cd "${REPO_ROOT}" || return 1
+  assert_git_operable "${REPO_ROOT}" || return 1
 
-  # Pre-flight gate
-  if ensure_go_engine; then
-    local -a pf_shield_args=()
-    local skip_shield=0
-    if (( no_shield )) || are_shields_disabled "${current_repo}"; then
-      skip_shield=1
-      pf_shield_args=("--no-shield")
-    fi
-    local pf_raw pf_rc=0
-    pf_raw="$("${GO_ENGINE_BIN}" preflight "${current_repo}" "${pf_shield_args[@]}" 2>&1)" || pf_rc=$?
-    if (( ! skip_shield )); then
-      if (( pf_rc == 2 )); then
-        echo -e "  ${C_AMBER}▲ [SYNTAX HOLD] Incomplete syntax detected:${C_RESET}"
-        echo "${pf_raw}"
-        return 1
-      elif (( pf_rc == 3 )); then
-        echo -e "  ${C_RED}⛨ [SECRET SHIELD] High-entropy credential detected:${C_RESET}"
-        echo "${pf_raw}"
-        return 1
-      elif (( pf_rc == 4 )); then
-        echo -e "  ${C_RED}☸ [DEVOPS HOLD] Infrastructure lint policy violation detected:${C_RESET}"
-        echo "${pf_raw}"
-        return 1
+  echo -e "${C_CYAN}◈ Syncalibur Local Commit${C_RESET} [$(basename "${REPO_ROOT}") @ $(get_branch)]"
+  (( ARG_NO_SHIELD )) && export SYNCALIBUR_DISABLE_SHIELDS="true"
+  if (( ARG_DRY_RUN )); then
+    cmd_check
+    return $?
+  fi
+  are_shields_disabled && echo -e "  ${C_AMBER}⚠ Shields are off: files are not checked for secrets or syntax errors${C_RESET}"
+
+  reattach_undone || true
+  commit_for_user ${ARG_MESSAGE:+"${ARG_MESSAGE}"}
+  case "${COMMIT_RESULT}" in
+    clean)
+      if [[ "${SCOPE}" == "." ]]; then
+        echo -e "  ${C_SLATE}• No changes to commit${C_RESET}"
+      else
+        echo -e "  ${C_SLATE}• No changes to commit in '${SCOPE}', the folder Syncalibur watches${C_RESET}"
       fi
-    else
-      echo -e "  ${C_AMBER}⚠ Shields Bypassed (--no-shield active: secrets & syntax hold skipped)${C_RESET}"
-    fi
-  fi
-
-  if ! has_changes_in_scope; then
-    echo -e "  ${C_SLATE}• No changes to commit in '${SCOPE}'${C_RESET}"
-    return 0
-  fi
-
-  if [[ -n "${custom_msg}" ]]; then
-    git add -A -- "${SCOPE}" 2>/dev/null
-    git commit -m "${custom_msg}"
-    echo -e "  ${C_GREEN}✓ Committed : ${custom_msg}${C_RESET}"
-  else
-    commit_changes
-  fi
+      ;;
+    committed) echo -e "  ${C_GREEN}✓ Committed: $(git log -1 --pretty=%h) (not pushed)${C_RESET}" ;;
+    held)
+      echo -e "  ${C_RED}✕ Nothing was committed: every changed file was held back.${C_RESET}"
+      return 1
+      ;;
+    *)
+      echo -e "  ${C_RED}✕ Committing failed. Details: ${LOG_FILE}${C_RESET}"
+      return 1
+      ;;
+  esac
+  return 0
 }
 
 cmd_tidy() {
-  local current_repo="${1:-${REPO_ROOT}}"
-  [[ -d "${current_repo}" ]] || current_repo="${PWD}"
-  current_repo="$(cd "${current_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${current_repo}")"
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
-
-  local branch upstream unpushed_cnt rem
-  branch="$(git branch --show-current 2>/dev/null || echo "main")"
-  upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo "")"
-  if [[ -z "${upstream}" ]] || ! git rev-parse --verify "${upstream}" >/dev/null 2>&1; then
-    rem="$(get_remote 2>/dev/null || echo "origin")"
-    if git rev-parse --verify "refs/remotes/${rem}/${branch}" >/dev/null 2>&1; then
-      upstream="refs/remotes/${rem}/${branch}"
-    elif git rev-parse --verify "refs/remotes/origin/${branch}" >/dev/null 2>&1; then
-      upstream="refs/remotes/origin/${branch}"
-    elif git rev-parse --verify "origin/${branch}" >/dev/null 2>&1; then
-      upstream="origin/${branch}"
-    fi
+  if (( $# > 1 )) || { [[ -n "${1:-}" ]] && ! is_repo_arg "$1"; }; then
+    usage_error "'tidy' takes no options."
+    return 2
   fi
+  cd "${REPO_ROOT}" || return 1
+  assert_git_operable "${REPO_ROOT}" || return 1
 
-  if [[ -z "${upstream}" ]] || ! git rev-parse --verify "${upstream}" >/dev/null 2>&1; then
-    echo -e "${C_AMBER}▲ No upstream tracking branch found for '${branch}'; cannot safely determine unpushed boundary.${C_RESET}"
+  local branch
+  branch="$(get_branch)" || return 1
+  if ! upstream_ref >/dev/null; then
+    echo -e "${C_AMBER}▲ '${branch}' is not on a remote yet, so it is unclear which commits may be squashed. Push it once first.${C_RESET}"
     return 1
   fi
 
-  unpushed_cnt="$(git rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)"
-  if (( unpushed_cnt <= 1 )); then
-    echo -e "  ${C_SLATE}• Only ${unpushed_cnt} unpushed commit(s); tidy squash not needed.${C_RESET}"
+  # Only commits that no remote has, whatever branch they are on there. Everything older stays as it is.
+  local count old base
+  old="$(git rev-parse HEAD)"
+  count="$(git rev-list --count HEAD --not --remotes 2>/dev/null)" || return 1
+  if (( count <= 1 )); then
+    echo -e "  ${C_SLATE}• ${count} unpushed commit(s); nothing to squash.${C_RESET}"
     return 0
   fi
-
-  echo -e "${C_CYAN}◈ Syncalibur Tidy Squash${C_RESET} [${unpushed_cnt} unpushed commits -> 1 clean Conventional Commit]"
-
-  # 1. Create a safe rollback reference
-  local backup_tag="refs/syncalibur/backup-HEAD-$(date +%s)"
-  git update-ref "${backup_tag}" HEAD
-  echo -e "  ${C_SLATE}⛨ Safety Checkpoint created: ${backup_tag}${C_RESET}"
-
-  # 2. Collect commit messages for rollup body
-  local rollup_body
-  rollup_body="$(printf 'Rollup of %d unpushed local commits:\n%s' "${unpushed_cnt}" "$(git log --pretty=format:'- %s' "${upstream}..HEAD")")"
-
-  # 3. Soft reset to upstream
-  git reset --soft "${upstream}"
-
-  # 4. Generate unified AST Conventional Commit title
-  local macro_msg
-  if ensure_go_engine; then
-    macro_msg="$("${GO_ENGINE_BIN}" commit-msg "${current_repo}" 2>/dev/null || true)"
+  if [[ -n "$(git rev-list --merges --max-count=1 HEAD --not --remotes)" ]]; then
+    echo -e "${C_AMBER}▲ Not squashed: there is a merge among the ${count} unpushed commits. Nothing was changed.${C_RESET}"
+    return 1
   fi
-  if [[ -z "${macro_msg}" ]]; then
-    macro_msg="feat($(basename "${current_repo}")): tidy development milestone"
+  if ! base="$(git rev-parse -q --verify "HEAD~${count}^{commit}")"; then
+    echo -e "${C_AMBER}▲ Not squashed: '${branch}' shares no history with the remote. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+  if ! git diff --cached --quiet; then
+    echo -e "${C_AMBER}▲ Not squashed: there are staged changes that would end up in the squashed commit. Commit or unstage them first.${C_RESET}"
+    return 1
   fi
 
-  # 5. Commit with clean title and rollup body
-  git commit -m "${macro_msg}" -m "${rollup_body}"
-  echo -e "  ${C_GREEN}✓ Squashed ${unpushed_cnt} commits -> ${macro_msg}${C_RESET}"
-  echo -e "  ${C_SLATE}Hint: To undo this tidy operation anytime: run 'syncalibur undo' (or git reset --hard ${backup_tag})${C_RESET}"
+  echo -e "${C_CYAN}◈ Syncalibur Tidy Squash${C_RESET} [${count} unpushed commits -> 1]"
+  local backup
+  if ! backup="$(create_backup_ref "refs/syncalibur/backup-HEAD-" HEAD)"; then
+    echo -e "  ${C_RED}✕ Could not save a backup of the commits. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+
+  # The engine writes the message from what is staged, so HEAD has to step back while it looks
+  local title body new
+  body="$(printf 'Squashed %d commits:\n%s' "${count}" "$(git log --pretty=format:'- %s' "${base}..HEAD")")"
+  title="$(
+    trap 'git reset -q --soft "${old}" 2>/dev/null; exit 1' INT TERM HUP
+    if ensure_go_engine && git reset -q --soft "${base}" 2>/dev/null; then
+      "${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}" 2>/dev/null | head -n 1
+      # Only if nobody (the daemon) committed in between
+      [[ "$(git rev-parse HEAD)" == "${base}" ]] && git reset -q --soft "${old}"
+    fi
+  )"
+  [[ -n "${title}" ]] || title="chore: ${count} small commits"
+  if ! new="$(create_commit "${old}^{tree}" "${base}" "${title}" "${body}")" \
+    || ! git update-ref -m "syncalibur tidy" HEAD "${new}" "${old}"; then
+    echo -e "  ${C_RED}✕ Not squashed: git could not write the new commit. Your commits are at ${backup}${C_RESET}"
+    return 1
+  fi
+  echo -e "  ${C_GREEN}✓ Squashed ${count} commits -> ${title}${C_RESET}"
+  echo -e "  ${C_SLATE}To get the single commits back before the push: git reset --soft ${backup}${C_RESET}"
 }
 
 cmd_checkpoint() {
-  local cur_git_root
-  cur_git_root="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
-  local current_repo="${cur_git_root:-${1:-${REPO_ROOT}}}"
-  [[ -d "${current_repo}" ]] || current_repo="${PWD}"
-  current_repo="$(cd "${current_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${current_repo}")"
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
+  local action="list" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      save | create) action="save" ;;
+      list | --list) action="list" ;;
+      *) is_repo_arg "${arg}" || { usage_error "'checkpoint' does not know '${arg}' (list, save)."; return 2; } ;;
+    esac
+  done
+  cd "${REPO_ROOT}" || return 1
 
-  local subcmd="${2:-list}"
-  if [[ "${1:-}" == "save" || "${1:-}" == "create" || "${subcmd}" == "save" || "${subcmd}" == "create" ]]; then
-    local tag_name="refs/syncalibur/checkpoint-$(date +%s)"
-    git update-ref "${tag_name}" HEAD
-    echo -e "${C_GREEN}✓ Safety checkpoint created:${C_RESET} ${tag_name} [$(git log -1 --pretty=format:'%h - %s' HEAD)]"
+  if [[ "${action}" == "save" ]]; then
+    local ref
+    if ! git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+      echo -e "${C_RED}✕ No commit yet, so there is nothing to save a checkpoint of.${C_RESET}" >&2
+      return 1
+    fi
+    if ! ref="$(create_backup_ref "refs/syncalibur/checkpoint-" HEAD)"; then
+      echo -e "${C_RED}✕ Could not create the checkpoint.${C_RESET}" >&2
+      return 1
+    fi
+    echo -e "${C_GREEN}✓ Checkpoint created:${C_RESET} ${ref} [$(git log -1 --pretty=format:'%h - %s' HEAD)]"
+    [[ -n "$(git status --porcelain 2>/dev/null)" ]] \
+      && echo -e "  ${C_SLATE}It holds the last commit, not your uncommitted changes.${C_RESET}"
     return 0
   fi
 
-  echo -e "${C_CYAN}◈ Syncalibur Safety Checkpoints (Time Machine)${C_RESET} [$(basename "${current_repo}")]"
-  local refs
-  refs="$(git for-each-ref --sort=-creatordate --format='%(refname) %(creatordate:relative) (commit: %(objectname:short))' 'refs/syncalibur/*' 2>/dev/null)"
-  if [[ -z "${refs}" ]]; then
-    echo -e "  ${C_SLATE}• No checkpoints recorded yet in this repository.${C_RESET}"
-    echo -e "  ${C_SLATE}  Checkpoints are automatically created before 'syncalibur tidy' or via 'syncalibur checkpoint save'.${C_RESET}"
+  echo -e "${C_CYAN}◈ Syncalibur Safety Checkpoints (Time Machine)${C_RESET} [$(basename "${REPO_ROOT}")]"
+  # Commit dates say nothing about when a checkpoint was made; the names start with the time
+  local -a rows=()
+  local row name stamp sha subject kind shown=0
+  while IFS= read -r row; do
+    [[ -n "${row}" ]] && rows+=("${row}")
+  done < <(
+    git for-each-ref --format='%(refname) %(objectname:short) %(contents:subject)' refs/syncalibur/ 2>/dev/null \
+      | while IFS=' ' read -r name sha subject; do
+        stamp="${name##*/}"
+        stamp="${stamp#checkpoint-}" stamp="${stamp#backup-HEAD-}" stamp="${stamp#backup-resolve-}" stamp="${stamp#redo-}"
+        printf '%s %s %s %s\n' "${stamp:0:10}" "${name}" "${sha}" "${subject}"
+      done | sort -s -k1,1rn -k2,2r
+  )
+  if (( ${#rows[@]} == 0 )); then
+    echo -e "  ${C_SLATE}• No checkpoints yet. Every auto-commit, 'tidy', 'undo' and 'syncalibur checkpoint save' makes one.${C_RESET}"
     return 0
   fi
-  local idx=1
-  while IFS= read -r line; do
-    echo -e "  ${C_WHITE}[${idx}]${C_RESET} ${line}"
-    idx=$(( idx + 1 ))
-    (( idx > 10 )) && break
-  done <<< "${refs}"
-  echo -e "  ${C_SLATE}Hint: Run 'syncalibur undo' to safely revert to the most recent checkpoint.${C_RESET}"
+  for row in "${rows[@]}"; do
+    shown=$(( shown + 1 ))
+    (( shown > 15 )) && break
+    IFS=' ' read -r stamp name sha subject <<< "${row}"
+    case "${name}" in
+      */timeline/*) kind="auto-commit" ;;
+      */checkpoint-*) kind="saved by you" ;;
+      */backup-HEAD-*) kind="before tidy" ;;
+      */backup-resolve-*) kind="before resolve" ;;
+      */redo-*) kind="undone" ;;
+      *) kind="other" ;;
+    esac
+    printf '  [%s] %s %-14s %s %s\n' "${shown}" "$(epoch_to_text "${stamp}")" "${kind}" "${sha}" "${subject}"
+  done
+  (( ${#rows[@]} > 15 )) && echo -e "  ${C_SLATE}... and $(( ${#rows[@]} - 15 )) older${C_RESET}"
+  echo -e "  ${C_SLATE}Look at one: git show <id>. Get a file back from it: git checkout <id> -- <file>${C_RESET}"
+}
+
+epoch_to_text() {
+  date -d "@$1" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$1" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$1"
 }
 
 cmd_undo() {
-  local steps="1" target_repo=""
-  while [[ $# -gt 0 ]]; do
-    if [[ "$1" =~ ^[0-9]+$ ]]; then
-      steps="$1"
-    elif [[ -d "$1" ]]; then
-      target_repo="$1"
-    fi
-    shift
+  local steps="" revert=0 arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --revert) revert=1 ;;
+      *)
+        if [[ "${arg}" =~ ^[0-9]{1,6}$ ]] && [[ -z "${steps}" ]] && (( 10#${arg} > 0 )); then
+          steps=$(( 10#${arg} ))
+        elif [[ "${arg}" =~ ^[0-9]+$ ]] || ! is_repo_arg "${arg}"; then
+          usage_error "'undo' takes a number of commits (1 or more) and --revert, not '${arg}'."
+          return 2
+        fi
+        ;;
+    esac
   done
+  cd "${REPO_ROOT}" || return 1
+  assert_git_operable "${REPO_ROOT}" || return 1
 
-  local current_repo
-  if [[ -n "${target_repo}" ]]; then
-    current_repo="$(cd "${target_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${target_repo}")"
-  else
-    current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
+  if (( revert )); then
+    undo_with_revert "${steps}"
+    return $?
   fi
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
+  steps="${steps:-1}"
 
-  local commit_cnt
-  commit_cnt="$(git rev-list --count HEAD 2>/dev/null || echo 0)"
-  if (( commit_cnt <= 1 )); then
-    echo -e "${C_AMBER}▲ Cannot undo: Repository has only 1 commit or history is empty.${C_RESET}"
+  local old target upstream="" base paused_here=0 redo_ref
+  # Pause first: the daemon must not commit between looking at HEAD and moving it
+  if [[ ! -f "${PAUSE_FILE}" ]]; then
+    printf 'undo\n' > "${PAUSE_FILE}" && paused_here=1
+  fi
+  old="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+  if ! target="$(git rev-parse -q --verify "HEAD~${steps}^{commit}" 2>/dev/null)"; then
+    (( paused_here )) && rm -f "${PAUSE_FILE}"
+    echo -e "${C_AMBER}▲ Cannot undo ${steps} commit(s): the history has no commit before that. Nothing was changed.${C_RESET}"
     return 1
   fi
 
-  local current_sha target_sha
-  current_sha="$(git rev-parse --short HEAD 2>/dev/null)"
-  target_sha="$(git rev-parse --short "HEAD~${steps}" 2>/dev/null)"
+  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Time Machine Undo${C_RESET} [${steps} commit(s): $(git rev-parse --short "${old}") ➔ $(git rev-parse --short "${target}")]"
+  git log --pretty=format:'  - %h %s' "${target}..${old}" | head -n 10
+  echo
 
-  if [[ -z "${target_sha}" ]]; then
-    echo -e "${C_RED}✕ Target commit HEAD~${steps} not found in history.${C_RESET}"
+  if ! redo_ref="$(create_backup_ref "refs/syncalibur/redo-" "${old}")" || ! git reset -q --soft "${target}"; then
+    [[ -n "${redo_ref}" ]] && git update-ref -d "${redo_ref}" 2>/dev/null
+    (( paused_here )) && rm -f "${PAUSE_FILE}"
+    echo -e "  ${C_RED}✕ Undo failed. Nothing was changed.${C_RESET}"
     return 1
   fi
 
-  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Time Machine Undo${C_RESET} [Rolling back ${steps} commit(s): ${current_sha} ➔ ${target_sha}]"
-
-  # Record redo ref so developer can recover if needed
-  local redo_ref="refs/syncalibur/redo-$(date +%s)"
-  git update-ref "${redo_ref}" HEAD 2>/dev/null || true
-
-  # Non-destructive soft reset preserves all unstaged/staged file modifications
-  if git reset --soft "HEAD~${steps}" 2>/dev/null; then
-    # Prune latest timeline ref that pointed to the undone commit
-    local latest_tl
-    latest_tl="$(git for-each-ref --sort=-creatordate --format='%(refname)' 'refs/syncalibur/timeline/*' 2>/dev/null | head -n 1)"
-    if [[ -n "${latest_tl}" ]]; then
-      git update-ref -d "${latest_tl}" 2>/dev/null || true
+  # The undone commits that are on the remote: the newest one is where 'resume' has to go back to
+  local undone_file="${GIT_DIR}/syncalibur.undone" on_remote=""
+  if upstream="$(upstream_ref)" && base="$(git merge-base "${old}" "${upstream}" 2>/dev/null)"; then
+    if [[ "${base}" != "${target}" ]] && git merge-base --is-ancestor "${target}" "${base}"; then
+      on_remote="${base}"
     fi
-
-    local g_dir
-    g_dir="$(git rev-parse --git-dir 2>/dev/null || echo ".git")"
-    [[ "${g_dir}" != /* ]] && g_dir="${current_repo}/${g_dir}"
-    touch "${g_dir}/syncalibur.pause" 2>/dev/null || true
-
-    echo -e "  ${C_GREEN}✓ Rolled back to ${target_sha}! (working tree preserved via soft reset)${C_RESET}"
-    echo -e "  ${C_SLATE}Redo reference saved at: ${redo_ref} (run 'syncalibur redo' to re-apply)${C_RESET}"
-    echo -e "  ${C_AMBER}⏸ Auto-sync paused (.git/syncalibur.pause). Run '${C_CYAN}syncalibur resume${C_AMBER}' when ready to resume.${C_RESET}"
-    return 0
-
+    # A second undo: the first one's commit is newer, keep it
+    local earlier
+    earlier="$(head -n 1 "${undone_file}" 2>/dev/null || true)"
+    if [[ -n "${earlier}" ]] && git merge-base --is-ancestor "${old}" "${earlier}" 2>/dev/null \
+      && git merge-base --is-ancestor "${earlier}" "${upstream}" 2>/dev/null; then
+      on_remote="${earlier}"
+    fi
+  fi
+  if [[ -n "${on_remote}" ]]; then
+    atomic_write_file "${undone_file}" "${on_remote}"
+    atomic_write_file "${GIT_DIR}/syncalibur.undone_at" "${target} $(get_branch)"
   else
-    echo -e "  ${C_RED}✕ Soft reset to HEAD~${steps} failed.${C_RESET}"
+    rm -f "${undone_file}" "${GIT_DIR}/syncalibur.undone_at"
+  fi
+
+  echo -e "  ${C_GREEN}✓ Rolled back. Your files are unchanged; the undone changes are staged.${C_RESET}"
+  echo -e "  ${C_SLATE}'syncalibur redo' brings the commit(s) back.${C_RESET}"
+  if [[ -n "${on_remote}" ]]; then
+    echo -e "  ${C_AMBER}▲ These commits are already on the remote, and this undo does not remove them there.${C_RESET}"
+    echo -e "    'syncalibur resume' goes back to them and commits your new edits on top."
+    echo -e "    'syncalibur undo --revert' takes them back everywhere, with a new commit."
+  fi
+  echo -e "  ${C_AMBER}⏸ Auto-sync is paused.${C_RESET} 'syncalibur resume' turns it on again."
+}
+
+# Takes the last N commits back with a new commit, so the other machines get it too.
+undo_with_revert() {
+  local steps="$1" old target new count subject tip
+  if ! git diff --cached --quiet && [[ ! -f "${GIT_DIR}/syncalibur.undone" ]]; then
+    echo -e "${C_AMBER}▲ There are staged changes. Run 'syncalibur save' or unstage them first. Nothing was changed.${C_RESET}"
     return 1
+  fi
+
+  # After a plain undo, "take them back" means the commits that were undone
+  if [[ -f "${GIT_DIR}/syncalibur.undone" ]]; then
+    old="$(git rev-parse HEAD)"
+    tip="$(head -n 1 "${GIT_DIR}/syncalibur.undone")"
+    count="$(git rev-list --count --first-parent "${old}..${tip}" 2>/dev/null || echo 0)"
+    if ! git diff --cached --quiet "${tip}" 2>/dev/null; then
+      echo -e "${C_AMBER}▲ There are staged changes besides the undone commits. Run 'syncalibur redo' first, then 'syncalibur undo --revert N'. Nothing was changed.${C_RESET}"
+      return 1
+    fi
+    if reattach_undone; then
+      steps="${steps:-${count}}"
+      (( steps > 0 )) || steps=1
+    fi
+    if ! git diff --cached --quiet; then
+      echo -e "${C_AMBER}▲ There are staged changes. Run 'syncalibur save' or unstage them first.${C_RESET}"
+      return 1
+    fi
+  fi
+  steps="${steps:-1}"
+
+  old="$(git rev-parse -q --verify HEAD)" || return 1
+  if ! target="$(git rev-parse -q --verify "HEAD~${steps}^{commit}" 2>/dev/null)"; then
+    echo -e "${C_AMBER}▲ Cannot take back ${steps} commit(s): the history has no commit before that. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Undo (new commit)${C_RESET} [taking back ${steps} commit(s)]"
+  git log --first-parent --pretty=format:'  - %h %s' "${target}..${old}" | head -n 10
+  echo
+
+  if (( steps == 1 )); then
+    subject="Revert \"$(git log -1 --pretty=%s "${old}")\""
+  else
+    subject="Revert the last ${steps} commits"
+  fi
+  # Taking back the newest N commits gives exactly the files of HEAD~N. A fast-forward to that commit is all or
+  # nothing: git refuses if it would overwrite an uncommitted edit.
+  local out
+  if ! new="$(create_commit "${target}^{tree}" "${old}" "${subject}" \
+    "$(printf 'This takes back:\n%s' "$(git log --first-parent --pretty=format:'- %h %s' "${target}..${old}")")")"; then
+    echo -e "  ${C_RED}✕ Git could not write the new commit. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+  if ! out="$(git merge --ff-only "${new}" 2>&1)"; then
+    printf '%s\n' "${out}" | sed 's/^/    /'
+    echo -e "  ${C_RED}✕ Not taken back: you have uncommitted edits in the same files. Run 'syncalibur save' first.${C_RESET}"
+    return 1
+  fi
+  record_timeline_checkpoint 2>/dev/null || true
+  echo -e "  ${C_GREEN}✓ Taken back in commit $(git rev-parse --short HEAD): ${subject}${C_RESET}"
+
+  lift_undo_pause || true
+  if [[ -f "${PAUSE_FILE}" ]]; then
+    echo -e "  ${C_AMBER}⏸ Auto-sync is paused, so it is not pushed yet.${C_RESET} 'syncalibur save' pushes it now."
+  elif daemon_pid >/dev/null && [[ "$(resolve_current_repo_mode "${REPO_ROOT}")" == "autopilot" ]]; then
+    touch "${SYNC_TRIGGER_FILE}"
+    echo -e "  ${C_SLATE}The running daemon pushes it now.${C_RESET}"
+  else
+    echo -e "  ${C_AMBER}▲ Not pushed yet.${C_RESET} 'syncalibur save' pushes it."
   fi
 }
 
 cmd_redo() {
-  local target_repo=""
-  local list_mode=0
-  local steps=1
-
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --list|-l|list)
-        list_mode=1
-        ;;
-      [0-9]*)
-        steps="$1"
-        ;;
+  local list_mode=0 steps="" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --list | -l | list) list_mode=1 ;;
       *)
-        if [[ -d "$1" ]]; then
-          target_repo="$1"
+        if [[ "${arg}" =~ ^[0-9]{1,6}$ ]] && [[ -z "${steps}" ]] && (( 10#${arg} > 0 )); then
+          steps=$(( 10#${arg} ))
+        elif [[ "${arg}" =~ ^[0-9]+$ ]] || ! is_repo_arg "${arg}"; then
+          usage_error "'redo' takes a number (1 or more) or --list, not '${arg}'."
+          return 2
         fi
         ;;
     esac
-    shift
   done
+  steps="${steps:-1}"
+  cd "${REPO_ROOT}" || return 1
 
-  local current_repo
-  if [[ -n "${target_repo}" ]]; then
-    current_repo="$(cd "${target_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${target_repo}")"
-  else
-    current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  fi
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
+  # Newest undo first. Refs that HEAD already contains are done with.
+  local -a refs=()
+  local ref head
+  head="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+  while IFS= read -r ref; do
+    [[ -z "${ref}" ]] && continue
+    [[ -n "${head}" ]] && git merge-base --is-ancestor "${ref}" "${head}" 2>/dev/null && continue
+    refs+=("${ref}")
+  done < <(git for-each-ref --sort=-refname --format='%(refname)' 'refs/syncalibur/redo-*' 2>/dev/null)
 
   if (( list_mode )); then
-    echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Redo Stack (refs/syncalibur/redo-*):${C_RESET}"
+    echo -e "${C_CYAN}${C_BOLD}◈ Undone commits, newest undo first:${C_RESET}"
     local count=0
-    while IFS= read -r line; do
-      [[ -z "${line}" ]] && continue
-      count=$((count + 1))
-      local r_ref r_sha r_subj
-      r_ref="$(awk '{print $1}' <<< "${line}")"
-      r_sha="$(awk '{print $2}' <<< "${line}")"
-      r_subj="$(cut -d' ' -f3- <<< "${line}")"
-      echo -e "  [${count}] ${C_GREEN}${r_sha}${C_RESET} - ${r_subj} (${C_SLATE}${r_ref}${C_RESET})"
-    done < <(git for-each-ref --sort=-creatordate --format='%(refname) %(objectname:short) %(contents:subject)' 'refs/syncalibur/redo-*' 2>/dev/null)
-    if (( count == 0 )); then
-      echo -e "  ${C_SLATE}(Redo stack is empty)${C_RESET}"
+    for ref in ${refs[@]+"${refs[@]}"}; do
+      count=$(( count + 1 ))
+      printf '  [%s] %s\n' "${count}" "$(git log -1 --pretty=format:'%h - %s' "${ref}")"
+    done
+    (( count > 0 )) || echo -e "  ${C_SLATE}(nothing to redo)${C_RESET}"
+    return 0
+  fi
+
+  assert_git_operable "${REPO_ROOT}" || return 1
+  if (( ${#refs[@]} < steps )); then
+    echo -e "${C_AMBER}▲ Cannot redo: there are ${#refs[@]} undo(s) to bring back.${C_RESET} 'syncalibur redo --list' shows them."
+    return 1
+  fi
+  local target_ref="${refs[steps - 1]}" target_sha
+  target_sha="$(git rev-parse --short "${target_ref}")"
+  if ! git merge-base --is-ancestor "${head}" "${target_ref}" 2>/dev/null; then
+    echo -e "${C_AMBER}▲ Not redone: there are new commits since that undo, and going back would drop them.${C_RESET}"
+    echo -e "  The undone work is safe in commit ${target_sha}. To bring it in as well: git merge ${target_sha}"
+    return 1
+  fi
+
+  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Time Machine Redo${C_RESET} [$(git rev-parse --short HEAD) ➔ ${target_sha}]"
+  if ! git reset -q --soft "${target_ref}"; then
+    echo -e "${C_RED}✕ Redo failed. Nothing was changed.${C_RESET}"
+    return 1
+  fi
+  local i
+  for (( i = 0; i < steps; i++ )); do
+    git update-ref -d "${refs[i]}" 2>/dev/null || true
+  done
+  record_timeline_checkpoint 2>/dev/null || true
+  echo -e "  ${C_GREEN}✓ Back at ${target_sha}. Your files are unchanged.${C_RESET}"
+
+  local undone_file="${GIT_DIR}/syncalibur.undone" undone
+  undone="$(head -n 1 "${undone_file}" 2>/dev/null || true)"
+  if [[ -n "${undone}" ]]; then
+    if git merge-base --is-ancestor "${undone}" HEAD 2>/dev/null; then
+      rm -f "${undone_file}" "${GIT_DIR}/syncalibur.undone_at"
+    else
+      atomic_write_file "${GIT_DIR}/syncalibur.undone_at" "$(git rev-parse HEAD) $(get_branch)"
     fi
-    return 0
   fi
 
-  local target_ref
-  target_ref="$(git for-each-ref --sort=-creatordate --format='%(refname)' 'refs/syncalibur/redo-*' 2>/dev/null | sed -n "${steps}p")"
-
-  if [[ -z "${target_ref}" ]]; then
-    echo -e "${C_AMBER}▲ Cannot redo: No matching checkpoint found in redo stack (index: ${steps}).${C_RESET}"
-    echo -e "  Run '${C_CYAN}syncalibur redo --list${C_RESET}' to inspect available redo checkpoints."
-    return 1
+  if (( ${#refs[@]} > steps )) && git merge-base --is-ancestor HEAD "${refs[steps]}" 2>/dev/null; then
+    echo -e "  ${C_SLATE}There is an earlier undo as well; 'syncalibur redo' brings that back too.${C_RESET}"
+    if [[ -f "${PAUSE_FILE}" ]]; then
+      echo -e "  ${C_AMBER}⏸ Auto-sync stays paused.${C_RESET} 'syncalibur resume' turns it on."
+    fi
+  elif lift_undo_pause; then
+    echo -e "  ${C_GREEN}▶ Auto-sync is on again (it was paused by 'undo').${C_RESET}"
+  elif [[ -f "${PAUSE_FILE}" ]]; then
+    echo -e "  ${C_AMBER}⏸ Auto-sync is still paused, as you asked.${C_RESET} 'syncalibur resume' turns it on."
   fi
-
-  local target_sha current_sha
-  target_sha="$(git rev-parse --short "${target_ref}" 2>/dev/null)"
-  current_sha="$(git rev-parse --short HEAD 2>/dev/null)"
-
-  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Time Machine Redo${C_RESET} [Advancing ${current_sha} ➔ ${target_sha} via ${target_ref}]"
-
-  if git reset --soft "${target_ref}" 2>/dev/null; then
-    git update-ref -d "${target_ref}" 2>/dev/null || true
-    record_timeline_checkpoint "${current_repo}" 2>/dev/null || true
-
-    echo -e "  ${C_GREEN}✓ Re-applied commit ${target_sha}! (working tree preserved via soft reset)${C_RESET}"
-    local remaining_count
-    remaining_count="$(git for-each-ref --format='%(refname)' 'refs/syncalibur/redo-*' 2>/dev/null | wc -l)"
-    echo -e "  ${C_SLATE}Remaining redo checkpoints: ${remaining_count}${C_RESET}"
-    return 0
-  else
-    echo -e "${C_RED}✕ Soft reset to ${target_sha} failed.${C_RESET}"
-    return 1
-  fi
+  return 0
 }
 
 cmd_prompt() {
-  local target_repo=""
-  local args=()
-  while [[ $# -gt 0 ]]; do
-    if [[ -d "$1" && ! "$1" =~ ^-- ]]; then
-      target_repo="$1"
-    else
-      args+=("$1")
-    fi
-    shift
+  # Outside a repository a shell prompt has nothing to show
+  local arg
+  for arg in "$@"; do
+    [[ "${arg}" == --repo=* ]] && COMMAND_REPO="${arg#--repo=}"
   done
-
-  if [[ -z "${target_repo}" ]]; then
-    target_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  fi
-
+  [[ -n "${COMMAND_REPO}" ]] || return 0
   if ensure_go_engine 2>/dev/null; then
-    "${GO_ENGINE_BIN}" prompt "${target_repo}" "${args[@]}"
+    local -a args=()
+    for arg in "$@"; do
+      [[ "${arg}" == -* ]] && args+=("${arg}")
+    done
+    "${GO_ENGINE_BIN}" prompt "${REPO_ROOT}" ${args[@]+"${args[@]}"}
   else
     echo "[⚡]"
   fi
 }
 
 cmd_pull() {
-  local current_repo=""
-  local abort_flag=0
+  local arg
   for arg in "$@"; do
     case "${arg}" in
-      --abort | abort) abort_flag=1 ;;
-      *) [[ -d "${arg}" ]] && current_repo="${arg}" ;;
+      --abort | abort) cmd_abort; return $? ;;
+      *) is_repo_arg "${arg}" || { usage_error "'pull' does not know '${arg}'."; return 2; } ;;
     esac
   done
+  cd "${REPO_ROOT}" || return 1
 
-  if (( abort_flag )); then
-    cmd_abort "${current_repo}"
-    return $?
-  fi
+  # A conflict that is only about .syncalibur itself is merged automatically
+  auto_resolve_config_conflicts "${REPO_ROOT}" >/dev/null 2>&1 || true
+  assert_git_operable "${REPO_ROOT}" || return 1
 
-  [[ -n "${current_repo}" ]] || current_repo="${REPO_ROOT}"
-  [[ -d "${current_repo}" ]] || current_repo="${PWD}"
-  current_repo="$(cd "${current_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${current_repo}")"
-  cd "${current_repo}" || return 1
-
-  # Attempt auto-resolving config conflicts if already unmerged
-  auto_resolve_config_conflicts "${current_repo}" >/dev/null 2>&1 || true
-
-  assert_git_operable "${current_repo}" || return 1
-
-  local rem branch
-  rem="$(get_remote)"
-  branch="$(get_branch || echo main)"
-  echo -e "${C_CYAN}◈ Syncalibur Safe Pull${C_RESET} [$(basename "${current_repo}") @ ${branch}]"
-  if safe_bidirectional_sync "${rem}" "${branch}" 1; then
-    if [[ -f "${current_repo}/.gitmodules" ]]; then
-      git submodule update --init --recursive 2>/dev/null || true
-    fi
-    echo -e "  ${C_GREEN}✓ Local branch '${branch}' up to date with '${rem}/${branch}'.${C_RESET}"
-    return 0
-  else
-    if auto_resolve_config_conflicts "${current_repo}"; then
-      echo -e "  ${C_GREEN}✓ Automatically resolved configuration conflict in .syncalibur.${C_RESET}"
-      return 0
-    fi
-    echo -e "  ${C_RED}✕ Safe pull failed. Check conflicts or run 'syncalibur abort' to rollback.${C_RESET}"
+  local remote source branch before rc=0 upstream got=0
+  remote="$(get_remote)"
+  branch="$(get_branch)" || return 1
+  echo -e "${C_CYAN}◈ Syncalibur Safe Pull${C_RESET} [$(basename "${REPO_ROOT}") @ ${branch}]"
+  if [[ -z "${remote}" ]]; then
+    echo -e "  ${C_RED}✕ Nothing to pull from: this repository has no remote.${C_RESET} Add one: git remote add origin <url>"
     return 1
   fi
+  source="$(sync_remote)/${branch}"
+  before="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+  if [[ -z "${before}" ]]; then
+    echo -e "  ${C_RED}✕ This repository has no commits yet.${C_RESET} Get the first ones with: git pull ${source/\// }"
+    return 1
+  fi
+
+  # One-way mode is about the background sync; this was asked for
+  BIDIRECTIONAL_SYNC="true"
+  safe_bidirectional_sync "${remote}" "${branch}" 1 || rc=$?
+  if (( rc == 1 )) && auto_resolve_config_conflicts "${REPO_ROOT}"; then
+    rc=0
+  fi
+  case "${rc}" in
+    0) ;;
+    3)
+      echo -e "  ${C_RED}✕ Could not check for new commits: '${source%%/*}' is not reachable, or refused the login. Nothing was changed.${C_RESET}"
+      return 1
+      ;;
+    *)
+      echo -e "  ${C_RED}✕ Not pulled: the remote has new commits that could not be combined with yours.${C_RESET}"
+      echo -e "    ${C_CYAN}syncalibur resolve${C_RESET} shows the files and lets you choose. Your commits are safe."
+      return 1
+      ;;
+  esac
+
+  if ! upstream="$(upstream_ref)"; then
+    echo -e "  ${C_SLATE}• '${branch}' is not on the remote yet; nothing to pull.${C_RESET}"
+    return 0
+  fi
+  if ! git merge-base --is-ancestor "${upstream}" HEAD; then
+    echo -e "  ${C_RED}✕ Not pulled: '${source}' has commits that are not here yet. Details: ${LOG_FILE}${C_RESET}"
+    return 1
+  fi
+  got="$(git rev-list --count "${before}..${upstream}" 2>/dev/null || echo 0)"
+  if (( got == 0 )); then
+    echo -e "  ${C_GREEN}✓ Up to date with '${source}'.${C_RESET}"
+    return 0
+  fi
+  if [[ -f "${REPO_ROOT}/.gitmodules" ]] && ! git submodule update --init --recursive >/dev/null 2>&1; then
+    echo -e "  ${C_AMBER}▲ Pulled, but updating the submodules failed. Run: git submodule update --init --recursive${C_RESET}"
+    return 1
+  fi
+  echo -e "  ${C_GREEN}✓ Pulled ${got} commit(s) from '${source}'.${C_RESET}"
 }
 
 cmd_shield() {
-  local target_repo="" subcmd=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      on | enable | arm) subcmd="on"; shift ;;
-      off | disable | disarm) subcmd="off"; shift ;;
-      toggle) subcmd="toggle"; shift ;;
-      status) subcmd="status"; shift ;;
-      *)
-        if [[ -d "$1" ]]; then
-          target_repo="$1"
-        elif [[ -z "${subcmd}" ]]; then
-          subcmd="$1"
-        fi
-        shift
-        ;;
+  local action="" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      on | enable | arm) action="on" ;;
+      off | disable | disarm) action="off" ;;
+      toggle) action="toggle" ;;
+      status) action="status" ;;
+      *) is_repo_arg "${arg}" || { usage_error "'shield' does not know '${arg}' (on, off, toggle, status)."; return 2; } ;;
     esac
   done
 
-  if [[ -z "${target_repo}" ]]; then
-    target_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  else
-    target_repo="$(cd "${target_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${target_repo}")"
+  local name
+  name="$(basename "${REPO_ROOT}")"
+  if [[ "${action}" == "toggle" ]]; then
+    if [[ -f "${SHIELD_DISABLE_FILE}" ]]; then action="on"; else action="off"; fi
   fi
-
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || true)"
-  if [[ -z "${g_dir}" ]]; then
-    g_dir="$(git -C "${target_repo}" rev-parse --git-dir 2>/dev/null || echo "${target_repo}/.git")"
-    [[ "${g_dir}" != /* ]] && g_dir="${target_repo}/${g_dir}"
-  fi
-  local s_file="${g_dir}/syncalibur.noshield"
-
-  case "${subcmd}" in
+  case "${action}" in
     off)
-      touch "${s_file}"
-      echo -e "${C_AMBER}⚠  Syncalibur Shields DISABLED for $(basename "${target_repo}")${C_RESET}"
-      echo -e "   ${C_SLATE}Test mode active: Shannon entropy & syntax checks bypassed.${C_RESET}"
-      echo -e "   ${C_SLATE}You can now commit and push test credentials/passwords.${C_RESET}"
-      echo -e "   ${C_SLATE}Run 'syncalibur shield on' to restore full protection.${C_RESET}"
+      if ! : > "${SHIELD_DISABLE_FILE}"; then
+        echo -e "${C_RED}✕ Could not write ${SHIELD_DISABLE_FILE}${C_RESET}" >&2
+        return 1
+      fi
+      echo -e "${C_AMBER}⚠  Shields are OFF for ${name}${C_RESET}"
+      echo -e "   Files are committed and pushed without looking for passwords, keys or syntax errors."
+      echo -e "   ${C_SLATE}'syncalibur shield on' turns them on again. For a single commit, use 'syncalibur save --no-shield'.${C_RESET}"
       ;;
     on)
-      rm -f "${s_file}" 2>/dev/null || true
-      echo -e "${C_GREEN}⛨  Syncalibur Shields ARMED for $(basename "${target_repo}")${C_RESET}"
-      echo -e "   ${C_SLATE}Full protection active: Shannon entropy & AST syntax pre-flight enabled.${C_RESET}"
-      ;;
-    toggle)
-      if [[ -f "${s_file}" ]]; then
-        cmd_shield on "${target_repo}"
-      else
-        cmd_shield off "${target_repo}"
+      rm -f "${SHIELD_DISABLE_FILE}"
+      if are_shields_disabled "${REPO_ROOT}"; then
+        echo -e "${C_AMBER}⚠  Shields are still OFF for ${name}: a setting in ${CONFIG_FILE:-the environment} (SYNCALIBUR_SECRET_SHIELD, SYNCALIBUR_SHIELD or SYNCALIBUR_DISABLE_SHIELDS) turns them off.${C_RESET}"
+        return 1
       fi
-      ;;
-    status | "")
-      if are_shields_disabled "${target_repo}"; then
-        echo -e "${C_AMBER}⚠  Syncalibur Shields: DISABLED (Test Mode)${C_RESET} [$(basename "${target_repo}")]"
-        echo -e "   ${C_SLATE}Shannon entropy & syntax hold are bypassed (test credentials allowed).${C_RESET}"
-      else
-        echo -e "${C_GREEN}⛨  Syncalibur Shields: ARMED (Full Protection)${C_RESET} [$(basename "${target_repo}")]"
-        echo -e "   ${C_SLATE}Shannon entropy guard (H ≥ 4.4) & AST syntax pre-flight active.${C_RESET}"
-      fi
+      echo -e "${C_GREEN}⛨  Shields are ON for ${name}${C_RESET}"
+      echo -e "   ${C_SLATE}Files with passwords, keys or syntax errors are held back; the others keep syncing.${C_RESET}"
       ;;
     *)
-      echo "Usage: syncalibur shield [on|off|toggle|status] [repo]"
+      if are_shields_disabled "${REPO_ROOT}"; then
+        echo -e "${C_AMBER}⚠  Shields: OFF${C_RESET} [${name}] ${C_SLATE}(files are not checked for secrets or syntax errors)${C_RESET}"
+      else
+        echo -e "${C_GREEN}⛨  Shields: ON${C_RESET} [${name}] ${C_SLATE}(files with secrets or syntax errors are held back)${C_RESET}"
+      fi
       ;;
   esac
 }
 
-resolve_current_repo_mode() {
-  local target_repo="${1:-${REPO_ROOT}}"
-  local m=""
-
-  # 1. Check repo-local .syncalibur or syncalibur.env (per-repo explicit configuration)
-  local cfg
-  for cfg in "${target_repo}/.syncalibur" "${target_repo}/.syncalibur.env" "${target_repo}/syncalibur.env"; do
-    if [[ -f "${cfg}" ]]; then
-      local found_mode
-      found_mode="$(grep -iE '^(MODE|SYNCALIBUR_MODE)=' "${cfg}" 2>/dev/null | tail -n1 || true)"
-      if [[ "${found_mode}" =~ [=\"][[:space:]]*([a-zA-Z0-9_-]+) ]]; then
-        m="${BASH_REMATCH[1]}"
-        break
-      fi
+# The MODE value in a config file, as written; empty when there is none
+config_file_mode() {
+  local file="$1" line found=""
+  [[ -f "${file}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?(SYNCALIBUR_)?[Mm][Oo][Dd][Ee][[:space:]]*=[[:space:]]*[\"\']?([A-Za-z0-9_-]+) ]]; then
+      found="${BASH_REMATCH[3]}"
     fi
+  done < "${file}"
+  printf '%s' "${found}"
+}
+
+# Prints "<value>|<where it comes from>". First match wins: this machine's own setting (.git/config), the
+# repository's file, repos.list, the environment, the global config.
+find_repo_mode() {
+  local repo="$1" value cfg
+  value="$(git -C "${repo}" config --local --get syncalibur.mode 2>/dev/null || true)"
+  [[ -n "${value}" ]] && { printf '%s|%s\n' "${value}" "this machine only (.git/config)"; return 0; }
+  for cfg in .syncalibur .syncalibur.env syncalibur.env; do
+    value="$(config_file_mode "${repo}/${cfg}")"
+    [[ -n "${value}" ]] && { printf '%s|%s\n' "${value}" "${cfg} in the repository"; return 0; }
   done
-
-  # 2. Check repos.list (fleet entry with mode=...)
-  if [[ -z "${m}" && -f "${FLEET_LIST_FILE}" ]]; then
-    fleet_lookup "${target_repo}" && m="${FLEET_MODE}"
+  fleet_lookup "${repo}" && value="${FLEET_MODE}"
+  [[ -n "${value}" ]] && { printf '%s|%s\n' "${value}" "${FLEET_LIST_FILE}"; return 0; }
+  # Exported = really from the environment. Otherwise it is a copy of a config file from when this process started.
+  if [[ -n "${SYNCALIBUR_MODE:-}" && "$(declare -p SYNCALIBUR_MODE 2>/dev/null)" =~ ^declare\ -[a-z]*x ]]; then
+    printf '%s|%s\n' "${SYNCALIBUR_MODE}" "the environment (SYNCALIBUR_MODE)"
+    return 0
   fi
+  value="$(config_file_mode "${CONFIG_FILE:-/dev/null}")"
+  [[ -n "${value}" ]] && { printf '%s|%s\n' "${value}" "${CONFIG_FILE}"; return 0; }
+  printf 'autopilot|default\n'
+}
 
-  # 3. Check environment variable
-  if [[ -z "${m}" && -n "${SYNCALIBUR_MODE:-}" ]]; then
-    m="${SYNCALIBUR_MODE}"
-  fi
-
-  # 4. Check global config file
-  if [[ -z "${m}" && -f "${CONFIG_FILE}" ]]; then
-    local g_mode
-    g_mode="$(grep -iE '^(MODE|SYNCALIBUR_MODE)=' "${CONFIG_FILE}" 2>/dev/null | tail -n1 || true)"
-    if [[ "${g_mode}" =~ [=\"][[:space:]]*([a-zA-Z0-9_-]+) ]]; then
-      m="${BASH_REMATCH[1]}"
-    fi
-  fi
-
-  case "${m}" in
-    manual | idle | sentinel)
-      printf '%s\n' "manual"
-      ;;
-    *)
-      printf '%s\n' "autopilot"
-      ;;
+resolve_current_repo_mode() {
+  local found
+  found="$(find_repo_mode "${1:-${REPO_ROOT}}")"
+  case "${found%%|*}" in
+    [Mm][Aa][Nn][Uu][Aa][Ll] | idle | sentinel) printf '%s\n' "manual" ;;
+    *) printf '%s\n' "autopilot" ;;
   esac
 }
 
 cmd_mode() {
-  local target_mode=""
-  local is_global=0
-  local current_repo
-  current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-
+  local target="" where="repo" show=0 arg
   for arg in "$@"; do
-    if [[ "${arg}" == "--global" || "${arg}" == "-g" ]]; then
-      is_global=1
-    elif [[ -z "${target_mode}" && "${arg}" != -* ]]; then
-      target_mode="${arg}"
-    fi
+    case "${arg}" in
+      --global | -g) where="global" ;;
+      --local) where="local" ;;
+      status) show=1 ;;
+      autopilot) target="autopilot" ;;
+      manual | idle | sentinel) target="manual" ;;
+      *)
+        is_repo_path_arg "${arg}" && continue
+        usage_error "'${arg}' is not a mode. Use: syncalibur mode autopilot | manual | status"
+        return 2
+        ;;
+    esac
   done
+  cd "${REPO_ROOT}" || return 1
 
-  # Determine current active mode and provenance for this repository
-  local current_source="global syncalibur.env"
-  if [[ -f "${current_repo}/.syncalibur" ]] && grep -qiE '^(MODE|SYNCALIBUR_MODE)=' "${current_repo}/.syncalibur"; then
-    current_source="${current_repo}/.syncalibur"
-  elif [[ -f "${current_repo}/syncalibur.env" ]] && grep -qiE '^(MODE|SYNCALIBUR_MODE)=' "${current_repo}/syncalibur.env"; then
-    current_source="${current_repo}/syncalibur.env"
-  elif [[ -f "${FLEET_LIST_FILE}" ]] && grep -E "^[[:space:]]*${current_repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null | grep -qiE 'mode='; then
-    current_source="repos.list (fleet)"
-  fi
-
-  if [[ -z "${target_mode}" ]]; then
-    local eff_mode
-    eff_mode="$(resolve_current_repo_mode "${current_repo}")"
-    print_syncalibur_dashboard
-    echo -e "${C_GOLD}${C_BOLD}◈ Syncalibur Operating Architecture:${C_RESET}"
-    echo -e "  Current Operating Mode : ${C_CYAN}${C_BOLD}${eff_mode}${C_RESET} [source: ${current_source}]"
-    echo -e "  Debounce Settle Time   : ${BURST_COOLDOWN}s • zero-data-loss sentinel active"
+  local found value
+  if [[ -z "${target}" ]] || (( show )); then
+    found="$(find_repo_mode "${REPO_ROOT}")"
+    value="${found%%|*}"
+    echo -e "${C_CYAN}◈ Syncalibur Mode${C_RESET} [$(basename "${REPO_ROOT}")]"
+    echo -e "  Mode : ${C_BOLD}$(resolve_current_repo_mode "${REPO_ROOT}")${C_RESET} ${C_SLATE}(from: ${found#*|})${C_RESET}"
+    case "${value}" in
+      autopilot | manual | idle | sentinel) ;;
+      *) echo -e "  ${C_AMBER}▲ '${value}' is not a mode that exists, so autopilot is used.${C_RESET}" ;;
+    esac
     echo ""
-    echo -e "  ${C_CYAN}${C_BOLD}1. ⚡ autopilot${C_RESET} ${C_SLATE}(Continuous Stream & Workstation Flight Recorder) [Varsayılan]${C_RESET}"
-    echo -e "     • 5s sessizlikte AST commit atar, Shannon Secret Shield korur, doğrudan remote'lara pushlar."
-    echo -e "     • Time Machine: Her adımda yerel kurtarma halkası oluşturur ('syncalibur undo')."
-    echo -e "     • Asla arka planda habersiz PR açmaz; bildirim kirliliği ve korku yaratmaz."
+    echo "  autopilot  commits and pushes on its own, and pulls what other machines pushed"
+    echo "  manual     does nothing in the background; 'syncalibur save [msg]' commits and pushes"
     echo ""
-    echo -e "  ${C_GOLD}${C_BOLD}2. ⏸ manual${C_RESET} ${C_SLATE}(On-Demand Quicksave Only)${C_RESET}"
-    echo -e "     • Arka plan commit atmaz. Yalnızca 'syncalibur save [mesaj]' veya TUI'den [s] tetiklendiğinde senkronize eder."
-    echo ""
-    echo -e "  ${C_SLATE}Hızlı Komutlar:${C_RESET}"
-    echo -e "    Anlık Hızlı Kayıt     : ${C_GOLD}syncalibur save [mesaj]${C_RESET}"
-    echo -e "    Time Machine Geri Al  : ${C_GOLD}syncalibur undo [adım]${C_RESET}"
-    echo -e "    Modu Değiştir         : ${C_GOLD}syncalibur mode <autopilot | manual>${C_RESET}"
+    echo -e "  Change it : ${C_GOLD}syncalibur mode autopilot | manual${C_RESET}   for this repository, on all your machines"
+    echo -e "              ${C_GOLD}  ... --local${C_RESET}                     on this machine only"
+    echo -e "              ${C_GOLD}  ... --global${C_RESET}                    the default for repositories without their own setting"
     return 0
   fi
 
-  case "${target_mode}" in
-    manual | idle | sentinel) target_mode="manual" ;;
-    *) target_mode="autopilot" ;;
+  case "${where}" in
+    global)
+      if [[ -z "${CONFIG_FILE}" || ! -f "${CONFIG_FILE}" || "$(basename "${CONFIG_FILE}")" == "syncalibur.env.example" ]]; then
+        echo -e "${C_RED}✕ There is no global config file yet. Run 'syncalibur install' first.${C_RESET}" >&2
+        return 1
+      fi
+      write_config_mode "${CONFIG_FILE}" "SYNCALIBUR_MODE" "${target}" || return 1
+      echo -e "${C_GREEN}✓ Default mode is now '${target}' (${CONFIG_FILE}).${C_RESET}"
+      ;;
+    local)
+      git config --local syncalibur.mode "${target}" || return 1
+      echo -e "${C_GREEN}✓ Mode is now '${target}' for $(basename "${REPO_ROOT}"), on this machine only.${C_RESET}"
+      ;;
+    *)
+      write_config_mode "${REPO_ROOT}/.syncalibur" "MODE" "${target}" || return 1
+      echo -e "${C_GREEN}✓ Mode is now '${target}' for $(basename "${REPO_ROOT}") (.syncalibur).${C_RESET}"
+      if git config --local --get syncalibur.mode >/dev/null 2>&1; then
+        git config --local --unset-all syncalibur.mode
+        echo -e "  ${C_SLATE}This machine's own setting (--local) was removed, so that the new one counts.${C_RESET}"
+      fi
+      if ! git check-ignore -q .syncalibur 2>/dev/null; then
+        echo -e "  ${C_AMBER}▲ .syncalibur is synced like any other file, so this changes your other machines too.${C_RESET}"
+        echo -e "    ${C_SLATE}Only here? 'syncalibur mode ${target} --local', and undo the change to .syncalibur.${C_RESET}"
+      fi
+      ;;
   esac
+  found="$(find_repo_mode "${REPO_ROOT}")"
+  if [[ "$(resolve_current_repo_mode "${REPO_ROOT}")" != "${target}" ]]; then
+    echo -e "  ${C_AMBER}▲ $(basename "${REPO_ROOT}") stays in '${found%%|*}': that comes from ${found#*|}.${C_RESET}"
+  elif daemon_pid >/dev/null; then
+    echo -e "  ${C_SLATE}The running daemon picks it up within a few seconds.${C_RESET}"
+  fi
+}
 
-  if (( is_global )); then
-    local cfg_file="${CONFIG_FILE:-${SCRIPT_DIR}/syncalibur.env}"
-    if [[ -f "${cfg_file}" ]]; then
-      if grep -q "^SYNCALIBUR_MODE=" "${cfg_file}"; then
-        safe_sed_i "s/^SYNCALIBUR_MODE=.*/SYNCALIBUR_MODE=\"${target_mode}\"/" "${cfg_file}"
-      else
-        echo "SYNCALIBUR_MODE=\"${target_mode}\"" >> "${cfg_file}"
+# Sets the mode in a config file: replaces the line that is there, or adds one
+write_config_mode() {
+  local file="$1" key="$2" value="$3" line content="" written=0
+  if [[ -f "${file}" ]]; then
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?(SYNCALIBUR_)?[Mm][Oo][Dd][Ee][[:space:]]*= ]]; then
+        (( written )) && continue
+        line="${key}=\"${value}\""
+        written=1
       fi
-      echo -e "${C_GREEN}✓ Syncalibur global varsayılan modu '${target_mode}' olarak ayarlandı (${cfg_file}).${C_RESET}"
-    fi
+      content+="${line}"$'\n'
+    done < "${file}"
   else
-    local repo_cfg="${current_repo}/.syncalibur"
-    if [[ -f "${repo_cfg}" ]]; then
-      if grep -qiE '^(MODE|SYNCALIBUR_MODE)=' "${repo_cfg}"; then
-        safe_sed_i "s/^(MODE|SYNCALIBUR_MODE)=.*/MODE=\"${target_mode}\"/" "${repo_cfg}"
-      else
-        echo "MODE=\"${target_mode}\"" >> "${repo_cfg}"
+    content="# Syncalibur per-repository configuration"$'\n'
+  fi
+  (( written )) || content+="${key}=\"${value}\""$'\n'
+  # Written in place: the file may be a symlink, and its permissions matter (it can hold tokens)
+  if ! printf '%s' "${content}" > "${file}"; then
+    echo -e "${C_RED}✕ Could not write ${file}${C_RESET}" >&2
+    return 1
+  fi
+}
+
+# Prints a hook file without Syncalibur's own part. Prints nothing if nothing else is in there.
+hook_without_ours() {
+  awk '
+    /^# --- BEGIN SYNCALIBUR / { ours = 1 }
+    ! ours { text = text $0 "\n"; if ($0 !~ /^#!/ && $0 !~ /^[[:space:]]*$/) other = 1 }
+    /^# --- END SYNCALIBUR / { ours = 0 }
+    END { if (other) printf "%s", text }
+  ' "$1"
+}
+
+hook_is_ours() { grep -qs '^# --- BEGIN SYNCALIBUR ' "$1"; }
+
+print_hook() {
+  local name="$1" known_path="$2"
+  cat << 'HOOK_EOF'
+#!/usr/bin/env bash
+HOOK_EOF
+  printf '# --- BEGIN SYNCALIBUR %s HOOK ---\n' "$(printf '%s' "${name}" | tr '[:lower:]' '[:upper:]')"
+  cat << 'HOOK_EOF'
+# Written by 'syncalibur hook install'; 'syncalibur hook uninstall' removes it and restores the previous hook.
+previous="$0.pre-syncalibur"
+if [ -x "${previous}" ]; then
+  "${previous}" "$@" || exit $?
+fi
+HOOK_EOF
+  printf 'syncalibur=%q\n' "${known_path}"
+  cat << 'HOOK_EOF'
+[ -x "${syncalibur}" ] || syncalibur="$(command -v syncalibur 2>/dev/null)"
+[ -x "${syncalibur}" ] || syncalibur="${HOME}/.local/bin/syncalibur"
+HOOK_EOF
+  if [[ "${name}" == "pre-commit" ]]; then
+    cat << 'HOOK_EOF'
+if [ -x "${syncalibur}" ]; then
+  "${syncalibur}" check --staged >&2
+  result=$?
+else
+  result=127
+fi
+case "${result}" in
+  0 | 4) ;;
+  126 | 127) echo "▲ Syncalibur was not found: this commit was NOT checked for secrets." >&2 ;;
+  2 | 3)
+    echo "✕ Commit stopped by Syncalibur: fix the files above, or skip the check with 'git commit --no-verify'." >&2
+    exit 1
+    ;;
+  *)
+    echo "✕ Commit stopped: Syncalibur could not check the files (see above). Skip the check with 'git commit --no-verify'." >&2
+    exit 1
+    ;;
+esac
+HOOK_EOF
+  else
+    cat << 'HOOK_EOF'
+# Only for a commit without a message of its own (-m, a merge, a template...)
+if [ -z "$2" ] && [ -x "${syncalibur}" ]; then
+  if suggestion="$("${syncalibur}" commit-msg 2>/dev/null)" && [ -n "${suggestion}" ]; then
+    template="$(cat "$1")"
+    printf '%s\n%s\n' "${suggestion}" "${template}" > "$1"
+  fi
+fi
+HOOK_EOF
+  fi
+  printf '# --- END SYNCALIBUR %s HOOK ---\n' "$(printf '%s' "${name}" | tr '[:lower:]' '[:upper:]')"
+}
+
+# Puts our hook in place. A hook that is there already is kept as <hook>.pre-syncalibur and still runs first.
+install_hook() {
+  local file="$1" known_path="$2" previous="$1.pre-syncalibur" tmp others
+  if [[ -e "${file}" || -L "${file}" ]]; then
+    if ! hook_is_ours "${file}"; then
+      if [[ -e "${previous}" || -L "${previous}" ]]; then
+        echo -e "  ${C_RED}✕ $(basename "${file}"): there is a hook of yours and an older one kept as $(basename "${previous}"). Combine them into one, then try again.${C_RESET}" >&2
+        return 1
       fi
+      mv "${file}" "${previous}" || return 1
+      echo -e "  ${C_SLATE}Your own $(basename "${file}") hook is kept as $(basename "${previous}") and runs first.${C_RESET}"
     else
-      cat > "${repo_cfg}" << EOF
-# Syncalibur per-repository configuration
-MODE="${target_mode}"
-EOF
-    fi
-    echo -e "${C_GREEN}✓ '${current_repo}' için Syncalibur modu '${target_mode}' olarak ayarlandı (.syncalibur).${C_RESET}"
-    if [[ -f "${FLEET_LIST_FILE}" ]] && grep -qE "^[[:space:]]*${current_repo}([[:space:]]|$)" "${FLEET_LIST_FILE}"; then
-      safe_sed_i "s|^[[:space:]]*(${current_repo})([[:space:]].*)?$|\1 [mode=${target_mode}]|" "${FLEET_LIST_FILE}"
+      # Older versions wrote only the marked part; anything else in the file is the user's
+      others="$(hook_without_ours "${file}")"
+      if [[ -n "${others}" && ! -e "${previous}" ]]; then
+        printf '%s\n' "${others}" > "${previous}" && chmod +x "${previous}" || return 1
+      fi
     fi
   fi
+  tmp="$(mktemp "${file}.XXXXXX")" || return 1
+  # mv, not a write into the file: it may be a symlink to a script of the user's
+  if print_hook "$(basename "${file}")" "${known_path}" > "${tmp}" && chmod 755 "${tmp}" && mv -f "${tmp}" "${file}"; then
+    return 0
+  fi
+  rm -f "${tmp}"
+  return 1
+}
 
-  if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null)" 2>/dev/null; then
-    echo -e "  ${C_CYAN}↻ Arka plan servisi yeni modla yeniden başlatılıyor...${C_RESET}"
-    cmd_restart
+uninstall_hook() {
+  local file="$1" previous="$1.pre-syncalibur" others
+  if [[ ! -e "${file}" && ! -L "${file}" ]]; then
+    echo -e "  ${C_SLATE}○ $(basename "${file}"): not installed${C_RESET}"
+  elif ! hook_is_ours "${file}"; then
+    echo -e "  ${C_AMBER}▲ $(basename "${file}"): not Syncalibur's, left alone${C_RESET}"
+    return 0
+  else
+    others="$(hook_without_ours "${file}")"
+    rm -f "${file}" || return 1
+    if [[ -n "${others}" && ! -e "${previous}" ]]; then
+      printf '%s\n' "${others}" > "${file}" && chmod +x "${file}" || return 1
+    fi
+    echo -e "  ${C_GREEN}✓ $(basename "${file}"): removed${C_RESET}"
+  fi
+  if [[ -e "${previous}" || -L "${previous}" ]] && [[ ! -e "${file}" ]]; then
+    mv "${previous}" "${file}" || return 1
+    echo -e "  ${C_GREEN}✓ $(basename "${file}"): your own hook is back${C_RESET}"
   fi
 }
 
 cmd_hook() {
-  local action="${1:-status}"
-  local current_repo
-  current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  local hooks_dir
-  hooks_dir="$(git -C "${current_repo}" rev-parse --git-path hooks 2>/dev/null || echo "${current_repo}/.git/hooks")"
-  [[ "${hooks_dir}" != /* ]] && hooks_dir="${current_repo}/${hooks_dir}"
+  local action="status" force=0 arg
+  for arg in "$@"; do
+    case "${arg}" in
+      install | uninstall | status) action="${arg}" ;;
+      --force) force=1 ;;
+      *) is_repo_path_arg "${arg}" || { usage_error "'hook' does not know '${arg}' (install, uninstall, status)."; return 2; } ;;
+    esac
+  done
+  cd "${REPO_ROOT}" || return 1
 
-  if ! git -C "${current_repo}" rev-parse --git-dir >/dev/null 2>&1; then
-    echo -e "${C_RED}✕ Not a Git repository.${C_RESET}"
+  local hooks_dir common inside=0 name rc=0
+  hooks_dir="$(git rev-parse --git-path hooks)" || return 1
+  [[ "${hooks_dir}" == /* ]] || hooks_dir="${REPO_ROOT}/${hooks_dir}"
+  hooks_dir="$(resolve_path "${hooks_dir}")"
+  common="$(resolve_path "${GIT_COMMON_DIR}")"
+  case "${hooks_dir}/" in
+    "${common}"/*) inside=2 ;;
+    "${REPO_ROOT}"/*) inside=1 ;;
+  esac
+  if [[ "${action}" != "status" ]] && (( ! inside && ! force )); then
+    echo -e "${C_RED}✕ Git takes this repository's hooks from ${hooks_dir:-another folder} (core.hooksPath), which other repositories may use too.${C_RESET}" >&2
+    echo "  Nothing was changed. To do it anyway: syncalibur hook ${action} --force" >&2
     return 1
   fi
 
-  local pre_commit_hook="${hooks_dir}/pre-commit"
-  local prep_msg_hook="${hooks_dir}/prepare-commit-msg"
-
   case "${action}" in
     install)
-      mkdir -p "${hooks_dir}"
-      # 1. Install pre-commit hook (Secret Shield & Syntax Hold)
-      cat > "${pre_commit_hook}" << 'HOOK_EOF'
-#!/usr/bin/env bash
-# --- BEGIN SYNCALIBUR PRE-COMMIT HOOK ---
-# Universal pre-commit protection: Secret Shield & Syntax Hold
-if command -v syncalibur >/dev/null 2>&1; then
-  if ! syncalibur check "$(git rev-parse --show-toplevel)" 2>&1; then
-    echo -e "${C_RED}✕ [SYNCALIBUR HOOK] Commit rejected: fix syntax errors or remove secrets.${C_RESET}" >&2
-    exit 1
-  fi
-fi
-# --- END SYNCALIBUR PRE-COMMIT HOOK ---
-HOOK_EOF
-      chmod +x "${pre_commit_hook}"
-
-      # 2. Install prepare-commit-msg hook (Auto Conventional Commit default)
-      cat > "${prep_msg_hook}" << 'HOOK_EOF'
-#!/usr/bin/env bash
-# --- BEGIN SYNCALIBUR PREPARE-COMMIT-MSG HOOK ---
-COMMIT_MSG_FILE="$1"
-COMMIT_SOURCE="$2"
-if [[ -z "${COMMIT_SOURCE}" ]] && command -v syncalibur >/dev/null 2>&1; then
-  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-  SUGG="$(syncalibur commit-msg "${REPO_ROOT}" 2>/dev/null || true)"
-  if [[ -n "${SUGG}" ]]; then
-    printf '%s\n\n# Syncalibur AST Conventional Commit Suggestion\n' "${SUGG}" > "${COMMIT_MSG_FILE}"
-  fi
-fi
-# --- END SYNCALIBUR PREPARE-COMMIT-MSG HOOK ---
-HOOK_EOF
-
-      chmod +x "${prep_msg_hook}"
-
-      echo -e "${C_GREEN}✓ Installed Syncalibur Git hooks in $(basename "${current_repo}")/.git/hooks:${C_RESET}"
-      echo -e "  • ${C_CYAN}pre-commit${C_RESET}         (Secret Shield & Syntax Hold gate)"
-      echo -e "  • ${C_CYAN}prepare-commit-msg${C_RESET} (AST Conventional Commit suggestions)"
+      mkdir -p "${hooks_dir}" || return 1
+      # A hooks folder that is part of the repository gets shared: keep this machine's paths out of it
+      local known_path="${SCRIPT_PATH}"
+      (( inside == 1 )) && known_path=""
+      for name in pre-commit prepare-commit-msg; do
+        install_hook "${hooks_dir}/${name}" "${known_path}" || rc=1
+      done
+      if (( rc != 0 )); then
+        echo -e "${C_RED}✕ The hooks are not (all) installed.${C_RESET}" >&2
+        return 1
+      fi
+      echo -e "${C_GREEN}✓ Git hooks installed in ${hooks_dir}${C_RESET}"
+      echo -e "  • ${C_CYAN}pre-commit${C_RESET}          stops a commit with secrets, syntax errors or conflict markers"
+      echo -e "  • ${C_CYAN}prepare-commit-msg${C_RESET}  suggests a commit message"
       ;;
-
     uninstall)
-      rm -f "${pre_commit_hook}" "${prep_msg_hook}"
-      echo -e "${C_GREEN}✓ Uninstalled Syncalibur Git hooks from $(basename "${current_repo}")/.git/hooks.${C_RESET}"
+      echo -e "${C_CYAN}◈ Removing Syncalibur's Git hooks${C_RESET} [${hooks_dir}]"
+      for name in pre-commit prepare-commit-msg; do
+        uninstall_hook "${hooks_dir}/${name}" || rc=1
+      done
+      return "${rc}"
       ;;
-
-    status|*)
-      echo -e "${C_CYAN}◈ Syncalibur Git Hook Status${C_RESET} [$(basename "${current_repo}")]"
-      if [[ -x "${pre_commit_hook}" ]]; then
-        echo -e "  ${C_GREEN}✓ pre-commit${C_RESET}         : Active (${pre_commit_hook})"
-      else
-        echo -e "  ${C_SLATE}○ pre-commit${C_RESET}         : Not installed"
-      fi
-      if [[ -x "${prep_msg_hook}" ]]; then
-        echo -e "  ${C_GREEN}✓ prepare-commit-msg${C_RESET} : Active (${prep_msg_hook})"
-      else
-        echo -e "  ${C_SLATE}○ prepare-commit-msg${C_RESET} : Not installed"
-      fi
-      echo -e "  ${C_SLATE}Run 'syncalibur hook install' to activate universal protection.${C_RESET}"
+    *)
+      echo -e "${C_CYAN}◈ Syncalibur Git Hook Status${C_RESET} [${hooks_dir}]"
+      for name in pre-commit prepare-commit-msg; do
+        if hook_is_ours "${hooks_dir}/${name}" && [[ -x "${hooks_dir}/${name}" ]]; then
+          echo -e "  ${C_GREEN}✓ ${name}${C_RESET}: active"
+          grep -qs 'pre-syncalibur' "${hooks_dir}/${name}" \
+            || echo -e "    ${C_AMBER}▲ From an old version that lets secrets through. Run 'syncalibur hook install' again.${C_RESET}"
+        elif [[ -e "${hooks_dir}/${name}" ]]; then
+          echo -e "  ${C_SLATE}○ ${name}: a hook that is not Syncalibur's${C_RESET}"
+        else
+          echo -e "  ${C_SLATE}○ ${name}: not installed${C_RESET}"
+        fi
+      done
+      echo -e "  ${C_SLATE}'syncalibur hook install' protects every 'git commit' in this repository.${C_RESET}"
       ;;
   esac
 }
 
+# A suggested message for what is staged; used by the prepare-commit-msg hook
+cmd_commit_msg() {
+  local arg
+  for arg in "$@"; do
+    is_repo_arg "${arg}" || { usage_error "'commit-msg' takes no options."; return 2; }
+  done
+  ensure_go_engine || { echo "✕ 'commit-msg' needs the Syncalibur engine." >&2; return 1; }
+  "${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}"
+}
+
+# For commands that take nothing but a repository
+only_repo_args() {
+  local cmd="$1" arg
+  shift
+  for arg in "$@"; do
+    is_repo_arg "${arg}" || { usage_error "'${cmd}' does not know '${arg}'."; return 2; }
+  done
+}
+
 cmd_pause() {
-  local target_repo=""
-  if [[ -n "${1:-}" && -d "${1:-}" ]]; then
-    target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
-  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    target_repo="${cur_repo}"
-  else
-    target_repo="${REPO_ROOT}"
+  only_repo_args pause "$@" || return $?
+  # Replaces the mark 'undo' leaves, so that redo or save do not end a pause the user asked for
+  if ! printf 'user\n' > "${PAUSE_FILE}"; then
+    echo -e "${C_RED}✕ Could not write ${PAUSE_FILE}${C_RESET}" >&2
+    return 1
   fi
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || echo "${target_repo}/.git")"
-  local p_file="${g_dir}/syncalibur.pause"
-  touch "${p_file}"
-  echo -e "${C_AMBER}▲  Syncalibur paused for $(basename "${target_repo}"). Run 'syncalibur resume' to continue.${C_RESET}"
+  echo -e "${C_AMBER}▲  Syncalibur paused for $(basename "${REPO_ROOT}"). Run 'syncalibur resume' to continue.${C_RESET}"
 }
 
 cmd_resume() {
-  local target_repo=""
-  if [[ -n "${1:-}" && -d "${1:-}" ]]; then
-    target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
-  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    target_repo="${cur_repo}"
-  else
-    target_repo="${REPO_ROOT}"
+  only_repo_args resume "$@" || return $?
+  cd "${REPO_ROOT}" || return 1
+  # Before the pause ends, so the daemon starts from the right commit
+  reattach_undone || true
+  if ! rm -f "${PAUSE_FILE}"; then
+    echo -e "${C_RED}✕ Could not remove ${PAUSE_FILE}${C_RESET}" >&2
+    return 1
   fi
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || echo "${target_repo}/.git")"
-  local p_file="${g_dir}/syncalibur.pause"
-  rm -f "${p_file}" 2>/dev/null || true
-  echo -e "${C_GREEN}▶  Syncalibur resumed for $(basename "${target_repo}").${C_RESET}"
+  echo -e "${C_GREEN}▶  Syncalibur resumed for $(basename "${REPO_ROOT}").${C_RESET}"
+  if ! daemon_pid >/dev/null; then
+    echo -e "   ${C_AMBER}▲ No daemon is running here, so nothing syncs on its own. 'syncalibur save' syncs once, 'syncalibur start' starts it.${C_RESET}"
+  fi
 }
 
 cmd_sync() {
-  local target_repo=""
-  if [[ -n "${1:-}" && -d "${1:-}" ]]; then
-    target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
-  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    target_repo="${cur_repo}"
-  else
-    target_repo="${REPO_ROOT}"
+  only_repo_args sync "$@" || return $?
+  local name
+  name="$(basename "${REPO_ROOT}")"
+  if ! daemon_pid >/dev/null; then
+    echo -e "${C_RED}✕ Nothing was synced: no daemon is running for ${name}.${C_RESET}" >&2
+    echo "  'syncalibur save' commits and pushes right now, 'syncalibur start' starts the daemon." >&2
+    return 1
   fi
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || echo "${target_repo}/.git")"
-  local s_file="${g_dir}/syncalibur.sync"
-  touch "${s_file}"
-  echo -e "${C_CYAN}✦  Triggered immediate sync cycle for $(basename "${target_repo}").${C_RESET}"
+  if [[ -f "${PAUSE_FILE}" ]]; then
+    echo -e "${C_RED}✕ Nothing was synced: auto-sync is paused for ${name}.${C_RESET} 'syncalibur resume' turns it on." >&2
+    return 1
+  fi
+  if ! touch "${SYNC_TRIGGER_FILE}"; then
+    echo -e "${C_RED}✕ Could not write ${SYNC_TRIGGER_FILE}${C_RESET}" >&2
+    return 1
+  fi
+  echo -e "${C_CYAN}✦  Asked the daemon to sync ${name} now.${C_RESET}"
+}
+
+# The git operation that is in progress here; empty when there is none. Rebase comes first: it leaves
+# CHERRY_PICK_HEAD or MERGE_HEAD behind as well.
+operation_in_progress() {
+  if [[ -f "${GIT_DIR}/rebase-apply/applying" ]]; then echo "am"
+  elif [[ -d "${GIT_DIR}/rebase-merge" || -d "${GIT_DIR}/rebase-apply" ]]; then echo "rebase"
+  elif [[ -f "${GIT_DIR}/MERGE_HEAD" ]]; then echo "merge"
+  elif [[ -f "${GIT_DIR}/CHERRY_PICK_HEAD" ]]; then echo "cherry-pick"
+  elif [[ -f "${GIT_DIR}/REVERT_HEAD" ]]; then echo "revert"
+  elif [[ -d "${GIT_DIR}/sequencer" ]]; then
+    if grep -qs '^revert' "${GIT_DIR}/sequencer/todo"; then echo "revert"; else echo "cherry-pick"; fi
+  elif [[ -f "${GIT_DIR}/BISECT_LOG" ]]; then echo "bisect"
+  fi
+}
+
+clear_conflict_state() {
+  clear_sync_failure
+  rm -f "${PUSH_STATE_FILE}"
 }
 
 cmd_abort() {
-  local target_repo=""
-  if [[ -n "${1:-}" && -d "${1:-}" ]]; then
-    target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
-  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    target_repo="${cur_repo}"
-  else
-    target_repo="${REPO_ROOT}"
+  only_repo_args abort "$@" || return $?
+  cd "${REPO_ROOT}" || return 1
+  local op out name upstream
+  name="$(basename "${REPO_ROOT}")"
+  op="$(operation_in_progress)"
+  case "${op}" in
+    "")
+      if upstream="$(upstream_ref)" && ! git merge-base --is-ancestor "${upstream}" HEAD 2>/dev/null \
+        && ! git merge-base --is-ancestor HEAD "${upstream}" 2>/dev/null; then
+        echo -e "${C_CYAN}ℹ Nothing to abort in ${name}: a sync stops before it changes your files.${C_RESET}"
+        echo "  Your branch and the remote both have new commits. 'syncalibur resolve' shows what is in the way."
+      else
+        echo -e "${C_CYAN}ℹ Nothing to abort: no merge or rebase is in progress in ${name}.${C_RESET}"
+      fi
+      return 0
+      ;;
+    bisect)
+      echo -e "${C_AMBER}▲ A 'git bisect' is running in ${name}; Syncalibur waits until it is over.${C_RESET}"
+      echo "  End it with: git bisect reset"
+      return 1
+      ;;
+  esac
+  if ! out="$(git "${op}" --abort 2>&1)" || [[ "$(operation_in_progress)" == "${op}" ]]; then
+    printf '%s\n' "${out}" >&2
+    echo -e "${C_RED}✕ Git could not abort the ${op} (see above). It is still in progress.${C_RESET}" >&2
+    return 1
   fi
+  clear_conflict_state
+  echo -e "${C_GREEN}✓ The ${op} in ${name} was aborted; your files are as they were before it.${C_RESET}"
+}
 
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || echo "${target_repo}/.git")"
+# Unmerged paths, NUL-terminated, each once
+unmerged_paths() {
+  local entry path last=""
+  while IFS= read -r -d '' entry; do
+    path="${entry#*$'\t'}"
+    [[ "${path}" == "${last}" ]] && continue
+    last="${path}"
+    printf '%s\0' "${path}"
+  done < <(git ls-files --full-name -u -z)
+}
 
-  local aborted=0
-  if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-    git -C "${target_repo}" merge --abort >/dev/null 2>&1 && aborted=1
-  elif [[ -d "${g_dir}/rebase-merge" || -d "${g_dir}/rebase-apply" ]]; then
-    git -C "${target_repo}" rebase --abort >/dev/null 2>&1 && aborted=1
-  elif [[ -f "${g_dir}/CHERRY_PICK_HEAD" ]]; then
-    git -C "${target_repo}" cherry-pick --abort >/dev/null 2>&1 && aborted=1
-  elif [[ -f "${g_dir}/REVERT_HEAD" ]]; then
-    git -C "${target_repo}" revert --abort >/dev/null 2>&1 && aborted=1
-  fi
+has_unmerged() { [[ -n "$(git ls-files -u | head -n 1)" ]]; }
 
-  rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-
-  if (( aborted )); then
-    echo -e "${C_GREEN}✓ Cleanly aborted active git conflict/merge in $(basename "${target_repo}"). Working tree restored.${C_RESET}"
+# In a rebase git replays your commits onto the remote's, so there "ours" is the remote's side
+stage_of_side() {
+  local op="$1" side="$2"
+  if [[ "${op}" == "rebase" ]]; then
+    if [[ "${side}" == "ours" ]]; then echo 3; else echo 2; fi
   else
-    echo -e "${C_CYAN}ℹ No active merge or rebase in $(basename "${target_repo}"). Conflict locks cleared.${C_RESET}"
+    if [[ "${side}" == "ours" ]]; then echo 2; else echo 3; fi
   fi
 }
 
-cmd_resolve() {
-  local target_repo=""
-  local strategy="auto"
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --ours | ours) strategy="ours"; shift ;;
-      --theirs | theirs) strategy="theirs"; shift ;;
-      --abort | abort) cmd_abort "$@"; return $? ;;
-      *)
-        if [[ -d "$1" ]]; then
-          target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
+# take_side <stage>: every unmerged path gets that stage's version, or goes away if that side has none. Works on the
+# index entries, because 'git checkout --ours' fails for all files at once when one of them has no such side.
+take_side() {
+  local stage="$1" entry meta path mode sha entry_stage
+  local -a paths=()
+  local -a entries=()
+  while IFS= read -r -d '' path; do paths+=("${path}"); done < <(unmerged_paths)
+  while IFS= read -r -d '' entry; do entries+=("${entry}"); done < <(git ls-files --full-name -u -z)
+
+  for path in ${paths[@]+"${paths[@]}"}; do
+    mode=""
+    for entry in "${entries[@]}"; do
+      [[ "${entry#*$'\t'}" == "${path}" ]] || continue
+      meta="${entry%%$'\t'*}"
+      read -r meta sha entry_stage <<< "${meta}"
+      [[ "${entry_stage}" == "${stage}" ]] || continue
+      mode="${meta}"
+      break
+    done
+    if [[ -z "${mode}" ]]; then
+      git --literal-pathspecs rm -q -f --cached -- "${path}" >/dev/null || return 1
+      # Submodule folders stay: they can hold work that is nowhere else
+      if [[ -L "${path}" || ! -d "${path}" ]]; then rm -f -- "${path}" || return 1; fi
+      printf '    %s• %s (deleted)%s\n' "${C_SLATE}" "${path}" "${C_RESET}"
+      continue
+    fi
+    printf '%s %s 0\t%s\0' "${mode}" "${sha}" "${path}" | git update-index -z --index-info || return 1
+    if [[ "${mode}" != "160000" ]]; then
+      printf '%s\0' "${path}" | git checkout-index -q -f -z --stdin || return 1
+      git --literal-pathspecs update-index -q --refresh -- "${path}" >/dev/null 2>&1 || true
+    fi
+    printf '    %s• %s%s\n' "${C_SLATE}" "${path}" "${C_RESET}"
+  done
+  ! has_unmerged
+}
+
+# Staged files that still have conflict markers (all of them, so a line of ======= in a text is fine)
+files_with_markers() {
+  local path
+  while IFS= read -r -d '' path; do
+    git show ":${path}" 2>/dev/null \
+      | awk '/^<<<<<<< /{a=1} a && /^=======$/{b=1} b && /^>>>>>>> /{found=1; exit} END{exit !found}' && printf '%s\n' "${path}"
+  done < <(git diff --cached --name-only -z --no-renames --diff-filter=d)
+}
+
+side_name() { if [[ "$1" == "ours" ]]; then echo "your version"; else echo "the remote's version"; fi; }
+
+# Lists the unmerged files with what happened on each side
+print_unmerged() {
+  local op="$1" path stages mine theirs what
+  mine="$(stage_of_side "${op}" ours)"
+  theirs="$(stage_of_side "${op}" theirs)"
+  while IFS= read -r -d '' path; do
+    stages=" $(git --literal-pathspecs ls-files -u -- "${path}" | sed 's/^[^ ]* [^ ]* \([123]\).*/\1/' | tr '\n' ' ')"
+    what="changed on both sides"
+    [[ "${stages}" == *" ${mine} "* ]] || what="deleted or renamed by you, changed on the other side"
+    [[ "${stages}" == *" ${theirs} "* ]] || what="changed by you, deleted or renamed on the other side"
+    printf '    %s✕ %s%s (%s)\n' "${C_RED}" "${path}" "${C_RESET}" "${what}"
+  done < <(unmerged_paths)
+}
+
+print_resolve_choices() {
+  echo ""
+  echo "  syncalibur resolve --ours     keep your version of these files"
+  echo "  syncalibur resolve --theirs   take the remote's version of these files"
+  echo "  Changes in all other files are kept from both sides, and the version you don't take stays in the history."
+}
+
+# Files that a merge of HEAD and $1 cannot combine, one per line; returns 1 when there are none
+clashing_files() {
+  local upstream="$1" out rc=0 base
+  out="$(git -c core.quotePath=false merge-tree --write-tree --name-only --no-messages HEAD "${upstream}" 2>/dev/null)" || rc=$?
+  if (( rc == 0 )); then
+    return 1
+  elif (( rc == 1 )); then
+    printf '%s\n' "${out}" | sed 1d | sort -u
+    return 0
+  fi
+  # git < 2.38 cannot tell without merging: name everything both sides touched
+  base="$(git merge-base HEAD "${upstream}" 2>/dev/null)" || return 1
+  out="$(comm -12 \
+    <(git -c core.quotePath=false diff --no-renames --name-only "${base}" HEAD | sort) \
+    <(git -c core.quotePath=false diff --no-renames --name-only "${base}" "${upstream}" | sort))"
+  [[ -n "${out}" ]] || return 1
+  printf '%s\n' "${out}"
+}
+
+# Finishes the operation in progress. With a side, further conflicts on the way get the same answer.
+finish_operation() {
+  local op="$1" side="$2" out markers
+  while true; do
+    if has_unmerged; then
+      [[ -n "${side}" ]] || return 1
+      if ! take_side "$(stage_of_side "${op}" "${side}")"; then
+        echo -e "  ${C_RED}✕ Git could not put that version in place (see above). The ${op} is still in progress.${C_RESET}" >&2
+        return 1
+      fi
+    fi
+    markers="$(files_with_markers)"
+    if [[ -n "${markers}" ]]; then
+      echo -e "  ${C_RED}✕ These files still have conflict markers (<<<<<<<). Edit them, run 'git add', then 'syncalibur resolve' again:${C_RESET}" >&2
+      printf '%s\n' "${markers}" | sed 's/^/    /' >&2
+      return 1
+    fi
+    if [[ "${op}" == "merge" ]]; then
+      if ! out="$(git commit --no-edit --cleanup=strip 2>&1)"; then
+        printf '%s\n' "${out}" >&2
+        echo -e "  ${C_RED}✕ Git could not commit the merge (see above). It is still in progress.${C_RESET}" >&2
+        return 1
+      fi
+      return 0
+    fi
+    if ! out="$(GIT_EDITOR=true git "${op}" --continue 2>&1)"; then
+      if has_unmerged; then
+        [[ -n "${side}" ]] || return 1
+        continue
+      fi
+      # The chosen side made this commit empty: there is nothing left of it to apply
+      if [[ -n "$(operation_in_progress)" ]] && git diff --cached --quiet && git diff --quiet; then
+        if out="$(GIT_EDITOR=true git "${op}" --skip 2>&1)"; then
+          [[ -z "$(operation_in_progress)" ]] && return 0
+          continue
         fi
-        shift
-        ;;
+        has_unmerged && [[ -n "${side}" ]] && continue
+      fi
+      printf '%s\n' "${out}" >&2
+      echo -e "  ${C_RED}✕ Git could not finish the ${op} (see above). It is still in progress.${C_RESET}" >&2
+      return 1
+    fi
+    grep -i 'stash' <<< "${out}" | sed 's/^/  /'
+    [[ -z "$(operation_in_progress)" ]] && return 0
+    # An interactive rebase that stops on purpose (edit, break) is the user's to continue
+    has_unmerged || {
+      echo -e "  ${C_AMBER}▲ The ${op} stopped again without a conflict. Continue it with: git ${op} --continue${C_RESET}"
+      return 1
+    }
+  done
+}
+
+cmd_resolve() {
+  local side="" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --ours | ours) [[ "${side}" == "theirs" ]] && { usage_error "Choose one: --ours or --theirs."; return 2; }; side="ours" ;;
+      --theirs | theirs) [[ "${side}" == "ours" ]] && { usage_error "Choose one: --ours or --theirs."; return 2; }; side="theirs" ;;
+      --abort | abort) cmd_abort; return $? ;;
+      *) is_repo_arg "${arg}" || { usage_error "'resolve' does not know '${arg}' (--ours, --theirs, --abort)."; return 2; } ;;
     esac
   done
+  cd "${REPO_ROOT}" || return 1
 
-  if [[ -z "${target_repo}" ]]; then
-    if cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-      target_repo="${cur_repo}"
-    else
-      target_repo="${REPO_ROOT}"
-    fi
-  fi
+  local op name
+  name="$(basename "${REPO_ROOT}")"
+  op="$(operation_in_progress)"
+  case "${op}" in
+    "")
+      if has_unmerged; then
+        op="merge" # left over from 'git stash pop' or 'git checkout -m': same sides, no commit to make
+        echo -e "${C_AMBER}▲ Unmerged files in ${name}, but no merge in progress (from 'git stash pop'?):${C_RESET}"
+        print_unmerged "${op}"
+        echo "  Edit them and run 'git add', or 'git checkout HEAD -- <file>' for the committed version."
+        return 1
+      fi
+      resolve_diverged "${side}"
+      return $?
+      ;;
+    am | bisect)
+      echo -e "${C_AMBER}▲ A 'git ${op}' is in progress in ${name}. Finish or abort it with git first.${C_RESET}"
+      return 1
+      ;;
+  esac
 
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || echo "${target_repo}/.git")"
-
-  # First, try config conflict auto-resolution
-  if auto_resolve_config_conflicts "${target_repo}"; then
-    echo -e "${C_GREEN}✓ Configuration conflict auto-resolved and committed cleanly in $(basename "${target_repo}").${C_RESET}"
+  if [[ -z "${side}" ]] && has_unmerged && auto_resolve_config_conflicts "${REPO_ROOT}" >/dev/null 2>&1 && [[ -z "$(operation_in_progress)" ]]; then
+    clear_conflict_state
+    echo -e "${C_GREEN}✓ Only .syncalibur was in conflict; the two versions were combined.${C_RESET}"
     return 0
   fi
 
-  local unmerged
-  unmerged="$(git -C "${target_repo}" diff --name-only --diff-filter=U 2>/dev/null || true)"
-  if [[ -z "${unmerged}" ]]; then
-    if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-      git -C "${target_repo}" commit --no-edit -m "chore(sync): resolve merge conflicts" 2>/dev/null || \
-        git -C "${target_repo}" commit -m "chore(sync): resolve merge conflicts" 2>/dev/null || true
-      rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-      echo -e "${C_GREEN}✓ Merge committed and conflict locks cleared.${C_RESET}"
-      return 0
-    else
-      echo -e "${C_GREEN}✓ No unmerged conflicts found in $(basename "${target_repo}").${C_RESET}"
-      rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-      return 0
-    fi
-  fi
-
-  if [[ "${strategy}" == "ours" ]]; then
-    echo -e "${C_CYAN}Resolving conflicts using local version (--ours)...${C_RESET}"
-    git -C "${target_repo}" checkout --ours -- ${unmerged}
-    git -C "${target_repo}" add ${unmerged}
-    if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-      git -C "${target_repo}" commit -m "chore(sync): resolve conflicts using local (ours)"
-    fi
-    rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-    echo -e "${C_GREEN}✓ Conflicts resolved with --ours and committed.${C_RESET}"
-    return 0
-  elif [[ "${strategy}" == "theirs" ]]; then
-    echo -e "${C_CYAN}Resolving conflicts using remote version (--theirs)...${C_RESET}"
-    git -C "${target_repo}" checkout --theirs -- ${unmerged}
-    git -C "${target_repo}" add ${unmerged}
-    if [[ -f "${g_dir}/MERGE_HEAD" ]]; then
-      git -C "${target_repo}" commit -m "chore(sync): resolve conflicts using remote (theirs)"
-    fi
-    rm -f "${g_dir}/syncalibur.push_state" "${g_dir}/syncalibur.failure" 2>/dev/null || true
-    echo -e "${C_GREEN}✓ Conflicts resolved with --theirs and committed.${C_RESET}"
-    return 0
-  else
-    echo -e "${C_AMBER}▲ Unmerged files detected in $(basename "${target_repo}"):${C_RESET}"
-    for f in ${unmerged}; do
-      echo -e "    ${C_RED}✕ ${f}${C_RESET}"
-    done
-    echo ""
-    echo -e "  Run '${C_BOLD}syncalibur resolve --ours${C_RESET}' to keep local changes."
-    echo -e "  Run '${C_BOLD}syncalibur resolve --theirs${C_RESET}' to accept remote changes."
-    echo -e "  Run '${C_BOLD}syncalibur abort${C_RESET}' to cancel the merge/rebase."
+  if [[ -z "${side}" ]] && has_unmerged; then
+    echo -e "${C_AMBER}▲ A ${op} is in progress in ${name}, and these files are in conflict:${C_RESET}"
+    print_unmerged "${op}"
+    print_resolve_choices
+    echo "  syncalibur abort              cancel the ${op}"
+    echo "  Or edit the files yourself, run 'git add' on them, then 'syncalibur resolve'."
     return 1
   fi
+
+  local start backup=""
+  start="$(cat "${GIT_DIR}/rebase-merge/orig-head" 2>/dev/null || cat "${GIT_DIR}/rebase-apply/orig-head" 2>/dev/null || git rev-parse HEAD)"
+  backup="$(create_backup_ref "refs/syncalibur/backup-resolve-" "${start}")" || backup=""
+  [[ -n "${side}" ]] && has_unmerged && echo -e "${C_CYAN}Keeping $(side_name "${side}") of:${C_RESET}"
+  if ! finish_operation "${op}" "${side}"; then
+    if [[ -z "${side}" ]] && has_unmerged; then
+      echo -e "${C_AMBER}▲ The next commit of the ${op} has conflicts too:${C_RESET}"
+      print_unmerged "${op}"
+      print_resolve_choices
+    fi
+    return 1
+  fi
+  if has_unmerged || [[ -n "$(operation_in_progress)" ]]; then
+    echo -e "${C_RED}✕ Not everything is resolved yet; see 'git status'.${C_RESET}" >&2
+    return 1
+  fi
+  clear_conflict_state
+  echo -e "${C_GREEN}✓ The ${op} is finished.${C_RESET}"
+  [[ -n "${backup}" ]] && echo -e "  ${C_SLATE}Your commits from before are kept: git show ${backup}${C_RESET}"
+  if [[ -f "${PAUSE_FILE}" ]] || ! daemon_pid >/dev/null; then
+    echo "  'syncalibur save' pushes the result."
+  fi
+  return 0
+}
+
+# After the Clash Shield stopped a sync nothing is in progress in git: the branch and the remote just both have
+# commits that touch the same lines. Merge them here, with the chosen side for the files that clash.
+resolve_diverged() {
+  local side="$1" name remote branch upstream files out backup
+  name="$(basename "${REPO_ROOT}")"
+  if ! branch="$(get_branch)"; then
+    echo -e "${C_RED}✕ No branch is checked out in ${name} (detached HEAD).${C_RESET}" >&2
+    return 1
+  fi
+  remote="$(sync_remote)"
+  if [[ -z "${remote}" ]]; then
+    echo -e "${C_GREEN}✓ Nothing to resolve: ${name} has no remote and no merge in progress.${C_RESET}"
+    return 0
+  fi
+  if ! out="$(run_with_timeout 30 git fetch -q "${remote}" 2>&1)"; then
+    printf '%s\n' "${out}" >&2
+    echo -e "${C_RED}✕ Could not reach '${remote}', so there is nothing to compare with. Try again when it is back.${C_RESET}" >&2
+    return 1
+  fi
+  if ! upstream="$(upstream_ref)" || git merge-base --is-ancestor "${upstream}" HEAD; then
+    # A report about something else, like a refused login, is still true
+    grep -qs '^BLOCKED_CONFLICT|' "${PUSH_STATE_FILE}" && clear_conflict_state
+    echo -e "${C_GREEN}✓ Nothing to resolve: '${branch}' already has everything that is on '${remote}'.${C_RESET}"
+    return 0
+  fi
+
+  if [[ -z "${side}" ]]; then
+    if files="$(clashing_files "${upstream}")"; then
+      echo -e "${C_AMBER}▲ '${branch}' and '${remote}/${branch}' both changed these files, in ways that don't fit together:${C_RESET}"
+      printf '%s\n' "${files}" | while IFS= read -r out; do printf '    %s✕ %s%s\n' "${C_RED}" "${out}" "${C_RESET}"; done
+      print_resolve_choices
+      echo "  Or combine them by hand: git merge ${remote}/${branch}, edit the files, 'git add' them, then 'syncalibur resolve'."
+    else
+      echo -e "${C_CYAN}ℹ The committed changes on both sides fit together; 'syncalibur pull' combines them.${C_RESET}"
+      echo "  If that stops because of a file you have not committed: commit it, move it or add it to .gitignore."
+    fi
+    return 1
+  fi
+
+  # Edits that are not committed yet are part of "your version"
+  reattach_undone || true
+  commit_for_user
+  if [[ "${COMMIT_RESULT}" == "failed" ]]; then
+    echo -e "${C_RED}✕ Your uncommitted changes could not be committed first. Nothing was merged. Details: ${LOG_FILE}${C_RESET}" >&2
+    return 1
+  fi
+  if ! backup="$(create_backup_ref "refs/syncalibur/backup-resolve-" HEAD)"; then
+    echo -e "${C_RED}✕ Could not save a backup of your commits. Nothing was merged.${C_RESET}" >&2
+    return 1
+  fi
+  echo -e "${C_CYAN}Combining '${branch}' with '${remote}/${branch}', $(side_name "${side}") wins where they clash...${C_RESET}"
+  if ! out="$(git -c rerere.enabled=false merge --no-edit "${upstream}" 2>&1)"; then
+    if [[ "$(operation_in_progress)" != "merge" ]]; then
+      printf '%s\n' "${out}" >&2
+      echo -e "${C_RED}✕ Git could not start the merge (see above). Nothing was changed.${C_RESET}" >&2
+      return 1
+    fi
+    echo "  $(side_name "${side}") of:"
+    # --no-verify: every file comes from a commit that exists already, so a hook has nothing new to judge
+    if ! take_side "$(stage_of_side merge "${side}")" || ! out="$(git commit --no-verify --no-edit --cleanup=strip 2>&1)"; then
+      printf '%s\n' "${out}" >&2
+      if git merge --abort 2>/dev/null; then
+        echo -e "${C_RED}✕ The merge did not work out and was taken back. Your files are as before.${C_RESET}" >&2
+      else
+        echo -e "${C_RED}✕ The merge did not work out and is still in progress. 'syncalibur abort' cancels it.${C_RESET}" >&2
+      fi
+      return 1
+    fi
+  fi
+  clear_conflict_state
+  echo -e "${C_GREEN}✓ Combined in commit $(git rev-parse --short HEAD).${C_RESET}"
+  echo -e "  ${C_SLATE}Both versions stay in the history. Yours: git show ${backup}:<file>   The remote's: git show $(git rev-parse --short "${upstream}"):<file>${C_RESET}"
+
+  if push_changes "$(get_remote)" "${branch}"; then
+    record_synced_state "$(describe_push_targets_inline "$(get_remote)")"
+    echo -e "${C_GREEN}✓ Pushed; the other machines get it with their next sync.${C_RESET}"
+    return 0
+  fi
+  echo -e "${C_AMBER}▲ The conflict is solved, but the push failed. 'syncalibur save' tries again.${C_RESET}"
+  return 1
 }
 
 # ==============================================================================
@@ -6141,39 +6880,18 @@ cmd_ui() {
 }
 
 cmd_watch() {
-  local plain_flag="" target_arg="" a
-  for a in "$@"; do
-    if [[ "${a}" == "--plain" ]]; then plain_flag="--plain"; elif [[ -z "${target_arg}" ]]; then target_arg="${a}"; fi
-  done
-
-  local target_repo=""
-  if [[ -n "${target_arg}" ]]; then
-    if [[ ! -d "${target_arg}" ]]; then
-      echo "syncalibur watch: ${target_arg} is not a git repository" >&2
+  local plain_flag="" arg
+  for arg in "$@"; do
+    if [[ "${arg}" == "--plain" ]]; then
+      plain_flag="--plain"
+    elif ! is_repo_arg "${arg}"; then
+      echo "syncalibur watch: ${arg} is not a git repository" >&2
       return 2
     fi
-    target_repo="$(git -C "${target_arg}" rev-parse --show-toplevel 2>/dev/null || echo "${target_arg}")"
-  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    target_repo="${cur_repo}"
-  else
-    target_repo="${REPO_ROOT}"
-  fi
-  target_repo="$(resolve_path "${target_repo}")"
-
+  done
   ensure_go_engine || { echo "syncalibur watch needs the Go engine" >&2; return 1; }
-
-  # Apply the target repo's own .syncalibur overrides (subshell keeps globals intact).
-  local repo_mode repo_bidi repo_interval cfg
-  repo_mode="$(resolve_current_repo_mode "${target_repo}")"
-  read -r repo_bidi repo_interval < <(
-    for cfg in "${target_repo}/.syncalibur" "${target_repo}/.syncalibur.env" "${target_repo}/syncalibur.env"; do
-      [[ -f "${cfg}" ]] && { load_config "${cfg}" 1 2>/dev/null; derive_settings; break; }
-    done
-    echo "${BIDIRECTIONAL_SYNC} ${PULL_INTERVAL}"
-  )
-
-  SYNCALIBUR_MODE="${repo_mode:-${MODE:-autopilot}}" SYNCALIBUR_BIDIRECTIONAL="${repo_bidi}" SYNCALIBUR_PULL_INTERVAL="${repo_interval}" \
-    "${GO_ENGINE_BIN}" watch "${SCRIPT_PATH}" "${target_repo}" ${plain_flag}
+  SYNCALIBUR_MODE="$(resolve_current_repo_mode "${REPO_ROOT}")" SYNCALIBUR_BIDIRECTIONAL="${BIDIRECTIONAL_SYNC}" \
+    SYNCALIBUR_PULL_INTERVAL="${PULL_INTERVAL}" "${GO_ENGINE_BIN}" watch "${SCRIPT_PATH}" "${REPO_ROOT}" ${plain_flag}
 }
 
 cmd_doctor() {
@@ -7482,16 +8200,30 @@ cmd_version() {
 }
 
 cmd_release() {
-  ensure_go_engine
-  local cur_git_root
-  cur_git_root="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
-  local target_repo="${cur_git_root:-${REPO_ROOT}}"
-  if [[ -x "${GO_ENGINE_BIN}" ]]; then
-    "${GO_ENGINE_BIN}" release "$@" "${target_repo}"
-  else
+  local bump="" dry_run="" arg
+  for arg in "$@"; do
+    case "${arg}" in
+      auto | major | minor | patch)
+        [[ -z "${bump}" ]] || { usage_error "'release' takes one of auto, major, minor, patch."; return 2; }
+        bump="${arg}"
+        ;;
+      --dry-run) dry_run="--dry-run" ;;
+      *) is_repo_path_arg "${arg}" || { usage_error "'release' does not know '${arg}' (auto, major, minor, patch, --dry-run)."; return 2; } ;;
+    esac
+  done
+  if ! ensure_go_engine; then
     echo "✕ Go engine required for automated release calculation." >&2
     return 1
   fi
+  cd "${REPO_ROOT}" || return 1
+  if [[ -z "${dry_run}" ]]; then
+    assert_git_operable "${REPO_ROOT}" || return 1
+    if ! git diff --cached --quiet; then
+      echo -e "${C_RED}✕ There are staged changes, and they would end up in the release commit. Commit or unstage them first.${C_RESET}" >&2
+      return 1
+    fi
+  fi
+  "${GO_ENGINE_BIN}" release "${bump:-auto}" ${dry_run} "${REPO_ROOT}"
 }
 
 # Plain text: --help must not probe the network or touch the repository
@@ -7500,40 +8232,51 @@ usage() {
 
   ${C_GOLD}${C_BOLD}Syncalibur${C_RESET} ${SYNCALIBUR_PLATFORM_VERSION} ${C_SLATE}- git autopilot, one way or both${C_RESET}
 
-  ${C_GOLD}${C_BOLD}Usage:${C_RESET} syncalibur ${C_CYAN}{push|commit|check|release|version|tidy|mode|hook|install|status|fleet|doctor|logs|...}${C_RESET}
+  ${C_GOLD}${C_BOLD}Usage:${C_RESET} syncalibur ${C_CYAN}<command> [options] [repo path]${C_RESET}
+  Without a path, a command is about the repository you are in, else about the configured one.
 
-  ${C_GOLD}${C_BOLD}Developer Ergonomics & Flight Recorder:${C_RESET}
-    ${C_CYAN}save [msg]${C_RESET}             One-shot quicksave: secret scan + syntax check + AST commit + push
-    ${C_CYAN}undo [N]${C_RESET}               Time Machine: safely revert N commits via soft reset (preserves working tree)
-    ${C_CYAN}redo [N|--list]${C_RESET}        Time Machine: re-apply previously undone commits from LIFO redo stack
-    ${C_CYAN}prompt [options]${C_RESET}       Sub-millisecond status glyph (<3ms) for Starship, Zsh, Bash, Tmux
-    ${C_CYAN}push [msg]${C_RESET}             Alias to 'save' (one-shot quicksave & multi-remote push)
-    ${C_CYAN}commit [msg]${C_RESET}           Local preflight check & commit (skips network push)
-    ${C_CYAN}check | preflight${C_RESET}     Run pre-push inspection (syntax hold, secret shield, diff, proposed msg)
-    ${C_CYAN}shield [subcmd]${C_RESET}       Toggle or check Secret Shield & Syntax Hold: ${C_WHITE}on | off | toggle | status${C_RESET}
-    ${C_CYAN}checkpoint [list|save]${C_RESET} List or create safety rollback checkpoints
-    ${C_CYAN}release [mode]${C_RESET}         Automated SemVer bump, CHANGELOG generation & Git release tag
-    ${C_CYAN}version | -v${C_RESET}          Print official release version & platform milestone
-    ${C_CYAN}tidy${C_RESET}                    Squash unpushed local micro-commits into 1 clean conventional commit
-    ${C_CYAN}abort${C_RESET}                   Cleanly abort active merge or rebase and clear conflict locks
-    ${C_CYAN}resolve [--ours|--theirs]${C_RESET} Resolve merge/rebase conflicts or auto-resolve .syncalibur config conflicts
-    ${C_CYAN}hook <install|status>${C_RESET}  Install universal pre-commit & prepare-commit-msg Git hooks
+  ${C_GOLD}${C_BOLD}Save and sync:${C_RESET}
+    ${C_CYAN}save | push [msg]${C_RESET}         Commit what is safe to commit, pull, push
+    ${C_CYAN}${C_RESET}                            -m <msg>, --tidy (squash first), --no-shield (skip the checks once), --dry-run
+    ${C_CYAN}commit [msg]${C_RESET}              Commit only, no push (same options, without --tidy)
+    ${C_CYAN}pull${C_RESET}                      Get the remote's new commits, without overwriting your work
+    ${C_CYAN}sync${C_RESET}                      Ask the running daemon to sync now
+    ${C_CYAN}pause | resume${C_RESET}            Stop and restart auto-sync without stopping the daemon
+    ${C_CYAN}mode [autopilot|manual]${C_RESET}   Show or set the mode (--local: only on this machine, --global: the default)
 
-  ${C_GOLD}${C_BOLD}Autonomous Daemon & Fleet Control:${C_RESET}
-    ${C_CYAN}install [path]${C_RESET}         Configure OS auto-start, compile Go engine, link global CLI & start now
-    ${C_CYAN}status [--static]${C_RESET}      Launch interactive cockpit in TTY (or static dashboard with --static)
-    ${C_CYAN}watch [path]${C_RESET}           Live monitor: pushes, pulls and conflicts as they happen
-    ${C_CYAN}mode [name]${C_RESET}            Inspect or toggle operating architecture: ${C_WHITE}autopilot | manual${C_RESET}
-    ${C_CYAN}logs${C_RESET}                   Stream live colorized telemetry
-    ${C_CYAN}fleet <subcmd>${C_RESET}         Manage multi-repo fleet: ${C_WHITE}status | add <path> | remove <path> | scan [dir] | start | stop${C_RESET}
-    ${C_CYAN}doctor${C_RESET}                 Run 12-point system diagnostic health check
-    ${C_CYAN}notify [msg]${C_RESET}           Send an instant test notification to Telegram Bot / Discord / Slack Webhooks
-    ${C_CYAN}pr [base|--preview]${C_RESET}    Open a structured Pull Request using Syncalibur's auto-populated PR Template
-    ${C_CYAN}pull${C_RESET}                   Trigger immediate bidirectional remote fetch & safe rebase
-    ${C_CYAN}pause | resume${C_RESET}         Pause or resume background auto-commits without stopping the service
-    ${C_CYAN}alert [--test]${C_RESET}         Display full status + Sync Failed diagnostic report (or simulate with --test)
-    ${C_CYAN}restart | stop | start${C_RESET} Control background daemon lifecycle
-    ${C_CYAN}uninstall${C_RESET}              Stop Syncalibur and remove OS auto-start service
+  ${C_GOLD}${C_BOLD}Check and protect:${C_RESET}
+    ${C_CYAN}check${C_RESET}                     What would be committed, and what is held back (exit code 2: syntax, 3: secrets)
+    ${C_CYAN}shield [on|off|status]${C_RESET}    Secret and syntax checks of this repository
+    ${C_CYAN}hook [install|uninstall]${C_RESET}  Run the same check on every 'git commit'
+
+  ${C_GOLD}${C_BOLD}Go back:${C_RESET}
+    ${C_CYAN}undo [N]${C_RESET}                  Take the last N commits off this branch; your files stay as they are
+    ${C_CYAN}undo --revert [N]${C_RESET}         Take the last N commits back with a new commit, also on the other machines
+    ${C_CYAN}redo [N|--list]${C_RESET}           Bring undone commits back
+    ${C_CYAN}resolve${C_RESET}                   Show conflicting files; --ours keeps your version, --theirs the remote's
+    ${C_CYAN}abort${C_RESET}                     Cancel a merge or rebase that is in progress
+    ${C_CYAN}checkpoint [list|save]${C_RESET}    List or create safety checkpoints
+    ${C_CYAN}tidy${C_RESET}                      Squash the commits that are not pushed yet into one
+
+  ${C_GOLD}${C_BOLD}Publish:${C_RESET}
+    ${C_CYAN}pr [base] [--preview]${C_RESET}     Push a branch and open a pull request
+    ${C_CYAN}release [bump]${C_RESET}            Version, changelog and tag; bump: auto, major, minor, patch (--dry-run)
+
+  ${C_GOLD}${C_BOLD}Look:${C_RESET}
+    ${C_CYAN}status [--static]${C_RESET}         Live dashboard (--static: print it once)
+    ${C_CYAN}watch [--plain]${C_RESET}           Live list of pushes, pulls and conflicts
+    ${C_CYAN}logs${C_RESET}                      Follow the log
+    ${C_CYAN}prompt${C_RESET}                    Short status for a shell prompt (--format=zsh|bash|tmux|raw, --short)
+    ${C_CYAN}doctor${C_RESET}                    Check the installation
+    ${C_CYAN}alert [--test]${C_RESET}            Show the last failure, or try the alert out
+    ${C_CYAN}notify [msg]${C_RESET}              Send a test notification to Telegram or a webhook
+
+  ${C_GOLD}${C_BOLD}Service:${C_RESET}
+    ${C_CYAN}install [path]${C_RESET}            Watch a repository and start with the system
+    ${C_CYAN}start | stop | restart${C_RESET}    Control the daemon
+    ${C_CYAN}fleet <command>${C_RESET}           Several repositories: status, add <path>, remove <path>, scan [dir], start, stop
+    ${C_CYAN}uninstall${C_RESET}                 Stop and remove the service
+    ${C_CYAN}version${C_RESET}                   Print the version
 
 EOF
 }
@@ -7548,6 +8291,7 @@ case "${1:-}" in
   push)       shift; cmd_push "$@" ;;
   commit)     shift; cmd_commit "$@" ;;
   check | preflight) shift; cmd_check "$@" ;;
+  commit-msg) shift; cmd_commit_msg "$@" ;;
   shield | shields) shift; cmd_shield "$@" ;;
   noshield)   shift; cmd_shield off "$@" ;;
   undo | recover) shift; cmd_undo "$@" ;;
@@ -7556,32 +8300,32 @@ case "${1:-}" in
   checkpoint | checkpoints) shift; cmd_checkpoint "$@" ;;
   release)    shift; cmd_release "$@" ;;
   version | --version | -v) cmd_version ;;
-  tidy)       shift; cmd_tidy "${1:-}" ;;
+  tidy)       shift; cmd_tidy "$@" ;;
   mode)       shift; cmd_mode "$@" ;;
-  hook)       shift; cmd_hook "${1:-status}" ;;
-  install)    cmd_install "${2:-}" ;;
-  uninstall)  cmd_uninstall ;;
-  start)      cmd_start ;;
-  stop)       cmd_stop ;;
-  restart)    cmd_restart ;;
+  hook)       shift; cmd_hook "$@" ;;
+  install)    shift; cmd_install "$@" ;;
+  uninstall)  shift; cmd_uninstall "$@" ;;
+  start)      shift; cmd_start "$@" ;;
+  stop)       shift; cmd_stop "$@" ;;
+  restart)    shift; cmd_restart "$@" ;;
   status)     shift; cmd_status "$@" ;;
-  logs | log) cmd_logs ;;
-  ui)         shift; cmd_status "$@" ;;
+  logs | log) shift; cmd_logs "$@" ;;
+  ui)         shift; cmd_ui "$@" ;;
   watch)      shift; cmd_watch "$@" ;;
   fleet)      shift; cmd_fleet "$@" ;;
-  doctor)     cmd_doctor ;;
+  doctor)     shift; cmd_doctor "$@" ;;
   notify | telegram-test | webhook-test)
     shift
     cmd_notify "$@"
     ;;
-  pr)         cmd_pr "${2:-}" "${3:-}" ;;
+  pr)         shift; cmd_pr "$@" ;;
   pull)       shift; cmd_pull "$@" ;;
   sync)       shift; cmd_sync "$@" ;;
   pause)      shift; cmd_pause "$@" ;;
   resume)     shift; cmd_resume "$@" ;;
   abort)      shift; cmd_abort "$@" ;;
   resolve)    shift; cmd_resolve "$@" ;;
-  alert)      cmd_alert "${2:-}" ;;
+  alert)      shift; cmd_alert "$@" ;;
   run)        run_daemon ;;
   *)
     echo "✕ Unknown command '${1}'. Run 'syncalibur --help' for the list." >&2
