@@ -1432,7 +1432,8 @@ render_sparkline() {
 }
 
 format_log_line() {
-  local raw="$1"
+  # Git's progress output has escape sequences and carriage returns in it
+  local raw="${1//[[:cntrl:]]/}"
   if [[ "${raw}" =~ ^\[([0-9]{4}-[0-9]{2}-[0-9]{2})\ ([0-9]{2}:[0-9]{2}:[0-9]{2})\]\ (.*)$ ]]; then
     local ts="${BASH_REMATCH[2]}"
     local msg="${BASH_REMATCH[3]}"
@@ -1490,7 +1491,8 @@ describe_notify_channels() {
     ch+=("${C_CYAN}✓ Telegram Bot${C_RESET}")
   fi
   if [[ -n "${WEBHOOK_URL}" ]]; then
-    local lurl="${WEBHOOK_URL,,}"
+    local lurl
+    lurl="$(tr '[:upper:]' '[:lower:]' <<< "${WEBHOOK_URL}")"
     if [[ "${lurl}" == *"discord"* ]]; then
       ch+=("${C_CYAN}✓ Discord Webhook${C_RESET}")
     elif [[ "${lurl}" == *"slack.com"* ]]; then
@@ -1501,12 +1503,16 @@ describe_notify_channels() {
       ch+=("${C_CYAN}✓ Custom Webhook${C_RESET}")
     fi
   fi
+  [[ "${ALERT_TERMINAL}" == "true" ]] && ch+=("${C_CYAN}✓ Alert Popup${C_RESET}")
   if (( ${#ch[@]} == 0 )); then
-    printf '%s' "${C_CYAN}✓ Alert Popup${C_RESET}"
-  else
-    local IFS=" ${C_SLATE}•${C_RESET} "
-    printf '%s' "${ch[*]} ${C_SLATE}•${C_RESET} ${C_CYAN}✓ Alert Popup${C_RESET}"
+    printf '%s' "${C_AMBER}○ No failure alerts${C_RESET}"
+    return 0
   fi
+  local out="${ch[0]}" i
+  for (( i = 1; i < ${#ch[@]}; i++ )); do
+    out="${out} ${C_SLATE}•${C_RESET} ${ch[$i]}"
+  done
+  printf '%s' "${out}"
 }
 
 daemon_resource_badge() {
@@ -1529,13 +1535,15 @@ print_syncalibur_dashboard() {
   ensure_logo_ansi
 
   local pid state_str autostart_str branch remote unpushed_str cfg_short watch_short self_str engine_badge res_badge=""
-  if [[ -f "${PAUSE_FILE}" ]]; then
-    state_str="${C_AMBER}${C_BOLD}▲ PAUSED${C_RESET} ${C_SLATE}(resume via 'syncalibur resume' or [p] in status)${C_RESET}"
-  elif pid="$(daemon_pid)"; then
+  pid="$(daemon_pid || true)"
+  if [[ -f "${PAUSE_FILE}" && -n "${pid}" ]]; then
+    state_str="${C_AMBER}${C_BOLD}▲ PAUSED${C_RESET} ${C_SLATE}(PID ${pid} • continue with 'syncalibur resume')${C_RESET}"
+  elif [[ -n "${pid}" ]]; then
     res_badge="$(daemon_resource_badge "${pid}")"
     state_str="${C_GREEN}${C_BOLD}● ONLINE${C_RESET} ${C_SLATE}(PID ${pid})${C_RESET} ${res_badge}"
   else
-    state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET}"
+    state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET} ${C_SLATE}(start with 'syncalibur start')${C_RESET}"
+    [[ -f "${PAUSE_FILE}" ]] && state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET} ${C_SLATE}(and paused)${C_RESET}"
   fi
 
   if is_service_installed; then
@@ -1559,7 +1567,9 @@ print_syncalibur_dashboard() {
   elif [[ "${branch}" != "detached" ]]; then
     local up_cnt
     up_cnt="$(cd "${REPO_ROOT}" && unpushed_count "${remote}" "${branch}")"
-    if (( up_cnt == 0 )); then
+    if [[ -z "$(get_push_urls "${remote}")" ]]; then
+      unpushed_str="${C_AMBER}○ local only, no remote${C_RESET}  ${C_SLATE}•${C_RESET}  $(render_sparkline)"
+    elif (( up_cnt == 0 )); then
       unpushed_str="${C_GREEN}✓ 0 unpushed commits (in sync)${C_RESET}  ${C_SLATE}•${C_RESET}  $(render_sparkline)"
     else
       unpushed_str="${C_AMBER}● ${up_cnt} commit(s) queued${C_RESET}  ${C_SLATE}•${C_RESET}  $(render_sparkline)"
@@ -1571,6 +1581,10 @@ print_syncalibur_dashboard() {
   local id_raw git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via
   id_raw="$(detect_user_identity)"
   IFS='|' read -r git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via <<< "${id_raw}"
+  local author_str="${C_WHITE}${C_BOLD}${git_user}${C_RESET} ${C_SLATE}<${git_email}> (${sys_ident})${C_RESET}"
+  if [[ -z "${git_email}" ]]; then
+    author_str="${C_AMBER}not set — run: git config --global user.email you@example.com${C_RESET}"
+  fi
 
   local auth_badges=""
   if [[ -n "${gh_user}" ]]; then
@@ -1580,7 +1594,7 @@ print_syncalibur_dashboard() {
     [[ -n "${auth_badges}" ]] && auth_badges="${auth_badges}  ${C_SLATE}•${C_RESET}  "
     auth_badges="${auth_badges}${C_GREEN}✓ GitLab: @${gl_user}${C_RESET} ${C_SLATE}(${gl_via})${C_RESET}"
   fi
-  [[ -z "${auth_badges}" ]] && auth_badges="${C_AMBER}SSH key (${ssh_cred})${C_RESET}"
+  [[ -z "${auth_badges}" ]] && auth_badges="${C_SLATE}no GitHub/GitLab login checked (credential: ${ssh_cred})${C_RESET}"
 
   local -a dest_lines=()
   local url parsed provider slug proto owner idx=0
@@ -1596,7 +1610,9 @@ print_syncalibur_dashboard() {
   done < <(get_push_urls "${remote}")
 
   if (( ${#dest_lines[@]} == 0 )); then
-    dest_lines+=("  ${C_GOLD}◈${C_RESET} ${C_BOLD}Push Dest :${C_RESET} ${C_AMBER}None yet — will auto-create ${REPO_VISIBILITY} repo on first push${C_RESET}")
+    local dest_str="None — commits stay on this machine (add one: git remote add origin <url>)"
+    [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && dest_str="None yet — a ${REPO_VISIBILITY} repo is created on first push"
+    dest_lines+=("  ${C_GOLD}◈${C_RESET} ${C_BOLD}Push Dest :${C_RESET} ${C_AMBER}${dest_str}${C_RESET}")
   fi
 
   if [[ "${SELF_AUTO_UPDATE}" == "true" && -n "${SELF_REPO_ROOT}" ]]; then
@@ -1610,7 +1626,20 @@ print_syncalibur_dashboard() {
 
   local notify_str
   notify_str="$(describe_notify_channels)"
-  local autorepo_str="${C_GREEN}✓ Bi-Sync${C_RESET} ${C_SLATE}•${C_RESET} ${C_GREEN}✓ Semantic Commits${C_RESET} ${C_SLATE}•${C_RESET} ${C_GREEN}✓ Auto-Repo (${REPO_VISIBILITY})${C_RESET} ${C_SLATE}•${C_RESET} ${notify_str}"
+  local autorepo_str="${C_GREEN}✓ Two-way sync${C_RESET}"
+  [[ "${BIDIRECTIONAL_SYNC}" == "false" ]] && autorepo_str="${C_SLATE}○ One-way (push only)${C_RESET}"
+  if [[ "${SEMANTIC_COMMITS}" == "false" ]]; then
+    autorepo_str="${autorepo_str} ${C_SLATE}• ○ Simple commit messages${C_RESET}"
+  else
+    autorepo_str="${autorepo_str} ${C_SLATE}•${C_RESET} ${C_GREEN}✓ Semantic Commits${C_RESET}"
+  fi
+  [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && autorepo_str="${autorepo_str} ${C_SLATE}•${C_RESET} ${C_GREEN}✓ Auto-Repo (${REPO_VISIBILITY})${C_RESET}"
+  autorepo_str="${autorepo_str} ${C_SLATE}•${C_RESET} ${notify_str}"
+
+  local mode_str="${C_CYAN}${C_BOLD}⚡ autopilot${C_RESET} ${C_SLATE}(commits ${DEBOUNCE_WAIT}s after the last edit, then pushes)${C_RESET}"
+  if [[ "$(resolve_current_repo_mode "${REPO_ROOT}")" == "manual" ]]; then
+    mode_str="${C_AMBER}${C_BOLD}⏸ manual${C_RESET} ${C_SLATE}(nothing is committed or pushed until 'syncalibur save')${C_RESET}"
+  fi
 
   local total_commits today_commits
   total_commits="$(git -C "${REPO_ROOT}" rev-list --count HEAD 2>/dev/null || echo "0")"
@@ -1634,12 +1663,12 @@ print_syncalibur_dashboard() {
     "${C_GOLD}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Status    :${C_RESET} ${state_str}  ${C_SLATE}•${C_RESET}  ${engine_badge}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}OS / Svc  :${C_RESET} ${C_WHITE}${OS_KERNEL} (${SERVICE_BACKEND})${C_RESET}  ${C_SLATE}•${C_RESET}  ${autostart_str}"
-    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Sync Mode :${C_RESET} ${C_CYAN}${C_BOLD}⚡ autopilot${C_RESET} ${C_SLATE}(5s cognitive debounce • zero-data-loss sentinel active)${C_RESET}"
-    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Author    :${C_RESET} ${C_WHITE}${C_BOLD}${git_user}${C_RESET} ${C_SLATE}<${git_email}> (${sys_ident})${C_RESET}"
+    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Sync Mode :${C_RESET} ${mode_str}"
+    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Author    :${C_RESET} ${author_str}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Verified  :${C_RESET} ${auth_badges}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Watching  :${C_RESET} ${C_WHITE}${watch_short}${C_RESET} ${C_SLATE}(scope: ${SCOPE})${C_RESET}"
-    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Config    :${C_RESET} ${C_SLATE}${cfg_short} (gitignored)${C_RESET}"
-    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Remote    :${C_RESET} ${C_CYAN}${remote}${C_RESET} ${C_SLATE}(${idx} target(s) • branch '${branch}')${C_RESET}"
+    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Config    :${C_RESET} ${C_SLATE}${cfg_short}${C_RESET}"
+    "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Remote    :${C_RESET} ${C_CYAN}${remote:-none}${C_RESET} ${C_SLATE}(${idx} target(s) • branch '${branch}')${C_RESET}"
   )
 
   local d_idx=0
@@ -1649,8 +1678,11 @@ print_syncalibur_dashboard() {
   done
 
   local shield_desc="${C_SLATE}Poll ${POLL_INTERVAL}s • Debounce ${DEBOUNCE_WAIT}s • ≤ ${MAX_FILE_SIZE_MB} MiB & Secret Guard${C_RESET}"
+  if ! ensure_go_engine; then
+    shield_desc="${C_RED}${C_BOLD}✕ No secret scan: engine missing${C_RESET} ${C_AMBER}(commits are held; install Go: $(go_install_hint))${C_RESET}"
+  fi
   if are_shields_disabled; then
-    shield_desc="${C_AMBER}⚠ DISABLED (Test Mode • Passwords & Secrets Allowed)${C_RESET}"
+    shield_desc="${C_AMBER}⚠ DISABLED (Test Mode • Secrets Are Not Held Back)${C_RESET}"
   fi
 
   local push_state_desc
@@ -4610,22 +4642,35 @@ cmd_doctor() {
   }
 
   # 1. Go Engine
-  if ensure_go_engine; then
-    check_item "OK" "Go Native Engine" "Compiled & active (${GO_ENGINE_BIN##*/})"
+  if ! ensure_go_engine; then
+    if command -v go >/dev/null 2>&1; then
+      check_item "FAIL" "Go Native Engine" "Build failed, commits are held: $(head -n 2 "${GO_ENGINE_BIN%/*}/.build-failed" 2>/dev/null | tr '\n' ' ')"
+    else
+      check_item "FAIL" "Go Native Engine" "Missing: no secret scan, commits are held. Install Go: $(go_install_hint)"
+    fi
+  elif engine_is_stale; then
+    check_item "WARN" "Go Native Engine" "Older than its source; the last build failed or Go is missing (see bin/.build-failed)"
   else
-    check_item "WARN" "Go Native Engine" "Not compiled (using pure Bash fallback)"
+    check_item "OK" "Go Native Engine" "Built and up to date (${GO_ENGINE_BIN##*/})"
   fi
 
   # 2. Filesystem Watcher
   if [[ "${FS_WATCHER}" != "polling" ]]; then
-    check_item "OK" "Filesystem Event Watcher" "${FS_WATCHER} (0.00% idle CPU, instant <10ms trigger)"
+    check_item "OK" "Filesystem Event Watcher" "${FS_WATCHER} (reacts to a save at once)"
   else
-    check_item "OK" "Filesystem Event Watcher" "Polling mode (${POLL_INTERVAL}s interval; install inotify-tools/fswatch for 0% CPU)"
+    check_item "OK" "Filesystem Event Watcher" "Polling every ${POLL_INTERVAL}s (install inotify-tools or fswatch to react at once)"
   fi
 
   # 3. Git Binary & Lock State
   if [[ -f "${GIT_DIR}/index.lock" ]]; then
-    check_item "FAIL" "Git Repository State" "Stale ${GIT_DIR}/index.lock detected!"
+    local lock_age=$(( $(date +%s) - $(file_mtime_epoch "${GIT_DIR}/index.lock") ))
+    if (( lock_age > 600 )); then
+      check_item "FAIL" "Git Repository State" "${GIT_DIR}/index.lock is $(( lock_age / 60 )) minutes old. If no git command or editor is open: rm '${GIT_DIR}/index.lock'"
+    else
+      check_item "WARN" "Git Repository State" "A git command is running right now (index.lock, ${lock_age}s old)"
+    fi
+  elif ! git -C "${REPO_ROOT}" var GIT_AUTHOR_IDENT >/dev/null 2>&1; then
+    check_item "WARN" "Git Repository State" "No author set, git refuses to commit: git config --global user.name / user.email"
   else
     check_item "OK" "Git Repository State" "$(git --version) • Working tree unlocked"
   fi
@@ -4633,16 +4678,20 @@ cmd_doctor() {
   # 4. Daemon Process
   local pid
   if pid="$(daemon_pid)"; then
-    check_item "OK" "Daemon Process" "Running (PID ${pid}) $(daemon_resource_badge "${pid}")"
+    if [[ -f "${PAUSE_FILE}" ]]; then
+      check_item "WARN" "Daemon Process" "Running but paused (PID ${pid}); continue with 'syncalibur resume'"
+    else
+      check_item "OK" "Daemon Process" "Running (PID ${pid}) $(daemon_resource_badge "${pid}")"
+    fi
   else
-    check_item "WARN" "Daemon Process" "Not running (start with 'syncalibur start')"
+    check_item "WARN" "Daemon Process" "Not running for this repository (start with 'syncalibur start')"
   fi
 
   # 5. Native OS Auto-Start
   if is_service_installed; then
-    check_item "OK" "OS Auto-Start Service" "${SERVICE_BACKEND} (${SERVICE_NAME}) registered"
+    check_item "OK" "OS Auto-Start Service" "${SERVICE_BACKEND} (${SERVICE_NAME}) registered for $(configured_repo_path)"
   else
-    check_item "WARN" "OS Auto-Start Service" "Not installed (run 'syncalibur install')"
+    check_item "WARN" "OS Auto-Start Service" "Nothing starts Syncalibur after a reboot (run 'syncalibur install')"
   fi
 
   # 6. Provider Authentication
@@ -4652,7 +4701,11 @@ cmd_doctor() {
   if [[ -n "${gh_u}" || -n "${gl_u}" ]]; then
     check_item "OK" "Provider Authentication" "GitHub: @${gh_u:-none} (${gh_v:-n/a}) • GitLab: @${gl_u:-none} (${gl_v:-n/a})"
   else
-    check_item "WARN" "Provider Authentication" "No verified GitHub/GitLab CLI or SSH session"
+    if provider_in_use github || provider_in_use gitlab; then
+      check_item "WARN" "Provider Authentication" "Could not confirm a GitHub/GitLab login (gh, glab, token or SSH)"
+    else
+      check_item "OK" "Provider Authentication" "Not checked: no GitHub or GitLab remote here"
+    fi
   fi
 
   # 7. Push Destinations
@@ -4661,7 +4714,7 @@ cmd_doctor() {
   if [[ -n "$(get_push_urls "${remote}")" ]]; then
     check_item "OK" "Push Destinations" "$(describe_push_targets_inline "${remote}")"
   else
-    check_item "WARN" "Push Destinations" "None yet (auto-create on first push: ${AUTO_CREATE_REMOTE})"
+    check_item "WARN" "Push Destinations" "No remote: commits stay on this computer (auto-create on first push: ${AUTO_CREATE_REMOTE})"
   fi
 
   # 8. Self-Updater
@@ -4685,23 +4738,26 @@ cmd_doctor() {
     check_item "OK" "Telegram & Webhooks" "Telegram Bot active (chat ${TELEGRAM_CHAT_ID} • events: ${WEBHOOK_EVENTS})"
   elif [[ -n "${WEBHOOK_URL}" ]]; then
     check_item "OK" "Telegram & Webhooks" "Webhook active (${WEBHOOK_EVENTS})"
+  elif [[ "${ALERT_TERMINAL}" == "true" ]]; then
+    check_item "OK" "Telegram & Webhooks" "Desktop & terminal popup only (set SYNCALIBUR_TELEGRAM_BOT_TOKEN in syncalibur.env for Telegram)"
   else
-    check_item "OK" "Telegram & Webhooks" "Desktop & Terminal Popup active (set TELEGRAM_BOT_TOKEN in syncalibur.env for Telegram)"
+    check_item "WARN" "Telegram & Webhooks" "All alerts are off: a failed sync only shows in 'syncalibur status'"
   fi
 
   # 11. Pre-flight Syntax & Shannon Entropy Secret Shield
-  if ensure_go_engine; then
-    local pf_test_out pf_rc=0
-    pf_test_out="$("${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" 2>&1)" || pf_rc=$?
-    if (( pf_rc == 0 )); then
-      check_item "OK" "Syntax & Secret Shield" "Active (Shannon entropy & syntax pre-flight verified clean)"
-    elif (( pf_rc == 3 )); then
-      check_item "WARN" "Syntax & Secret Shield" "Credential detected in repository (quarantine active)"
-    else
-      check_item "WARN" "Syntax & Secret Shield" "Syntax error detected in working tree"
-    fi
+  local pf_rc=0
+  if are_shields_disabled; then
+    check_item "WARN" "Syntax & Secret Shield" "Switched off: secrets are committed and pushed (turn on: syncalibur shield on)"
+  elif ensure_go_engine; then
+    "${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" >/dev/null 2>&1 || pf_rc=$?
+    case "${pf_rc}" in
+      0 | 4) check_item "OK" "Syntax & Secret Shield" "Active, nothing found in the current changes" ;;
+      2) check_item "WARN" "Syntax & Secret Shield" "Active; a changed file has a syntax error (see 'syncalibur check')" ;;
+      3) check_item "WARN" "Syntax & Secret Shield" "Active; a changed file holds a credential and is kept back (see 'syncalibur check')" ;;
+      *) check_item "FAIL" "Syntax & Secret Shield" "The scan could not run (exit code ${pf_rc}); commits are held" ;;
+    esac
   else
-    check_item "WARN" "Syntax & Secret Shield" "Go engine not compiled"
+    check_item "FAIL" "Syntax & Secret Shield" "Not running: the Go engine is missing"
   fi
 
   # 12. DevOps & GitOps Guard (Kubernetes, Helm, Docker, Terraform)
@@ -4718,8 +4774,10 @@ cmd_doctor() {
       else
         check_item "OK" "DevOps & GitOps Guard" "Active (Kubernetes ports, Dockerfile, Terraform & conflict markers verified)"
       fi
+    elif [[ -n "${devops_out}" ]]; then
+      check_item "OK" "DevOps & GitOps Guard" "Active (install jq to see its findings here)"
     else
-      check_item "OK" "DevOps & GitOps Guard" "Active (Kubernetes ports, Dockerfile, Terraform & conflict markers verified)"
+      check_item "WARN" "DevOps & GitOps Guard" "The check gave no result"
     fi
   else
     check_item "WARN" "DevOps & GitOps Guard" "Go engine required for deep AST/YAML validation"
@@ -4728,6 +4786,7 @@ cmd_doctor() {
   printf '\n  %s────────────────────────────────────────────────────────────────────────────────────────%s\n' "${C_SLATE}" "${C_RESET}"
   printf '  %sSummary:%s %s%d Passed%s  •  %s%d Warnings%s  •  %s%d Failures%s\n\n' \
     "${C_BOLD}" "${C_RESET}" "${C_GREEN}" "${pass}" "${C_RESET}" "${C_AMBER}" "${warn}" "${C_RESET}" "${C_RED}" "${fail}" "${C_RESET}"
+  (( fail == 0 ))
 }
 
 # ==============================================================================
@@ -5632,53 +5691,26 @@ cmd_restart() {
 }
 
 cmd_status() {
-  local is_static=false
-  local target_arg=""
-
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --static)
-        is_static=true
-        shift
-        ;;
-      *)
-        if [[ -z "${target_arg}" ]]; then
-          target_arg="$1"
-        fi
-        shift
-        ;;
+  local is_static=false target_arg="" a
+  for a in "$@"; do
+    case "${a}" in
+      --static) is_static=true ;;
+      -*) echo "✕ Unknown option '${a}'. Usage: syncalibur status [--static] [path]" >&2; return 2 ;;
+      *) [[ -n "${target_arg}" ]] || target_arg="${a}" ;;
     esac
   done
-
-  local target_repo=""
-  if [[ -n "${target_arg}" && -d "${target_arg}" ]]; then
-    target_repo="$(git -C "${target_arg}" rev-parse --show-toplevel 2>/dev/null || echo "${target_arg}")"
-  elif cur_repo="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    target_repo="${cur_repo}"
-  else
-    target_repo="${REPO_ROOT}"
+  if [[ -n "${target_arg}" && ! -d "$(normalize_path_input "${target_arg}")" ]]; then
+    echo "✕ '${target_arg}' is not a folder." >&2
+    return 2
   fi
-  target_repo="$(resolve_path "${target_repo}")"
 
   if [[ -t 0 && -t 1 ]] && [[ "${is_static}" != "true" ]] && ensure_go_engine; then
-    "${GO_ENGINE_BIN}" status "${SCRIPT_PATH}" "${target_repo}"
+    "${GO_ENGINE_BIN}" status "${SCRIPT_PATH}" "${REPO_ROOT}"
     return $?
   fi
 
-  local prev_repo="${REPO_ROOT}"
-  local prev_watch="${WATCH_PATH}"
-  local prev_git_dir="${GIT_DIR}"
-  local prev_pause_file="${PAUSE_FILE}"
-  REPO_ROOT="${target_repo}"
-  WATCH_PATH="${target_repo}"
-  GIT_DIR="$(git -C "${REPO_ROOT}" rev-parse --absolute-git-dir 2>/dev/null || echo "${REPO_ROOT}/.git")"
-  PAUSE_FILE="${GIT_DIR}/syncalibur.pause"
   cd "${REPO_ROOT}" || return 1
   print_syncalibur_dashboard
-  REPO_ROOT="${prev_repo}"
-  WATCH_PATH="${prev_watch}"
-  GIT_DIR="${prev_git_dir}"
-  PAUSE_FILE="${prev_pause_file}"
 
   if [[ -f "${FAIL_REPORT_FILE}" ]]; then
     local f_ts f_stage f_reason f_hint
@@ -5702,7 +5734,6 @@ cmd_status() {
     printf '\n'
   fi
 
-  local tail_lines=10
   if [[ -f "${LOG_FILE}" ]]; then
     printf '  %s%sRecent Activity%s\n' "${C_GOLD}" "${C_BOLD}" "${C_RESET}"
     printf '  %s────────────────────────────────────────────────────────────────────────────────────────%s\n' "${C_SLATE}" "${C_RESET}"
@@ -5710,19 +5741,19 @@ cmd_status() {
     while IFS= read -r line; do
       printf '  '
       format_log_line "${line}"
-    done < <(tail -n "${tail_lines}" "${LOG_FILE}")
+    done < <(tail -n 10 "${LOG_FILE}")
     printf '\n'
   fi
-
-  REPO_ROOT="${prev_repo}"
-  WATCH_PATH="${prev_watch}"
   return 0
 }
 
 cmd_logs() {
-  mkdir -p "$(dirname "${LOG_FILE}")"
-  touch "${LOG_FILE}"
   print_syncalibur_dashboard
+  if [[ ! -f "${LOG_FILE}" ]]; then
+    # Not created here: the file is also the sign that a repository is being synced
+    echo "  No log yet: Syncalibur has never run for ${REPO_ROOT}."
+    return 1
+  fi
   printf '  %s%s◈ Live Syncalibur Telemetry%s %s(Press Ctrl+C to exit)%s\n' "${C_GOLD}" "${C_BOLD}" "${C_RESET}" "${C_SLATE}" "${C_RESET}"
   printf '  %s────────────────────────────────────────────────────────────────────────────────────────%s\n' "${C_SLATE}" "${C_RESET}"
   local line
@@ -5733,11 +5764,12 @@ cmd_logs() {
 }
 
 cmd_version() {
-  ensure_go_engine
-  if [[ -x "${GO_ENGINE_BIN}" ]]; then
-    "${GO_ENGINE_BIN}" version
+  if ensure_go_engine; then
+    # From its own folder: the engine reads the commit there, not that of the project you are in
+    (cd "${SCRIPT_DIR}" && "${GO_ENGINE_BIN}" version)
   else
-    echo "Syncalibur ${SYNCALIBUR_PLATFORM_VERSION} (bash fallback)"
+    echo "Syncalibur ${SYNCALIBUR_PLATFORM_VERSION}"
+    warn_no_engine
   fi
 }
 
