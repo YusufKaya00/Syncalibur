@@ -764,45 +764,65 @@ func exprToString(expr ast.Expr) string {
 // e.g. @@ -12,4 +12,6 @@ export const UserProfile = () => {
 var hunkHeaderRegex = regexp.MustCompile(`@@\s+[^@]+@@\s*(?:(?:def|function|class|async\s+def|public|private|protected|fn|func|const|export\s+const|export\s+function|export\s+default)\s+)?([A-Za-z0-9_.:]+)`)
 
-func detectEnclosingSymbol(repoRoot string, files []string) (string, string) {
+var goHunkRegex = regexp.MustCompile(`^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@`)
+
+// detectEnclosingSymbol names the function or type around a change. It looks at the first few modified code files in
+// one git call: new files have no enclosing symbol, and one name is all the subject needs.
+func detectEnclosingSymbol(repoRoot string, changes []stagedChange) (string, string) {
+	var files []string
+	for _, c := range changes {
+		if c.status != 'M' {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(c.path)) {
+		case ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".cpp", ".java", ".cs", ".kt":
+			files = append(files, c.path)
+		}
+		if len(files) == 5 {
+			break
+		}
+	}
 	if len(files) == 0 {
 		return "", ""
 	}
+	top, err := gitTopLevel(repoRoot)
+	if err != nil {
+		return "", ""
+	}
+	args := append([]string{"diff", "--cached", "-U0", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--"}, files...)
+	diff, err := gitOutput(top, args...)
+	if err != nil {
+		return "", ""
+	}
 
-	for _, file := range files {
-		ext := strings.ToLower(filepath.Ext(file))
-		absPath := filepath.Join(repoRoot, file)
-
-		if ext == ".go" {
-			diffOut, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "-U0", "--", file).Output()
-			if err == nil {
-				reHunk := regexp.MustCompile(`@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@`)
-				for _, line := range strings.Split(string(diffOut), "\n") {
-					if m := reHunk.FindStringSubmatch(line); m != nil {
-						startLine, _ := strconv.Atoi(m[1])
-						count := 1
-						if len(m) > 2 && m[2] != "" {
-							count, _ = strconv.Atoi(m[2])
-						}
-						if res := inspectGoAST(absPath, startLine, startLine+count); res != nil {
-							return res.Kind, res.Symbol
-						}
-					}
-				}
+	// The sections come in the order of the names, which are sorted like git's own listing.
+	section := -1
+	for _, raw := range bytes.Split(diff, []byte("\n")) {
+		if bytes.HasPrefix(raw, []byte("diff --git ")) {
+			section++
+		}
+		if !bytes.HasPrefix(raw, []byte("@@")) || section < 0 || section >= len(files) {
+			continue
+		}
+		line := string(raw)
+		if strings.EqualFold(filepath.Ext(files[section]), ".go") {
+			m := goHunkRegex.FindStringSubmatch(line)
+			if m == nil {
+				continue
 			}
-		} else if ext == ".py" || ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" || ext == ".rs" || ext == ".cpp" || ext == ".java" || ext == ".cs" || ext == ".kt" {
-			diffOut, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "-p", "--", file).Output()
-			if err == nil {
-				for _, line := range strings.Split(string(diffOut), "\n") {
-					if strings.HasPrefix(line, "@@") {
-						if m := hunkHeaderRegex.FindStringSubmatch(line); m != nil {
-							fn := strings.TrimSpace(m[1])
-							if fn != "" && !strings.Contains(fn, "import") {
-								return "func", fmt.Sprintf("%s()", fn)
-							}
-						}
-					}
-				}
+			startLine, _ := strconv.Atoi(m[1])
+			count := 1
+			if m[2] != "" {
+				count, _ = strconv.Atoi(m[2])
+			}
+			if res := inspectGoAST(filepath.Join(top, files[section]), startLine, startLine+count); res != nil {
+				return res.Kind, res.Symbol
+			}
+			continue
+		}
+		if m := hunkHeaderRegex.FindStringSubmatch(line); m != nil {
+			if fn := strings.TrimSpace(m[1]); fn != "" && !strings.Contains(fn, "import") {
+				return "func", fmt.Sprintf("%s()", fn)
 			}
 		}
 	}
@@ -911,7 +931,11 @@ func generateCommitMessage(repoRoot string) string {
 	} else if hasDel || totalDel > totalAdd {
 		cType = "refactor"
 	} else {
-		diffSample, _ := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "-U0").Output()
+		sample := append([]string{"diff", "--cached", "-U0", "--no-ext-diff", "--no-textconv", "--no-color", "--"}, files[:min(len(files), 20)]...)
+		var diffSample []byte
+		if top, err := gitTopLevel(repoRoot); err == nil {
+			diffSample, _ = gitOutput(top, sample...)
+		}
 		if regexp.MustCompile(`(?i)\+.*(fix|bug|error|patch|resolve|crash)`).Match(diffSample) {
 			cType = "fix"
 		} else {
@@ -945,7 +969,7 @@ func generateCommitMessage(repoRoot string) string {
 		cScope = ""
 	}
 
-	symbolKind, symbolName := detectEnclosingSymbol(repoRoot, files)
+	symbolKind, symbolName := detectEnclosingSymbol(repoRoot, changes)
 	if symbolKind == "test" {
 		cType = "test"
 	}
@@ -968,15 +992,15 @@ func generateCommitMessage(repoRoot string) string {
 		} else if strings.HasPrefix(statuses[0], "D") {
 			action = "remove"
 		}
-		subject = fmt.Sprintf("%s %s", action, filepath.Base(files[0]))
+		subject = fmt.Sprintf("%s %s", action, displayPath(filepath.Base(files[0])))
 	} else if len(files) <= 3 {
 		var baseNames []string
 		for _, f := range files {
-			baseNames = append(baseNames, filepath.Base(f))
+			baseNames = append(baseNames, displayPath(filepath.Base(f)))
 		}
 		subject = "update " + strings.Join(baseNames, ", ")
 	} else {
-		subject = fmt.Sprintf("update %s, %s (+%d more)", filepath.Base(files[0]), filepath.Base(files[1]), len(files)-2)
+		subject = fmt.Sprintf("update %s, %s (+%d more)", displayPath(filepath.Base(files[0])), displayPath(filepath.Base(files[1])), len(files)-2)
 	}
 
 	if cScope != "" {
