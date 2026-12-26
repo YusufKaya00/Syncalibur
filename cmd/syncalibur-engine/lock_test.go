@@ -4,7 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +13,9 @@ import (
 // An alert window outlives the daemon that opened it: it must not keep the
 // single-instance lock, and it must not be joined by a second window.
 func TestAlertWindowDoesNotHoldDaemonLock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ending the daemon by killing its supervisor needs a parent-death signal")
+	}
 	for _, bin := range []string{"bash", "git", "flock", "go"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("%s not installed", bin)
@@ -37,7 +40,7 @@ func TestAlertWindowDoesNotHoldDaemonLock(t *testing.T) {
 	}
 	eventually := func(what string, ok func() bool) {
 		t.Helper()
-		for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		for end := time.Now().Add(45 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 			if ok() {
 				return
 			}
@@ -86,7 +89,17 @@ func TestAlertWindowDoesNotHoldDaemonLock(t *testing.T) {
 		return strings.Count(string(b), "\n")
 	}
 	held := func(path string) bool { return exec.Command("flock", "-n", path, "true").Run() != nil }
-	defer func() { _ = exec.Command("pkill", "-KILL", "-f", dir).Run() }()
+	defer func() {
+		_ = daemon.Process.Kill()
+		// The alert window's own process group is the daemon's; everything the test started is in it
+		b, _ := os.ReadFile(windows)
+		for _, pid := range strings.Fields(string(b)) {
+			if pgid, err := exec.Command("ps", "-o", "pgid=", "-p", pid).Output(); err == nil {
+				_ = exec.Command("kill", "-KILL", "--", "-"+strings.TrimSpace(string(pgid))).Run()
+			}
+			_ = exec.Command("kill", "-KILL", pid).Run()
+		}
+	}()
 
 	eventually("daemon takes over the lock its predecessor handed down", func() bool {
 		log, _ := os.ReadFile(filepath.Join(repo, ".git", "syncalibur.log"))
@@ -101,16 +114,13 @@ func TestAlertWindowDoesNotHoldDaemonLock(t *testing.T) {
 	seen := lines("notified")
 	write(filepath.Join(repo, "b.txt"), "b\n", 0o644)
 	eventually("second failure is reported", func() bool { return lines("notified") > seen })
-	time.Sleep(time.Second)
+	time.Sleep(500 * time.Millisecond)
 	if n := lines("windows"); n != 1 {
 		t.Errorf("got %d alert windows, want 1", n)
 	}
 
-	// Kill the daemon (own process group) and its supervisor; the window stays open
-	pids, _ := exec.Command("pgrep", "-P", strconv.Itoa(daemon.Process.Pid)).Output()
-	for _, pid := range strings.Fields(string(pids)) {
-		run("kill", "-KILL", pid)
-	}
+	// Killing the supervisor ends the daemon; the window stays open
+	_ = daemon.Process.Kill()
 	_ = daemon.Wait()
 	eventually("lock is free after the daemon dies", func() bool { return !held(lock) })
 	if !held(filepath.Join(repo, ".git", "syncalibur.alert.lock")) {

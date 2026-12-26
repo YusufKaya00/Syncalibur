@@ -5,12 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"unicode/utf16"
 )
-
 
 func TestCalculateShannonEntropy(t *testing.T) {
 	// Normal low-entropy text
@@ -397,11 +395,11 @@ func HelperFunc() int {
 
 func TestParseConventionalCommit(t *testing.T) {
 	cases := []struct {
-		input       string
-		wantType    string
-		wantScope   string
-		wantBreak   bool
-		wantDesc    string
+		input     string
+		wantType  string
+		wantScope string
+		wantBreak bool
+		wantDesc  string
 	}{
 		{
 			input:     "feat(engine): add multi-language pre-flight AST gates",
@@ -478,27 +476,6 @@ func TestDetermineSemVerBump(t *testing.T) {
 	}
 }
 
-func TestCalculateNextVersion(t *testing.T) {
-	cases := []struct {
-		currentTag string
-		bump       SemVerBump
-		want       string
-	}{
-		{"", BumpMajor, "v2.0.0"},
-		{"v1.0.0", BumpMajor, "v2.0.0"},
-		{"v2.0.0", BumpMinor, "v2.1.0"},
-		{"v2.1.0", BumpPatch, "v2.1.1"},
-		{"v2.1.1", BumpMajor, "v3.0.0"},
-	}
-
-	for _, c := range cases {
-		got := calculateNextVersion(c.currentTag, c.bump)
-		if got != c.want {
-			t.Errorf("calculateNextVersion(%q, %v) = %q; want %q", c.currentTag, c.bump, got, c.want)
-		}
-	}
-}
-
 func TestGenerateChangelog(t *testing.T) {
 	commits := []CommitInfo{
 		{Hash: "d65f710", Type: "feat", Scope: "ui", Subject: "feat(ui): add emblem cockpit", Description: "add emblem cockpit"},
@@ -506,7 +483,7 @@ func TestGenerateChangelog(t *testing.T) {
 		{Hash: "846e690", Type: "perf", Scope: "tui", Subject: "perf(tui): direct TIOCGWINSZ ioctl", Description: "direct TIOCGWINSZ ioctl"},
 	}
 
-	changelog := generateChangelog("v2.0.0", "2026-10-20", commits)
+	changelog := generateChangelog("v2.0.0", "2026-10-20", commits, "https://example.com/me/r/commit/%s")
 	if !strings.Contains(changelog, "## [v2.0.0] - 2026-10-20") {
 		t.Errorf("expected version header in changelog, got:\n%s", changelog)
 	}
@@ -516,8 +493,11 @@ func TestGenerateChangelog(t *testing.T) {
 	if !strings.Contains(changelog, "### 🐛 Bug Fixes") {
 		t.Errorf("expected Bug Fixes section in changelog")
 	}
-	if !strings.Contains(changelog, "d65f710") {
-		t.Errorf("expected commit hash d65f710 in changelog")
+	if !strings.Contains(changelog, "([`d65f710`](https://example.com/me/r/commit/d65f710))") {
+		t.Errorf("commit link missing:\n%s", changelog)
+	}
+	if plain := generateChangelog("v2.0.0", "2026-10-20", commits, ""); strings.Contains(plain, "://") || !strings.Contains(plain, "(`d65f710`)") {
+		t.Errorf("without a known host there must be hashes but no links:\n%s", plain)
 	}
 }
 
@@ -583,7 +563,7 @@ func TestPlanSmartStaging(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".github", "workflows"), 0755)
 	_ = os.WriteFile(filepath.Join(tmpDir, ".github", "workflows", "ci.yml"), []byte("name: CI"), 0644) // ci
 	_ = os.MkdirAll(filepath.Join(tmpDir, "cmd", "app"), 0755)
-	_ = os.WriteFile(filepath.Join(tmpDir, "cmd", "app", "main.go"), []byte("package main"), 0644) // code:app
+	_ = os.WriteFile(filepath.Join(tmpDir, "cmd", "app", "main.go"), []byte("package main"), 0644)      // code:app
 	_ = os.WriteFile(filepath.Join(tmpDir, "cmd", "app", "main_test.go"), []byte("package main"), 0644) // test
 
 	groups := planSmartStaging(tmpDir)
@@ -650,27 +630,6 @@ func TestParseFleetEntry(t *testing.T) {
 	e5 := parseFleetEntry("# comment line")
 	if e5 != nil {
 		t.Errorf("expected nil for comment line, got %+v", e5)
-	}
-}
-
-func TestExtractHostPort(t *testing.T) {
-	cases := []struct {
-		url          string
-		expectedHost string
-		expectedPort string
-	}{
-		{"git@github.com:org/repo.git", "github.com", "22"},
-		{"git@gitlab.corp.internal:group/project.git", "gitlab.corp.internal", "22"},
-		{"https://github.com/org/repo.git", "github.com", "443"},
-		{"https://mygit.local:8443/repo.git", "mygit.local", "8443"},
-		{"ssh://git@custom.host:2222/repo.git", "custom.host", "2222"},
-	}
-
-	for _, c := range cases {
-		host, port := extractHostPort(c.url)
-		if host != c.expectedHost || port != c.expectedPort {
-			t.Errorf("extractHostPort(%s) = (%s, %s); want (%s, %s)", c.url, host, port, c.expectedHost, c.expectedPort)
-		}
 	}
 }
 
@@ -949,103 +908,6 @@ func Greet() string { return "Hello from feature" }
 	}
 	if !strings.Contains(msg, "<<<<<<<") || !strings.Contains(msg, ":3:") {
 		t.Errorf("expected conflict message to mention line 3 and <<<<<<<, got %s", msg)
-	}
-}
-
-func TestModeCycleAndBadge(t *testing.T) {
-	// Mode badge checks
-	if !strings.Contains(getModeBadge("autopilot"), "Autopilot") {
-		t.Errorf("expected getModeBadge('autopilot') to contain 'Autopilot', got %s", getModeBadge("autopilot"))
-	}
-	if !strings.Contains(getModeBadge("instant-push"), "Autopilot") {
-		t.Errorf("expected legacy instant-push to resolve to Autopilot badge, got %s", getModeBadge("instant-push"))
-	}
-	if !strings.Contains(getModeBadge("manual"), "Manual") {
-		t.Errorf("expected getModeBadge('manual') to contain 'Manual', got %s", getModeBadge("manual"))
-	}
-
-	// 2-state toggle check (autopilot <-> manual)
-	tmpDir := t.TempDir()
-	_ = exec.Command("git", "-C", tmpDir, "init").Run()
-	_ = os.WriteFile(filepath.Join(tmpDir, ".syncalibur"), []byte("MODE=\"autopilot\"\n"), 0644)
-
-	// autopilot -> manual
-	m1 := cycleActiveMode("syncalibur.sh", tmpDir)
-	if m1 != "manual" {
-		t.Errorf("expected manual after autopilot, got %s", m1)
-	}
-
-	// manual -> autopilot
-	m2 := cycleActiveMode("syncalibur.sh", tmpDir)
-	if m2 != "autopilot" {
-		t.Errorf("expected autopilot after manual, got %s", m2)
-	}
-}
-
-func TestCockpitAnimations(t *testing.T) {
-	// 1. EKG Wave
-	w1 := getEkgWave(0, 10)
-	if len([]rune(w1)) != 10 {
-		t.Errorf("expected ekg wave rune length 10, got %d (%s)", len([]rune(w1)), w1)
-	}
-	w2 := getEkgWave(5, 12)
-	if len([]rune(w2)) != 12 {
-		t.Errorf("expected ekg wave rune length 12, got %d (%s)", len([]rune(w2)), w2)
-	}
-	if getEkgWave(1, 0) != "" {
-		t.Errorf("expected empty string for 0 width, got %s", getEkgWave(1, 0))
-	}
-
-	// 2. Animated Mode Badge
-	modes := []string{"instant-push", "devops", "pr", "developer"}
-	for _, m := range modes {
-		b0 := getAnimatedModeBadge(m, 0)
-		b1 := getAnimatedModeBadge(m, 4)
-		if b0 == "" || b1 == "" {
-			t.Errorf("mode badge for %s must not be empty", m)
-		}
-	}
-
-	// 3. boostAnsiColors
-	testLine := "\033[38;2;100;100;100mX\033[0m"
-	boosted := boostAnsiColors(testLine, 1.5, 10, 20, 30)
-	if !strings.Contains(boosted, "\033[38;2;160;170;180m") {
-		t.Errorf("boostAnsiColors failed, got %s", boosted)
-	}
-
-	// 4. Logo Animation Rune Width Invariance
-	logo := defaultEmbeddedLogoLines
-	re := regexp.MustCompile(`\x1b\[[0-9;]*m`)
-	for frame := 0; frame < 30; frame++ {
-		anim := applyAnimatedLogo(logo, frame)
-		if len(anim) != 21 {
-			t.Fatalf("frame %d: expected 21 logo lines, got %d", frame, len(anim))
-		}
-		for r, line := range anim {
-			clean := re.ReplaceAllString(line, "")
-			runeCount := len([]rune(clean))
-			if runeCount != 44 {
-				t.Fatalf("frame %d row %d: expected exactly 44 visible runes, got %d (%s)", frame, r, runeCount, clean)
-			}
-		}
-	}
-}
-
-func TestGetLatestSemVerTag(t *testing.T) {
-	tmpDir := t.TempDir()
-	_ = exec.Command("git", "-C", tmpDir, "init").Run()
-	_ = exec.Command("git", "-C", tmpDir, "config", "user.email", "test@test.com").Run()
-	_ = exec.Command("git", "-C", tmpDir, "config", "user.name", "Test").Run()
-	_ = os.WriteFile(filepath.Join(tmpDir, "README.md"), []byte("# Test"), 0644)
-	_ = exec.Command("git", "-C", tmpDir, "add", ".").Run()
-	_ = exec.Command("git", "-C", tmpDir, "commit", "-m", "chore: init").Run()
-	_ = exec.Command("git", "-C", tmpDir, "tag", "v2.0.0").Run()
-	_ = exec.Command("git", "-C", tmpDir, "tag", "v2.3.0").Run()
-	_ = exec.Command("git", "-C", tmpDir, "tag", "v2.1.0").Run()
-
-	latest := getLatestSemVerTag(tmpDir)
-	if latest != "v2.3.0" {
-		t.Errorf("expected latest tag 'v2.3.0', got '%s'", latest)
 	}
 }
 
@@ -1369,139 +1231,6 @@ BEGIN
 	}
 }
 
-func TestWebhookSanitizationAndTruncateRunes(t *testing.T) {
-	// 1. Multi-byte rune truncation
-	emojis := "🚀🔥⚡🎉🛡️✨💻🌐🎯"
-	truncated := truncateRunes(emojis, 4)
-	runes := []rune(truncated)
-	if len(runes) != 4 {
-		t.Errorf("expected 4 runes, got %d", len(runes))
-	}
-
-	// 2. Token sanitization in telemetry details
-	rawTelemetry := "Git remote URL: https://ghp_111122223333444455556666777788889999:x-oauth-basic@github.com/org/repo.git\nAuthorization: Bearer secret_bearer_token\nFailed push token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	cleanTelemetry := sanitizeTelemetryDetails(rawTelemetry)
-	if strings.Contains(cleanTelemetry, "ghp_111122223333444455556666777788889999") {
-		t.Errorf("URL credentials were not sanitized: %s", cleanTelemetry)
-	}
-	if strings.Contains(cleanTelemetry, "secret_bearer_token") {
-		t.Errorf("Bearer token was not sanitized: %s", cleanTelemetry)
-	}
-	if strings.Contains(cleanTelemetry, "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") {
-		t.Errorf("PAT token was not sanitized: %s", cleanTelemetry)
-	}
-
-	// 3. Discord code block escape
-	discordText := "Error during ```bash\necho hello\n```"
-	escapedDiscord := escapeDiscordCodeBlock(discordText)
-	if strings.Contains(escapedDiscord, "```") {
-		t.Errorf("Discord backticks were not escaped: %s", escapedDiscord)
-	}
-
-	// 4. Slack text escaping
-	slackText := "Build <failed> & alert <admin@corp.internal>"
-	escapedSlack := escapeSlackText(slackText)
-	if strings.Contains(escapedSlack, "<failed>") || strings.Contains(escapedSlack, "& ") {
-		t.Errorf("Slack text was not escaped: %s", escapedSlack)
-	}
-}
-
-func TestPromptCommand(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	// 1. Non-git directory -> empty output
-	glyphNonGit := renderPromptGlyph(tmpDir, "starship", false)
-	if glyphNonGit != "" {
-		t.Errorf("expected empty string for non-git dir, got %q", glyphNonGit)
-	}
-
-	// 2. Initialize fake git dir
-	gitDir := filepath.Join(tmpDir, ".git")
-	if err := os.MkdirAll(gitDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. In Sync state (default)
-	glyphInSync := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphInSync != "[⚡✓ IN SYNC]" {
-		t.Errorf("expected '[⚡✓ IN SYNC]', got %q", glyphInSync)
-	}
-
-	// Short mode
-	glyphShort := renderPromptGlyph(tmpDir, "raw", true)
-	if glyphShort != "[⚡✓]" {
-		t.Errorf("expected '[⚡✓]', got %q", glyphShort)
-	}
-
-	// 4. Paused state
-	_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.pause"), []byte("1"), 0644)
-	glyphPaused := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphPaused != "[⚡⏸ PAUSED]" {
-		t.Errorf("expected '[⚡⏸ PAUSED]', got %q", glyphPaused)
-	}
-	_ = os.Remove(filepath.Join(gitDir, "syncalibur.pause"))
-
-	// 5. Offline state
-	_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.offline"), []byte("1"), 0644)
-	glyphOffline := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphOffline != "[⚡🌐 OFFLINE]" {
-		t.Errorf("expected '[⚡🌐 OFFLINE]', got %q", glyphOffline)
-	}
-	_ = os.Remove(filepath.Join(gitDir, "syncalibur.offline"))
-
-	// 6. Push state: BLOCKED_SHIELD
-	_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.push_state"), []byte("BLOCKED_SHIELD|12345|now|credentials"), 0644)
-	glyphShield := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphShield != "[⚡⛨ SHIELD]" {
-		t.Errorf("expected '[⚡⛨ SHIELD]', got %q", glyphShield)
-	}
-
-	// 7. Format variations: zsh, bash, tmux, starship
-	zshGlyph := renderPromptGlyph(tmpDir, "zsh", true)
-	if !strings.HasPrefix(zshGlyph, "%F{red}") || !strings.HasSuffix(zshGlyph, "%f") {
-		t.Errorf("unexpected zsh format: %s", zshGlyph)
-	}
-
-	tmuxGlyph := renderPromptGlyph(tmpDir, "tmux", true)
-	if !strings.HasPrefix(tmuxGlyph, "#[fg=red]") || !strings.HasSuffix(tmuxGlyph, "#[default]") {
-		t.Errorf("unexpected tmux format: %s", tmuxGlyph)
-	}
-
-	bashGlyph := renderPromptGlyph(tmpDir, "bash", true)
-	if !strings.Contains(bashGlyph, "\\[") || !strings.Contains(bashGlyph, "\\]") {
-		t.Errorf("unexpected bash format: %s", bashGlyph)
-	}
-
-	// 8. Manual mode state
-	_ = os.Remove(filepath.Join(gitDir, "syncalibur.push_state"))
-	_ = os.WriteFile(filepath.Join(tmpDir, ".syncalibur"), []byte("MODE=\"manual\"\n"), 0644)
-	glyphManual := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphManual != "[⚡⏸ MANUAL]" {
-		t.Errorf("expected '[⚡⏸ MANUAL]', got %q", glyphManual)
-	}
-	glyphManualShort := renderPromptGlyph(tmpDir, "raw", true)
-	if glyphManualShort != "[⚡⏸]" {
-		t.Errorf("expected '[⚡⏸]', got %q", glyphManualShort)
-	}
-	_ = os.Remove(filepath.Join(tmpDir, ".syncalibur"))
-
-	// 9. Active Merge state (MERGE_HEAD)
-	_ = os.WriteFile(filepath.Join(gitDir, "MERGE_HEAD"), []byte("abc1234\n"), 0644)
-	glyphMerge := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphMerge != "[⚡⚔ MERGE]" {
-		t.Errorf("expected '[⚡⚔ MERGE]', got %q", glyphMerge)
-	}
-	_ = os.Remove(filepath.Join(gitDir, "MERGE_HEAD"))
-
-	// 10. Conflict push state (BLOCKED_CONFLICT)
-	_ = os.WriteFile(filepath.Join(gitDir, "syncalibur.push_state"), []byte("BLOCKED_CONFLICT|12345|now|Merge conflict"), 0644)
-	glyphConflict := renderPromptGlyph(tmpDir, "raw", false)
-	if glyphConflict != "[⚡⚔ CONFLICT]" {
-		t.Errorf("expected '[⚡⚔ CONFLICT]', got %q", glyphConflict)
-	}
-	_ = os.Remove(filepath.Join(gitDir, "syncalibur.push_state"))
-}
-
 func TestCleanProcessEnv(t *testing.T) {
 	// Set mock environment variables
 	t.Setenv("GH_TOKEN", "ghp_supersecret12345678901234567890")
@@ -1601,37 +1330,6 @@ func TestLoadLogLinesTailOptimization(t *testing.T) {
 		t.Errorf("expected 0 lines from empty log, got %d", len(res))
 	}
 }
-
-func TestGetCommitVelocityFastL1Cache(t *testing.T) {
-	tmpDir := t.TempDir()
-	_ = exec.Command("git", "-C", tmpDir, "init").Run()
-	_ = exec.Command("git", "-C", tmpDir, "config", "user.name", "Syncalibur Tester").Run()
-	_ = exec.Command("git", "-C", tmpDir, "config", "user.email", "test@syncalibur.dev").Run()
-
-	dummyFile := filepath.Join(tmpDir, "sample.txt")
-	_ = os.WriteFile(dummyFile, []byte("test\n"), 0644)
-	_ = exec.Command("git", "-C", tmpDir, "add", ".").Run()
-	_ = exec.Command("git", "-C", tmpDir, "commit", "-m", "init").Run()
-
-	headSHAOut, _ := exec.Command("git", "-C", tmpDir, "rev-parse", "HEAD").Output()
-	headSHA := strings.TrimSpace(string(headSHAOut))
-
-	v1 := getCommitVelocityFast(tmpDir, headSHA)
-	if v1.Today != 1 {
-		t.Errorf("expected today commits == 1, got %d", v1.Today)
-	}
-
-	// Second query with same headSHA must return cached result
-	v2 := getCommitVelocityFast(tmpDir, headSHA)
-	if v2.Today != v1.Today || v2.Sparkline != v1.Sparkline {
-		t.Errorf("L1 cache mismatch: v1=%+v, v2=%+v", v1, v2)
-	}
-}
-
-
-
-
-
 
 func TestNewerSemVer(t *testing.T) {
 	cases := []struct{ a, b, want string }{

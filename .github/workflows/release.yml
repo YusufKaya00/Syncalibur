@@ -22,20 +22,28 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release
+
+defaults:
+  run:
+    shell: bash # with -e and pipefail: a failing step fails the job
+
 jobs:
   release:
     name: SemVer Release & Asset Broadcast
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUMP: ${{ inputs.bump }}
+      DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Fetch All Tags
-        run: git fetch --tags --force
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -48,19 +56,40 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Build Engine
+      - name: Test
         run: |
-          mkdir -p bin
-          go build -trimpath -ldflags="-s -w" -o bin/syncalibur ./cmd/syncalibur-engine
+          go vet ./...
+          go test ./...
 
-      - name: Run Automated Release Engine
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Pushes commit and tag to main together or fails. Branch protection has to let github-actions[bot] through.
+      - name: Bump, Tag and Push
         run: |
-          FLAGS=""
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
-            FLAGS="--dry-run"
+          before="$(git rev-parse HEAD)"
+          flags=(--draft)
+          [[ "${DRY_RUN}" != "true" ]] || flags=(--dry-run)
+          go run ./cmd/syncalibur-engine release "${BUMP}" "${flags[@]}"
+          tag=""
+          if [[ "$(git rev-parse HEAD)" != "${before}" ]]; then
+            tag="$(git describe --exact-match --match 'v[0-9]*')"
           fi
-          BUMP="${{ github.event.inputs.bump || 'auto' }}"
-          ./bin/syncalibur release "${BUMP}" ${FLAGS}
+          echo "TAG=${tag}" >> "${GITHUB_ENV}"
+
+      # After the bump, so that the binaries report the version they are released as
+      - name: Build Binaries
+        if: env.TAG != ''
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}" arch="${target#*/}" ext=""
+            [[ "${os}" != windows ]] || ext=".exe"
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="-s -w" \
+              -o "dist/syncalibur-engine_${os}_${arch}${ext}" ./cmd/syncalibur-engine
+          done
+          ./dist/syncalibur-engine_linux_amd64 version | grep -F "${TAG}"
+          (cd dist && sha256sum syncalibur-engine_* > checksums.txt)
+
+      - name: Publish
+        if: env.TAG != ''
+        run: |
+          gh release upload "${TAG}" dist/* --clobber
+          gh release edit "${TAG}" --draft=false
