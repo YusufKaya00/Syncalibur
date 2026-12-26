@@ -552,80 +552,97 @@ UPD_TRIGGER_FILE="${GIT_DIR}/syncalibur.upd"
 LAST_PUSH_FILE="${GIT_DIR}/syncalibur.last_push"
 PUSH_STATE_FILE="${GIT_DIR}/syncalibur.push_state"
 
-are_shields_disabled() {
-  local target_repo="${1:-${REPO_ROOT:-.}}"
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || true)"
-  if [[ -z "${g_dir}" ]]; then
-    g_dir="$(git -C "${target_repo}" rev-parse --git-dir 2>/dev/null || echo "${target_repo}/.git")"
-    [[ "${g_dir}" != /* ]] && g_dir="${target_repo}/${g_dir}"
-  fi
-  if [[ -f "${g_dir}/syncalibur.noshield" ]]; then
+# The git directory of a repository, without asking git when it is the one this process works on
+git_dir_of() {
+  local target_repo="${1:-.}" g_dir
+  if [[ "${target_repo}" == "${REPO_ROOT:-}" && -n "${GIT_DIR:-}" ]]; then
+    printf '%s\n' "${GIT_DIR}"
     return 0
   fi
+  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || true)"
+  printf '%s\n' "${g_dir:-${target_repo}/.git}"
+}
+
+are_shields_disabled() {
   if [[ "${SYNCALIBUR_SECRET_SHIELD:-true}" == "false" || "${SYNCALIBUR_SHIELD:-true}" == "false" || "${SYNCALIBUR_DISABLE_SHIELDS:-false}" == "true" ]]; then
     return 0
   fi
-  return 1
+  local target_repo="${1:-${REPO_ROOT:-.}}" g_dir="${GIT_DIR:-}"
+  [[ "${target_repo}" == "${REPO_ROOT:-}" && -n "${g_dir}" ]] || g_dir="$(git_dir_of "${target_repo}")"
+  [[ -f "${g_dir}/syncalibur.noshield" ]]
 }
 
 record_push_state() {
   local state="$1" details="${2:-}" target_repo="${3:-${REPO_ROOT}}"
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || true)"
-  if [[ -z "${g_dir}" ]]; then
-    g_dir="$(git -C "${target_repo}" rev-parse --git-dir 2>/dev/null || echo "${target_repo}/.git")"
-    [[ "${g_dir}" != /* ]] && g_dir="${target_repo}/${g_dir}"
-  fi
-  local now_epoch now_human
+  local g_dir now_epoch now_human head_sha current=""
+  g_dir="$(git_dir_of "${target_repo}")"
   now_epoch="$(date +%s)"
   now_human="$(date '+%H:%M:%S')"
+  details="${details//$'\n'/ }"
 
   if [[ "${state}" == "IN_SYNC" ]]; then
-    local head_sha
+    [[ "${ANNOUNCED_HOLD}" == "all:"* && "${target_repo}" == "${REPO_ROOT}" ]] && return 0
     head_sha="$(git -C "${target_repo}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
     atomic_write_file "${g_dir}/syncalibur.last_push" "${now_epoch}|${now_human}|${head_sha}|${details}"
-    atomic_write_file "${g_dir}/syncalibur.push_state" "IN_SYNC|${now_epoch}|${now_human}|${details}"
-  else
-    atomic_write_file "${g_dir}/syncalibur.push_state" "${state}|${now_epoch}|${now_human}|${details}"
+    # Pushing the rest does not end a hold
+    if [[ "${target_repo}" == "${REPO_ROOT}" ]]; then
+      if (( ${#QUARANTINED[@]} + ${#HELD[@]} > 0 )); then
+        state="$(hold_state)"
+        details="$(hold_details)"
+      elif (( ! HOLDS_KNOWN )); then
+        # Another process (the daemon) found it, and the files it is about may still be there
+        [[ -f "${g_dir}/syncalibur.push_state" ]] && IFS= read -r current < "${g_dir}/syncalibur.push_state"
+        case "${current}" in BLOCKED_SHIELD* | BLOCKED_SYNTAX*) has_changes_in_scope && return 0 ;; esac
+      fi
+    fi
   fi
+  atomic_write_file "${g_dir}/syncalibur.push_state" "${state}|${now_epoch}|${now_human}|${details}"
 }
 
 get_push_status_summary() {
   local target_repo="${1:-${REPO_ROOT}}"
-  local g_dir
-  g_dir="$(git -C "${target_repo}" rev-parse --absolute-git-dir 2>/dev/null || true)"
-  if [[ -z "${g_dir}" ]]; then
-    g_dir="$(git -C "${target_repo}" rev-parse --git-dir 2>/dev/null || echo "${target_repo}/.git")"
-    [[ "${g_dir}" != /* ]] && g_dir="${target_repo}/${g_dir}"
-  fi
-
+  local g_dir remote branch unpushed=0 queued="" s_state="" s_epoch="" s_time="" s_details=""
+  g_dir="$(git_dir_of "${target_repo}")"
   local state_file="${g_dir}/syncalibur.push_state"
   local last_push_file="${g_dir}/syncalibur.last_push"
-  local remote branch unpushed=0
   remote="$(get_remote "${target_repo}" 2>/dev/null || echo "origin")"
   branch="$(get_branch "${target_repo}" 2>/dev/null || echo "main")"
   unpushed="$(unpushed_count "${remote}" "${branch}" "${target_repo}" 2>/dev/null || echo 0)"
+  (( unpushed > 0 )) && queued=" • ${unpushed} unpushed commit(s)"
 
   if [[ -f "${state_file}" ]]; then
-    local s_line s_state s_epoch s_time s_details
-    s_line="$(cat "${state_file}" 2>/dev/null || true)"
-    IFS='|' read -r s_state s_epoch s_time s_details <<< "${s_line}"
+    IFS='|' read -r s_state s_epoch s_time s_details < "${state_file}" || true
+    [[ "${s_epoch}" =~ ^[0-9]+$ ]] || s_epoch=0
     case "${s_state}" in
       BLOCKED_SHIELD)
-        echo -e "${C_RED}⛨ BLOCKED BY SECRET SHIELD${C_RESET} ${C_SLATE}(${s_details})${C_RESET}"
+        echo -e "${C_RED}⛨ BLOCKED BY SECRET SHIELD${C_RESET} ${C_SLATE}(${s_details}${queued})${C_RESET}"
         return 0
         ;;
       BLOCKED_SYNTAX)
-        echo -e "${C_AMBER}▲ BLOCKED BY SYNTAX HOLD${C_RESET} ${C_SLATE}(${s_details})${C_RESET}"
+        echo -e "${C_AMBER}▲ BLOCKED BY SYNTAX HOLD${C_RESET} ${C_SLATE}(${s_details}${queued})${C_RESET}"
+        return 0
+        ;;
+      BLOCKED_CONFLICT)
+        echo -e "${C_RED}✕ BLOCKED BY A MERGE CONFLICT${C_RESET} ${C_SLATE}(${s_details}${queued})${C_RESET}"
+        return 0
+        ;;
+      PAUSED)
+        echo -e "${C_AMBER}▲ PAUSED${C_RESET} ${C_SLATE}(${s_details}${queued})${C_RESET}"
+        return 0
+        ;;
+      OFFLINE)
+        echo -e "${C_AMBER}☁ OFFLINE${C_RESET} ${C_SLATE}(${s_details}${queued})${C_RESET}"
         return 0
         ;;
       PUSHING)
-        echo -e "${C_CYAN}↗ PUSHING TO REMOTE...${C_RESET} ${C_SLATE}(${s_details})${C_RESET}"
-        return 0
+        # Older than any push can take: the process that wrote it was killed
+        if (( $(date +%s) - s_epoch <= PUSH_TIMEOUT * 4 + 60 )); then
+          echo -e "${C_CYAN}↗ PUSHING TO REMOTE...${C_RESET} ${C_SLATE}(${s_details})${C_RESET}"
+          return 0
+        fi
         ;;
       FAILED)
-        echo -e "${C_RED}✕ PUSH FAILED${C_RESET} ${C_SLATE}(${s_details})${C_RESET}"
+        echo -e "${C_RED}✕ PUSH FAILED${C_RESET} ${C_SLATE}(${s_details}${queued})${C_RESET}"
         return 0
         ;;
     esac
@@ -770,13 +787,11 @@ get_remote() {
 
 get_branch() {
   local target_repo="${1:-${REPO_ROOT}}"
-  local b
-  b="$(git -C "${target_repo}" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-  if [[ -n "${b}" && "${b}" != "HEAD" ]]; then
-    echo "${b}"
-    return 0
-  fi
-  return 1
+  local ref
+  # Not --short: with a tag of the same name it answers 'heads/main'
+  ref="$(git -C "${target_repo}" symbolic-ref --quiet HEAD 2>/dev/null || true)"
+  [[ "${ref}" == refs/heads/?* ]] || return 1
+  echo "${ref#refs/heads/}"
 }
 
 parse_remote_url() {
@@ -2508,20 +2523,14 @@ repo_busy() {
 }
 
 unpushed_count() {
-  local remote="$1" branch="$2"
-  if git rev-parse -q --verify "refs/remotes/${remote}/${branch}" >/dev/null 2>&1; then
-    git rev-list --count "refs/remotes/${remote}/${branch}..HEAD" 2>/dev/null || echo 0
-  elif git rev-parse -q --verify "refs/remotes/origin/${branch}" >/dev/null 2>&1; then
-    git rev-list --count "refs/remotes/origin/${branch}..HEAD" 2>/dev/null || echo 0
-  elif git rev-parse -q --verify "refs/remotes/${remote}/HEAD" >/dev/null 2>&1; then
-    git rev-list --count "refs/remotes/${remote}/HEAD..HEAD" 2>/dev/null || echo 0
-  elif git rev-parse -q --verify "refs/remotes/origin/main" >/dev/null 2>&1; then
-    git rev-list --count "refs/remotes/origin/main..HEAD" 2>/dev/null || echo 0
-  elif git rev-parse -q --verify "refs/remotes/origin/master" >/dev/null 2>&1; then
-    git rev-list --count "refs/remotes/origin/master..HEAD" 2>/dev/null || echo 0
-  else
-    git rev-list --count HEAD 2>/dev/null || echo 0
-  fi
+  local remote="$1" branch="$2" target_repo="${3:-.}" base
+  for base in "${remote}/${branch}" "origin/${branch}" "${remote}/HEAD" "origin/main" "origin/master"; do
+    if git -C "${target_repo}" rev-parse -q --verify "refs/remotes/${base}" >/dev/null 2>&1; then
+      git -C "${target_repo}" rev-list --count "refs/remotes/${base}..HEAD" 2>/dev/null || echo 0
+      return 0
+    fi
+  done
+  git -C "${target_repo}" rev-list --count HEAD 2>/dev/null || echo 0
 }
 
 has_changes_in_scope() {
