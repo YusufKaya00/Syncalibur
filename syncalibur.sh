@@ -3778,48 +3778,71 @@ cmd_prompt() {
 }
 
 cmd_pull() {
-  local current_repo=""
-  local abort_flag=0
+  local arg
   for arg in "$@"; do
     case "${arg}" in
-      --abort | abort) abort_flag=1 ;;
-      *) [[ -d "${arg}" ]] && current_repo="${arg}" ;;
+      --abort | abort) cmd_abort; return $? ;;
+      *) is_repo_arg "${arg}" || { usage_error "'pull' does not know '${arg}'."; return 2; } ;;
     esac
   done
+  cd "${REPO_ROOT}" || return 1
 
-  if (( abort_flag )); then
-    cmd_abort "${current_repo}"
-    return $?
-  fi
+  # A conflict that is only about .syncalibur itself is merged automatically
+  auto_resolve_config_conflicts "${REPO_ROOT}" >/dev/null 2>&1 || true
+  assert_git_operable "${REPO_ROOT}" || return 1
 
-  [[ -n "${current_repo}" ]] || current_repo="${REPO_ROOT}"
-  [[ -d "${current_repo}" ]] || current_repo="${PWD}"
-  current_repo="$(cd "${current_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${current_repo}")"
-  cd "${current_repo}" || return 1
-
-  # Attempt auto-resolving config conflicts if already unmerged
-  auto_resolve_config_conflicts "${current_repo}" >/dev/null 2>&1 || true
-
-  assert_git_operable "${current_repo}" || return 1
-
-  local rem branch
-  rem="$(get_remote)"
-  branch="$(get_branch || echo main)"
-  echo -e "${C_CYAN}◈ Syncalibur Safe Pull${C_RESET} [$(basename "${current_repo}") @ ${branch}]"
-  if safe_bidirectional_sync "${rem}" "${branch}" 1; then
-    if [[ -f "${current_repo}/.gitmodules" ]]; then
-      git submodule update --init --recursive 2>/dev/null || true
-    fi
-    echo -e "  ${C_GREEN}✓ Local branch '${branch}' up to date with '${rem}/${branch}'.${C_RESET}"
-    return 0
-  else
-    if auto_resolve_config_conflicts "${current_repo}"; then
-      echo -e "  ${C_GREEN}✓ Automatically resolved configuration conflict in .syncalibur.${C_RESET}"
-      return 0
-    fi
-    echo -e "  ${C_RED}✕ Safe pull failed. Check conflicts or run 'syncalibur abort' to rollback.${C_RESET}"
+  local remote source branch before rc=0 upstream got=0
+  remote="$(get_remote)"
+  branch="$(get_branch)" || return 1
+  echo -e "${C_CYAN}◈ Syncalibur Safe Pull${C_RESET} [$(basename "${REPO_ROOT}") @ ${branch}]"
+  if [[ -z "${remote}" ]]; then
+    echo -e "  ${C_RED}✕ Nothing to pull from: this repository has no remote.${C_RESET} Add one: git remote add origin <url>"
     return 1
   fi
+  source="$(sync_remote)/${branch}"
+  before="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+  if [[ -z "${before}" ]]; then
+    echo -e "  ${C_RED}✕ This repository has no commits yet.${C_RESET} Get the first ones with: git pull ${source/\// }"
+    return 1
+  fi
+
+  # One-way mode is about the background sync; this was asked for
+  BIDIRECTIONAL_SYNC="true"
+  safe_bidirectional_sync "${remote}" "${branch}" 1 || rc=$?
+  if (( rc == 1 )) && auto_resolve_config_conflicts "${REPO_ROOT}"; then
+    rc=0
+  fi
+  case "${rc}" in
+    0) ;;
+    3)
+      echo -e "  ${C_RED}✕ Could not check for new commits: '${source%%/*}' is not reachable, or refused the login. Nothing was changed.${C_RESET}"
+      return 1
+      ;;
+    *)
+      echo -e "  ${C_RED}✕ Not pulled: the remote has new commits that could not be combined with yours.${C_RESET}"
+      echo -e "    ${C_CYAN}syncalibur resolve${C_RESET} shows the files and lets you choose. Your commits are safe."
+      return 1
+      ;;
+  esac
+
+  if ! upstream="$(upstream_ref)"; then
+    echo -e "  ${C_SLATE}• '${branch}' is not on the remote yet; nothing to pull.${C_RESET}"
+    return 0
+  fi
+  if ! git merge-base --is-ancestor "${upstream}" HEAD; then
+    echo -e "  ${C_RED}✕ Not pulled: '${source}' has commits that are not here yet. Details: ${LOG_FILE}${C_RESET}"
+    return 1
+  fi
+  got="$(git rev-list --count "${before}..${upstream}" 2>/dev/null || echo 0)"
+  if (( got == 0 )); then
+    echo -e "  ${C_GREEN}✓ Up to date with '${source}'.${C_RESET}"
+    return 0
+  fi
+  if [[ -f "${REPO_ROOT}/.gitmodules" ]] && ! git submodule update --init --recursive >/dev/null 2>&1; then
+    echo -e "  ${C_AMBER}▲ Pulled, but updating the submodules failed. Run: git submodule update --init --recursive${C_RESET}"
+    return 1
+  fi
+  echo -e "  ${C_GREEN}✓ Pulled ${got} commit(s) from '${source}'.${C_RESET}"
 }
 
 cmd_shield() {
