@@ -1,0 +1,827 @@
+#!/usr/bin/env bash
+# Pull, push, daemon loop and self-update tests. Same harness, options and requirements as tests/e2e.sh.
+#
+#   tests/sync.sh [name...] | --list
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck disable=SC2034
+SELF="${ROOT}/tests/$(basename "${BASH_SOURCE[0]}")"
+# The self-update tests build the engine: not from scratch in every sandbox
+GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+export GOCACHE
+
+# e2e.sh is harness, tests, runner, each under a "# ---- <name>" line: take the first and the last part from there
+harness="$(sed -n '1,/^# -* tests$/p' "${ROOT}/tests/e2e.sh" | grep -vE '^(ROOT|SELF)=')"
+runner="$(sed -n '/^# -* runner$/,$p' "${ROOT}/tests/e2e.sh")"
+[[ -n "${harness}" && -n "${runner}" ]] || { echo "tests/e2e.sh has changed: harness not found" >&2; exit 2; }
+eval "${harness}"
+
+# ------------------------------------------------------------------ helpers
+
+G() { git -C "${DIR[$1]}" "${@:2}"; }
+
+# commit <machine> <file> <text> [message]
+commit() {
+  mkdir -p "$(dirname "${DIR[$1]}/$2")"
+  printf '%s\n' "$3" > "${DIR[$1]}/$2"
+  G "$1" add -f -- "$2"
+  G "$1" commit -qm "${4:-$2}"
+}
+push() { G "$1" push -q origin HEAD:main 2> /dev/null || die "test setup: push from $1 failed"; }
+
+pull() { sync "$1" pull > "${S}/pull.out" 2>&1; }
+save() { sync "$1" save > "${S}/save.out" 2>&1; }
+show() { sed 's/^/    > /' "$1"; }
+
+synced_with() { [[ "$(head_of "${DIR[$1]}")" == "$(head_of "${2:-${R}}" main)" ]]; }
+state_is() { [[ "$(cat "${DIR[$1]}/.git/syncalibur.push_state" 2> /dev/null)" == "$2"* ]]; }
+times_logged() { grep -cF -- "$2" "$(log_of "$1")"; }
+no_operation() { [[ ! -e "${DIR[$1]}/.git/MERGE_HEAD" && ! -d "${DIR[$1]}/.git/rebase-merge" && ! -e "${DIR[$1]}/.git/syncalibur.merging" ]]; }
+
+# wrap_git <shell code>: a git in front of the real one; the code sees the arguments and may exit or fall through
+wrap_git() {
+  local real
+  real="$(command -v git)"
+  printf '#!/bin/bash\n%s\nexec %q "$@"\n' "$1" "${real}" > "${HOME}/.local/bin/git"
+  chmod +x "${HOME}/.local/bin/git"
+}
+# Git before 2.38: no 'merge-tree --write-tree'
+old_git() { wrap_git 'case " $* " in *" merge-tree "*) echo "usage: git merge-tree <base-tree> <branch1> <branch2>" >&2; exit 129 ;; esac'; }
+
+# Functions of syncalibur.sh on their own
+script_function() { sed -n "/^$1() {\$/,/^}\$/p" "${E2E_APP}/syncalibur.sh"; }
+
+# ------------------------------------------------------------------ pull
+
+# A rebase drops what a local merge commit added or resolved
+test_pull_keeps_merge_commit() {
+  G a checkout -qb feat
+  commit a f.md feat
+  G a checkout -q main
+  commit a m.md main
+  G a merge -q --no-commit --no-ff feat > /dev/null 2>&1
+  echo extra > "${DIR[a]}/merged-extra.md"
+  G a add merged-extra.md
+  G a commit -qm "merge feat"
+  commit b b.md b
+  push b
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "the content of the merge commit is gone" file_is a merged-extra.md extra
+  expect "b.md did not arrive" file_is a b.md b
+  expect "merged-extra.md is not on the remote" remote_is merged-extra.md extra
+}
+
+# The end results merge, but a commit in between conflicts
+test_pull_intermediate_conflict() {
+  seed base.md $'one\ntwo\nthree'
+  commit b base.md $'one\ntheirs\nthree'
+  push b
+  commit a base.md $'one\nmine\nthree'
+  commit a base.md $'one\ntheirs\nthree'
+  commit a a.md a
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "a and the remote differ" synced_with a
+  expect "a.md is not on the remote" remote_is a.md a
+}
+
+test_pull_replays_linear() {
+  commit b b.md b
+  push b
+  G a config user.name "Someone Else"
+  commit a a1.md 1 $'first\n\nbody line'
+  commit a a2.md 2 "second ü"
+  G a config --unset user.name
+  local date
+  date="$(G a log -1 --format=%ad)"
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "the history is not linear" test -z "$(G a rev-list --merges HEAD)"
+  expect "messages changed" test "$(G a log -2 --format=%B)" = $'second ü\n\nfirst\n\nbody line'
+  expect "author changed" test "$(G a log -1 --format=%an)" = "Someone Else"
+  expect "author date changed" test "$(G a log -1 --format=%ad)" = "${date}"
+  expect "the tree is dirty" clean a
+  expect "no ref to the state before" test -n "$(head_of "${DIR[a]}" refs/syncalibur/pre-pull)"
+}
+
+# The daemon was killed in the middle of its own rebase: detached HEAD, edits only in the autostash
+test_interrupted_rebase_recovers() {
+  seed held.md $'1\n2\n3'
+  commit b b.md b
+  push b
+  commit a a.md a
+  local head
+  head="$(head_of "${DIR[a]}")"
+  printf '1\n2\n3\nnot committed\n' > "${DIR[a]}/held.md"
+  G a fetch -q
+  printf '#!/bin/sh\nkill -9 $PPID\n' > "${DIR[a]}/.git/hooks/post-checkout"
+  chmod +x "${DIR[a]}/.git/hooks/post-checkout"
+  G a rebase --autostash origin/main > /dev/null 2>&1
+  rm "${DIR[a]}/.git/hooks/post-checkout"
+  expect "test setup: no rebase in progress" test -d "${DIR[a]}/.git/rebase-merge"
+  expect "test setup: HEAD is not detached" not G a symbolic-ref -q HEAD
+  echo "rebase|$(date +%s)|${head}|main|999999999" > "${DIR[a]}/.git/syncalibur.merging"
+  start a
+  wait_for 25 "the edit that was in the autostash on the remote" remote_is held.md $'1\n2\n3\nnot committed'
+  expect "a.md is not on the remote" remote_is a.md a
+  expect "main is not checked out" test "$(G a symbolic-ref HEAD)" = refs/heads/main
+  expect "an operation is still open" no_operation a
+}
+
+# Somebody's own rebase is none of our business
+test_user_rebase_left_alone() {
+  seed s.md x
+  commit b s.md theirs
+  push b
+  commit a s.md mine
+  G a fetch -q
+  G a rebase origin/main > /dev/null 2>&1
+  start a
+  wait_for 15 "the daemon to pause" logged a "paused"
+  holds_for 5 "the rebase stays" test -d "${DIR[a]}/.git/rebase-merge"
+}
+
+# origin is somebody else's project, 'mine' is the fork we push to
+test_configured_remote_only() {
+  git init -q --bare "${S}/srv/mine.git"
+  G a remote add mine "${S}/srv/mine.git"
+  G a push -q mine main
+  set_cfg a 'SYNCALIBUR_REMOTE="mine"'
+  commit a a.md a
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  local pushed
+  pushed="$(head_of "${DIR[a]}")"
+  commit b b.md foreign
+  push b
+  commit a a2.md a2
+  save a || { show "${S}/save.out"; die "the second 'save' failed"; }
+  expect "a pushed commit was rewritten" G a merge-base --is-ancestor "${pushed}" HEAD
+  expect "a commit from origin was pulled" gone a b.md
+  expect "'mine' does not have a's work" synced_with a "${S}/srv/mine.git"
+}
+
+# Commits that are on any other remote keep their ids
+test_published_commits_not_rewritten() {
+  git init -q --bare "${S}/srv/other.git"
+  G a remote add other "${S}/srv/other.git"
+  commit a a.md a
+  G a push -q other main
+  local pushed
+  pushed="$(head_of "${DIR[a]}")"
+  commit b b.md b
+  push b
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "a published commit was rewritten" G a merge-base --is-ancestor "${pushed}" HEAD
+  expect "not on the remote" synced_with a
+}
+
+test_local_urls() {
+  local url
+  for url in "${R}" "file://${R}" "../srv/notes.git"; do
+    G a remote set-url origin "${url}"
+    commit a "a.md" "${url}"
+    save a || { show "${S}/save.out"; die "'save' to ${url} failed"; }
+    expect "${url} did not get the commit" synced_with a
+    G b pull -q 2> /dev/null
+    commit b b.md "${url}"
+    push b
+    pull a || { show "${S}/pull.out"; die "'pull' from ${url} failed"; }
+    expect "nothing pulled from ${url}" file_is a b.md "${url}"
+  done
+}
+
+test_pull_failure_is_reported() {
+  G a remote set-url origin "${S}/srv/not-there.git"
+  pull a && { show "${S}/pull.out"; die "'pull' from a missing repository succeeded"; }
+  expect "'pull' does not say what is wrong" grep -q "Cannot pull from 'origin': .*does not appear to be a git repository" "${S}/pull.out"
+  start a
+  wait_for 25 "an alert after repeated failures" test -f "${DIR[a]}/.git/syncalibur.failure"
+  holds_for 4 "the same error is logged once per process" test "$(times_logged a "Cannot pull from 'origin'")" -le 2
+  G a remote set-url origin "${REMOTE_URL}"
+  wait_for 15 "the alert to be cleared" not test -f "${DIR[a]}/.git/syncalibur.failure"
+}
+
+# A download that needs more than the time limit gets more time on the next try
+test_slow_fetch_gets_through() {
+  wrap_git 'case " $* " in *" fetch "*) sleep 4 ;; esac'
+  set_cfg a 'SYNCALIBUR_PUSH_TIMEOUT=2'
+  commit b b.md b
+  push b
+  start a
+  wait_for 40 "b.md on a" file_is a b.md b
+}
+
+test_pull_keeps_ignored_file() {
+  local how
+  for how in ff diverged; do
+    echo "${how}.md" >> "${DIR[a]}/.git/info/exclude"
+    echo "MY LOCAL NOTES" > "${DIR[a]}/${how}.md"
+    [[ "${how}" == ff ]] || commit a a.md a
+    commit b "${how}.md" remote
+    push b
+    pull a && { show "${S}/pull.out"; die "${how}: 'pull' says it worked"; }
+    expect "${how}: the local file was overwritten" file_is a "${how}.md" "MY LOCAL NOTES"
+    expect "${how}: the message does not name the file" grep -qF "would overwrite local file(s): ${how}.md" "${S}/pull.out"
+    expect "${how}: no alert" grep -qF "${how}.md" "${DIR[a]}/.git/syncalibur.failure"
+    mv "${DIR[a]}/${how}.md" "${DIR[a]}/.git/kept.md"
+    pull a || { show "${S}/pull.out"; die "${how}: 'pull' fails after the file was moved"; }
+    expect "${how}: nothing pulled" file_is a "${how}.md" remote
+  done
+}
+
+# An ignored file in the place of a new folder
+test_pull_keeps_ignored_file_for_folder() {
+  echo "foo" >> "${DIR[a]}/.git/info/exclude"
+  echo "local" > "${DIR[a]}/foo"
+  commit b foo/x.md remote
+  push b
+  pull a && die "'pull' says it worked"
+  expect "the local file is gone" file_is a foo local
+  expect "the message does not name the file" grep -q "local file(s): foo" "${S}/pull.out"
+}
+
+# Untracked again and ignored here: a rebase would write the old version over it on the way
+test_pull_keeps_file_untracked_by_local_commit() {
+  seed .local.md old
+  G a rm -q --cached .local.md
+  echo .local.md > "${DIR[a]}/.gitignore"
+  G a add .gitignore
+  G a commit -qm "stop tracking .local.md"
+  echo "new local text" > "${DIR[a]}/.local.md"
+  commit b b.md b
+  push b
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "the ignored file changed" file_is a .local.md "new local text"
+  expect "b.md did not arrive" file_is a b.md b
+}
+
+test_branch_switch_during_pull() {
+  sed -i.orig 's/DEBOUNCE_WAIT=1/DEBOUNCE_WAIT=4/' "${S}/a.env"
+  G a branch feat
+  commit b b.md b
+  push b
+  echo edit >> "${DIR[a]}/README.md"
+  local feat
+  feat="$(head_of "${DIR[a]}" feat)"
+  sync a pull > "${S}/pull.out" 2>&1 &
+  PIDS+=("$!")
+  local job=$!
+  sleep 3
+  G a checkout -q feat || die "test setup: checkout failed"
+  wait "${job}"
+  expect "feat was changed" test "$(head_of "${DIR[a]}" feat)" = "${feat}"
+  expect "feat is not checked out" test "$(G a symbolic-ref --short HEAD)" = feat
+  expect "'pull' says main is up to date" not grep -q "✓" "${S}/pull.out"
+}
+
+test_pull_tag_named_like_branch() {
+  G a tag main
+  commit b b.md b
+  push b
+  pull a || { show "${S}/pull.out"; die "'pull' failed"; }
+  expect "b.md did not arrive" file_is a b.md b
+}
+
+test_old_git_rebases() {
+  old_git
+  commit b b.md b
+  push b
+  commit a a.md a
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "b.md did not arrive" file_is a b.md b
+  expect "not on the remote" synced_with a
+  expect "the history is not linear" test -z "$(G a rev-list --merges HEAD)"
+}
+
+test_old_git_intermediate_conflict() {
+  old_git
+  test_pull_intermediate_conflict
+  expect "an operation is still open" no_operation a
+}
+
+test_old_git_conflict() {
+  old_git
+  seed s.md x
+  commit b s.md theirs
+  push b
+  commit a s.md mine
+  local head
+  head="$(head_of "${DIR[a]}")"
+  pull a && die "'pull' says it worked"
+  expect "the conflict is not reported" grep -q "Merge conflict with 'origin/main' in: s.md" "${S}/pull.out"
+  expect "HEAD moved" test "$(head_of "${DIR[a]}")" = "${head}"
+  expect "an operation is still open" no_operation a
+  expect "files changed" clean a
+}
+
+# Old git: the rebase needs the working tree, and undoing it resets what an editor saved meanwhile
+test_old_git_save_during_rebase() {
+  old_git
+  seed s.md x
+  seed diary.md v1
+  commit b s.md theirs
+  push b
+  commit a s.md mine
+  printf '#!/bin/sh\necho "autosave" >> diary.md\nrm -f "$0"\n' > "${DIR[a]}/.git/hooks/post-checkout"
+  chmod +x "${DIR[a]}/.git/hooks/post-checkout"
+  pull a
+  local ref
+  ref="$(G a for-each-ref --format='%(refname)' refs/syncalibur/rescue | head -n 1)"
+  [[ -n "${ref}" ]] || { show "${S}/pull.out"; expect "the text saved during the rebase is lost" grep -q autosave "${DIR[a]}/diary.md"; return 0; }
+  expect "the copy does not have the text" grep -q autosave <(G a show "${ref}:diary.md")
+}
+
+# Somebody removed a commit from the remote with a force-push
+test_rewritten_history_followed() {
+  G a pull -q 2> /dev/null
+  commit a leak.md leaked
+  save a || die "test setup: save failed"
+  commit b b.md b
+  G b push -q --force origin main 2> /dev/null
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "the removed commit is back on the remote" not path_ever_pushed leak.md
+  expect "a did not follow" synced_with a
+  expect "no way back to the old state" G a cat-file -e "$(G a for-each-ref --format='%(refname)' refs/syncalibur/before-rewrite | head -n 1):leak.md"
+}
+
+test_rewritten_history_keeps_own_commits() {
+  commit a leak.md leaked
+  save a || die "test setup: save failed"
+  G b push -q --force origin main 2> /dev/null
+  # An IDE that fetches in the background must not hide the change
+  G a fetch -q
+  commit a own.md own
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "the removed commit is back on the remote" not path_ever_pushed leak.md
+  expect "a's own commit is missing" remote_is own.md own
+  expect "a and the remote differ" synced_with a
+}
+
+test_rewritten_history_conflict_not_pushed() {
+  commit a leak.md leaked
+  save a || die "test setup: save failed"
+  G b push -q --force origin main 2> /dev/null
+  commit a leak.md "leaked, edited"
+  save a
+  expect "the removed commit is back on the remote" not path_ever_pushed leak.md
+  expect "a's edit is gone" file_is a leak.md "leaked, edited"
+  expect "no alert" grep -q "was rewritten" "${DIR[a]}/.git/syncalibur.failure"
+}
+
+test_unrelated_history_refused() {
+  git init -q --bare "${S}/srv/wrong.git"
+  git init -q "${S}/w"
+  echo w > "${S}/w/w.md"
+  git -C "${S}/w" add -A
+  git -C "${S}/w" commit -qm w
+  git -C "${S}/w" push -q "${S}/srv/wrong.git" main
+  G a remote set-url origin "${S}/srv/wrong.git"
+  pull a && die "'pull' says it worked"
+  expect "unclear message" grep -q "no common history" "${S}/pull.out"
+  expect "files of the other project arrived" gone a w.md
+}
+
+# Not a rewritten history: the new URL is a mirror that is behind
+test_url_changed_to_older_mirror() {
+  git clone -q --bare "${R}" "${S}/srv/mirror.git"
+  commit a a.md a
+  save a || die "test setup: save failed"
+  G a remote set-url origin "${S}/srv/mirror.git"
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "a.md was taken away" file_is a a.md a
+  expect "the mirror did not get a.md" synced_with a "${S}/srv/mirror.git"
+}
+
+# ------------------------------------------------------------------ push
+
+two_push_urls() {
+  git init -q --bare "${S}/srv/backup.git"
+  git -C "${S}/seed" push -q "${S}/srv/backup.git" main
+  local m
+  for m in "$@"; do
+    G "${m}" remote add all "${REMOTE_URL}"
+    G "${m}" remote set-url --add --push all "${REMOTE_URL}"
+    G "${m}" remote set-url --add --push all "${S}/srv/backup.git"
+  done
+}
+
+test_backup_url_catches_up() {
+  two_push_urls a b
+  mv "${S}/srv/backup.git" "${S}/srv/gone.git"
+  commit a a.md a
+  save a && die "'save' says it worked although the backup got nothing"
+  expect "the first remote did not get the commit" synced_with a
+  expect "status claims to be in sync" not state_is a IN_SYNC
+  expect "the message does not name the backup" grep -q "backup.*does not appear to be a git repository" "$(log_of a)"
+  mv "${S}/srv/gone.git" "${S}/srv/backup.git"
+  # b was a commit behind: the backup must not get a version that b has to rewrite
+  commit b b.md b
+  save b || { show "${S}/save.out"; die "'save' on b failed"; }
+  start a
+  wait_for 25 "both remotes to have the same" eval 'synced_with a && synced_with a "${S}/srv/backup.git"'
+  wait_for 10 "the state to be in sync" state_is a IN_SYNC
+  expect "b.md missing on the backup" git -C "${S}/srv/backup.git" cat-file -e main:b.md
+}
+
+test_diverged_backup_named() {
+  two_push_urls a
+  git clone -q "${S}/srv/backup.git" "${S}/k" 2> /dev/null
+  echo k > "${S}/k/k.md"
+  git -C "${S}/k" add -A
+  git -C "${S}/k" commit -qm k
+  git -C "${S}/k" push -q origin main
+  commit a a.md a
+  save a && die "'save' says it worked"
+  expect "the first remote did not get the commit" synced_with a
+  expect "status claims to be in sync" state_is a FAILED
+  expect "the backup is not named" grep -q "failed for 1 of 2 targets: .*backup: it has commits that the others don't have" "$(log_of a)"
+}
+
+test_http_error_is_not_offline() {
+  command -v python3 > /dev/null 2>&1 || exit 0
+  cat > "${S}/server.py" <<'PY'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_error(403)
+    def log_message(self, *a):
+        pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(s.server_port, flush=True)
+s.serve_forever()
+PY
+  python3 -I "${S}/server.py" > "${S}/http.port" 2> /dev/null &
+  PIDS+=("$!")
+  wait_for 10 "the http server" test -s "${S}/http.port"
+  export no_proxy=127.0.0.1 NO_PROXY=127.0.0.1
+  G a remote set-url origin "http://127.0.0.1:$(cat "${S}/http.port")/me/notes.git"
+  commit a a.md a
+  save a && die "'save' says it worked"
+  expect "no failure report" grep -q "403" "${DIR[a]}/.git/syncalibur.failure"
+  expect "counts as offline" not test -f "${DIR[a]}/.git/syncalibur.offline"
+}
+
+test_reconnect_flushes_soon() {
+  sed -i.orig '/RETRY_BASE\|RETRY_MAX\|PULL_INTERVAL/d' "${S}/a.env"
+  start a
+  net_down
+  echo one > "${DIR[a]}/one.txt"
+  wait_for 25 "the offline state" state_is a OFFLINE
+  sleep 25 # long enough for the old backoff to reach a minute
+  net_up
+  wait_for 28 "the queue to be pushed" remote_is one.txt one
+  expect "the offline notice was repeated" test "$(times_logged a "Offline Shield")" -eq 1
+  wait_for 5 "the state to be in sync" state_is a IN_SYNC
+}
+
+# The probe can be wrong for ever (proxy, firewall): git itself has the last word
+test_wrong_probe_does_not_veto() {
+  export SYNCALIBUR_PROBE_VETO_SECONDS=4
+  cat > "${S}/proxy" <<EOF2
+#!/bin/bash
+exec 3<> /dev/tcp/127.0.0.1/${PORT}
+cat <&3 &
+cat >&3
+wait
+EOF2
+  chmod +x "${S}/proxy"
+  G a config core.gitProxy "${S}/proxy"
+  G a remote set-url origin "git://notes.invalid/notes.git"
+  start a
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 40 "a push although the probe fails" remote_is x.txt x
+  echo y > "${DIR[a]}/y.txt"
+  wait_for 15 "the next push without another wait" remote_is y.txt y
+}
+
+test_core_sshcommand() {
+  printf '#!/bin/sh\necho "$@" > "%s"\nexit 1\n' "${S}/ssh.args" > "${HOME}/.local/bin/ssh"
+  printf '#!/bin/sh\necho "$@" > "%s"\nexit 1\n' "${S}/workssh.args" > "${S}/workssh"
+  chmod +x "${S}/workssh"
+  G a remote set-url origin "git@git-work:me/notes.git"
+  G a config core.sshCommand "ssh -i ${S}/work-key"
+  pull a
+  expect "the key from core.sshCommand is not used" grep -q -- "-i ${S}/work-key" "${S}/ssh.args"
+  expect "ssh may ask for a password" grep -q "BatchMode=yes" "${S}/ssh.args"
+  G a config core.sshCommand "${S}/workssh"
+  pull a
+  expect "the wrapper from core.sshCommand is not used" test -s "${S}/workssh.args"
+}
+
+test_remote_option_injection() {
+  set_cfg a "SYNCALIBUR_REMOTE=\"--receive-pack=touch ${S}/pwned;false\""
+  commit a a.md a
+  save a
+  expect "a remote name was run as a command" not test -e "${S}/pwned"
+  expect "origin did not get the commit" remote_is a.md a
+  : > "${S}/a.env"
+  printf 'SYNCALIBUR_REPO_PATH="%s"\nSYNCALIBUR_REMOTE="%s"\n' "${DIR[a]}" "${S}/srv/evil.git" > "${S}/a.env"
+  git init -q --bare "${S}/srv/evil.git"
+  commit a a2.md a
+  save a
+  expect "a URL as remote name got the commits" not git -C "${S}/srv/evil.git" rev-parse -q --verify main
+}
+
+test_no_remote_is_no_failure() {
+  G a remote remove origin
+  start a
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 25 "the notice" logged a "No remote to push to"
+  expect "x.txt is not committed" G a cat-file -e HEAD:x.txt
+  echo y > "${DIR[a]}/y.txt"
+  wait_for 25 "the second commit" G a cat-file -e HEAD:y.txt
+  sleep 3
+  expect "the notice was repeated" test "$(times_logged a "No remote to push to")" -eq 1
+  expect "reported as a failure" not logged a "Push failed"
+  expect "failure report written" not test -f "${DIR[a]}/.git/syncalibur.failure"
+  G a remote add origin "${REMOTE_URL}"
+  wait_for 40 "the commits after a remote was added" remote_is y.txt y
+}
+
+test_submodule_problem_named() {
+  git config --global protocol.file.allow always
+  git init -q --bare "${S}/srv/sub.git"
+  git clone -q "${S}/srv/sub.git" "${S}/sub" 2> /dev/null
+  echo s > "${S}/sub/s.md"
+  git -C "${S}/sub" add -A
+  git -C "${S}/sub" commit -qm s
+  git -C "${S}/sub" push -q origin main
+  G a submodule add -q "${S}/srv/sub.git" "my sub"
+  G a commit -qm "add submodule"
+  G a push -q origin main 2> /dev/null
+  git -C "${DIR[a]}/my sub" checkout -q --detach
+  echo s2 > "${DIR[a]}/my sub/s.md"
+  git -C "${DIR[a]}/my sub" commit -qam s2
+  G a commit -qam "bump"
+  save a && die "'save' says it worked"
+  expect "the submodule is not named" grep -q "submodule 'my sub' has commits that are not on its own remote" "$(log_of a)"
+}
+
+test_protected_branch_keeps_upstream() {
+  cat > "${R}/hooks/pre-receive" <<'EOF2'
+#!/bin/sh
+while read -r _ _ ref; do
+  if [ "${ref}" = refs/heads/main ]; then echo "error: GH006: Protected branch update failed for refs/heads/main."; exit 1; fi
+done
+EOF2
+  chmod +x "${R}/hooks/pre-receive"
+  start a
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 25 "the pull request" logged a "Opened templated Pull Request"
+  expect "main follows the pull request branch" test "$(G a config branch.main.merge)" = refs/heads/main
+  sleep 18 # one full check
+  expect "a second pull request for the same commit" test "$(git -C "${R}" for-each-ref 'refs/heads/sync/*' | wc -l)" -eq 1
+}
+
+# ------------------------------------------------------------------ daemon
+
+test_pause_keeps_queued_commits() {
+  sed -i.orig 's/BURST_COOLDOWN=1/BURST_COOLDOWN=6/' "${S}/a.env"
+  start a
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 25 "the commit" G a cat-file -e HEAD:x.txt
+  sync a pause > /dev/null
+  wait_for 10 "the pause" logged a "Paused by user"
+  expect "test setup: pushed before the pause" not on_remote x.txt
+  sync a resume > /dev/null
+  wait_for 25 "the commit after resume" remote_is x.txt x
+}
+
+test_blocked_pull_commits_and_recovers() {
+  make_conflict
+  echo local > "${DIR[b]}/local.txt"
+  wait_for 25 "a local commit during the conflict" eval 'G b cat-file -e HEAD:local.txt 2> /dev/null'
+  expect "pushed during a conflict" not on_remote local.txt
+  expect "the conflict was logged again" test "$(times_logged b "Merge conflict with")" -eq 1
+  # The other side gives in
+  printf 'one\nfrom b\nthree\n' > "${DIR[a]}/story.txt"
+  wait_for 45 "b's commits once the conflict is gone" remote_is local.txt local
+  wait_for 10 "the state to be in sync" state_is b IN_SYNC
+  expect "the failure report is still there" not test -f "${DIR[b]}/.git/syncalibur.failure"
+}
+
+test_failed_commit_retried() {
+  printf '#!/bin/sh\nexit 1\n' > "${DIR[a]}/.git/hooks/pre-commit"
+  chmod +x "${DIR[a]}/.git/hooks/pre-commit"
+  start a
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 15 "the failed commit" logged a "failed"
+  sleep 2
+  rm "${DIR[a]}/.git/hooks/pre-commit"
+  wait_for 35 "the retry without a new edit" remote_is x.txt x
+}
+
+test_stop_during_push() {
+  printf '#!/bin/sh\nsleep 30\n' > "${DIR[a]}/.git/hooks/pre-push"
+  chmod +x "${DIR[a]}/.git/hooks/pre-push"
+  start a
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 25 "the push to start" logged a "Pushing 'main'"
+  sleep 1
+  kill -TERM "${DAEMON[a]}"
+  wait_for 4 "the daemon to stop during a push" not kill -0 "${DAEMON[a]}"
+  wait_for 4 "the push to end with it" eval '! ps -A -o args= | grep -F "${DIR[a]}/.git/hooks/pre-push" | grep -qv grep; ! ps -A -o args= | grep "[p]re-push" | grep -qF "${S}"'
+  rm "${DIR[a]}/.git/hooks/pre-push"
+  start a
+  wait_for 25 "the commit after a restart" remote_is x.txt x
+}
+
+test_supervisor_killed() {
+  start a
+  local child
+  child="$(children_of "${DAEMON[a]}")"
+  PIDS+=("${child}")
+  kill -KILL "${DAEMON[a]}"
+  wait_for 8 "the daemon to notice that its supervisor is gone" logged a "Syncalibur stopped"
+}
+
+test_repo_folder_replaced() {
+  start a
+  mv "${DIR[a]}" "${S}/old-a"
+  sleep 3
+  git clone -q "${REMOTE_URL}" "${DIR[a]}" 2> /dev/null
+  wait_for 20 "the daemon to start over" logged a "Poll: "
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 25 "an edit in the new folder" remote_is x.txt x
+  wait_for 10 "the daemon to settle" state_is a IN_SYNC
+  sleep 1
+  # Only .git replaced
+  mv "${DIR[a]}/.git" "${S}/old-git"
+  git clone -q --no-checkout "${REMOTE_URL}" "${S}/fresh" 2> /dev/null
+  mv "${S}/fresh/.git" "${DIR[a]}/.git"
+  git -C "${DIR[a]}" reset -q
+  wait_for 20 "the daemon to start over again" logged a "Poll: "
+  echo y > "${DIR[a]}/y.txt"
+  wait_for 25 "an edit after .git was replaced" remote_is y.txt y
+}
+
+test_stalled_is_reported() {
+  export SYNCALIBUR_STALL_ALERT_SECONDS=3
+  start a
+  G a checkout -q --detach
+  wait_for 15 "the PAUSED state" state_is a "PAUSED"
+  wait_for 5 "the alert" grep -qs "no branch is checked out" "${DIR[a]}/.git/syncalibur.failure"
+  G a checkout -q main
+  wait_for 10 "the alert to be cleared" not test -f "${DIR[a]}/.git/syncalibur.failure"
+  expect "still PAUSED" not state_is a "PAUSED"
+}
+
+test_manual_mode_logs_once() {
+  set_cfg a 'SYNCALIBUR_MODE="manual"'
+  start a
+  wait_for 10 "the notice" logged a "Manual mode active"
+  sleep 5
+  expect "the notice is repeated" test "$(times_logged a "Manual mode active")" -eq 1
+}
+
+test_sync_trigger_survives_busy_git() {
+  set_cfg a 'SYNCALIBUR_MODE="manual"'
+  start a
+  echo x > "${DIR[a]}/x.txt"
+  : > "${DIR[a]}/.git/index.lock"
+  sync a sync > /dev/null
+  sleep 3
+  rm "${DIR[a]}/.git/index.lock"
+  wait_for 20 "the requested sync" remote_is x.txt x
+}
+
+test_watcher_error_falls_back() {
+  printf '#!/bin/sh\necho x >> "%s"\necho "Failed to watch .; upper limit on inotify watches reached!" >&2\nexit 1\n' "${S}/calls" > "${HOME}/.local/bin/inotifywait"
+  chmod +x "${HOME}/.local/bin/inotifywait"
+  start a
+  sleep 2
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 25 "a sync without a watcher" remote_is x.txt x
+  expect "the hint is missing" test "$(times_logged a "max_user_watches")" -eq 1
+  expect "the broken watcher is called again and again" test "$(wc -l < "${S}/calls")" -lt 10
+}
+
+test_fswatch_arguments() {
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\nexit 0\n' "${S}/args" > "${HOME}/.local/bin/fswatch"
+  chmod +x "${HOME}/.local/bin/fswatch"
+  local re w="${S}/build/my.notes" f
+  mkdir -p "${w}"
+  # shellcheck disable=SC2034
+  (
+    PATH="${HOME}/.local/bin:${PATH}" GIT_DIR="${S}" SYNC_TRIGGER_FILE=/nonexistent UPD_TRIGGER_FILE=/nonexistent
+    FS_WATCHER=fswatch WATCH_PATH="${w}" SCOPE=. WATCHER_ERRORS=0 RUNNING_CHILD_PID="" DAEMON_RUNNING=1
+    export PATH
+    eval "$(script_function run_with_timeout)"
+    eval "$(script_function wait_for_fs_change)"
+    wait_for_fs_change 3
+  )
+  expect "-t is no timeout" not grep -qx -- "-t" "${S}/args"
+  expect "extended regular expressions are off" grep -qx -- "-E" "${S}/args"
+  re="$(grep -A1 -x -- "-e" "${S}/args" | tail -n 1)"
+  for f in ".git/index" "a/node_modules/x" "a.txt~"; do
+    expect "${f} is not excluded" grep -qE -- "${re}" <<< "${w}/${f}"
+  done
+  for f in "dist/x" "a~b.md" "note.md"; do
+    expect "${f} is excluded" not grep -qE -- "${re}" <<< "${w}/${f}"
+  done
+}
+
+# Stock macOS has no 'timeout'
+test_run_without_timeout_command() {
+  local code
+  code="$(script_function kill_process_tree; script_function stop_running_child; script_function run_with_timeout)"
+  cat > "${S}/t.sh" <<EOF2
+timeout() { return 127; }
+command() { [[ "\$*" == *timeout* ]] && return 1; builtin command "\$@"; }
+RUNNING_CHILD_PID=""
+${code}
+for i in 1 2 3 4 5; do
+  start=\${SECONDS}
+  out="\$(run_with_timeout 8 echo pushed)" || exit 1
+  [[ "\${out}" == pushed ]] || exit 2
+  (( SECONDS - start < 3 )) || exit 3
+done
+start=\${SECONDS}
+rc=0
+out="\$(run_with_timeout 2 bash -c 'sleep 7.77; true')" || rc=\$?
+(( rc == 124 )) || exit 4
+(( SECONDS - start < 5 )) || exit 5
+rc=0
+run_with_timeout 5 bash -c 'exit 3' || rc=\$?
+(( rc == 3 )) || exit 6
+EOF2
+  local rc=0
+  bash "${S}/t.sh" || rc=$?
+  expect "failed at step ${rc}" test "${rc}" -eq 0
+  wait_for 3 "the whole process tree to end" not eval 'ps -A -o args= | grep -q "[s]leep 7.77"'
+}
+
+# ------------------------------------------------------------------ self-update
+
+# An installed clone of Syncalibur with its own upstream; machine a and b run from it
+self_install() {
+  git init -q --bare "${S}/srv/self.git"
+  git clone -q "${S}/srv/self.git" "${S}/self" 2> /dev/null
+  cp -R "${E2E_APP}/syncalibur.sh" "${E2E_APP}/go.mod" "${E2E_APP}/cmd" "${S}/self/"
+  printf 'bin/\nsyncalibur.env\nassets/\n' > "${S}/self/.gitignore"
+  git -C "${S}/self" add -A
+  git -C "${S}/self" commit -qm v1
+  git -C "${S}/self" push -q origin main
+  git clone -q "${S}/srv/self.git" "${S}/dev" 2> /dev/null
+  mkdir "${S}/self/bin"
+  cp "${E2E_APP}/bin/syncalibur" "${S}/self/bin/syncalibur"
+  local m
+  for m in a b; do
+    set_cfg "${m}" 'SYNCALIBUR_SELF_AUTO_UPDATE="true"'
+    sed -i.orig '/SELF_AUTO_UPDATE="false"/d' "${S}/${m}.env"
+  done
+  E2E_APP="${S}/self"
+}
+
+release_self() {
+  git -C "${S}/dev" add -A
+  git -C "${S}/dev" commit -qm "$1"
+  git -C "${S}/dev" push -q origin main
+}
+
+test_self_update_reloads_fleet() {
+  self_install
+  start a b
+  sed -i.orig 's/● Syncalibur started\./● Syncalibur v-next started./' "${S}/dev/syncalibur.sh"
+  rm "${S}/dev/syncalibur.sh.orig"
+  printf '\n// v-next\n' >> "${S}/dev/cmd/syncalibur-engine/main.go"
+  release_self "v-next"
+  touch "${DIR[a]}/.git/syncalibur.upd"
+  wait_for 90 "a to run the new version" logged a "v-next started"
+  wait_for 30 "b to run the new version" logged b "v-next started"
+  expect "the engine is gone" "${S}/self/bin/syncalibur" version > /dev/null
+  expect "the supervisor changed" kill -0 "${DAEMON[a]}"
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 25 "a to go on syncing" file_is b x.txt x
+}
+
+test_self_update_broken_build() {
+  self_install
+  start a
+  local before head
+  before="$(cksum < "${S}/self/bin/syncalibur")"
+  head="$(head_of "${S}/self")"
+  echo "this is not go" >> "${S}/dev/cmd/syncalibur-engine/main.go"
+  release_self broken
+  touch "${DIR[a]}/.git/syncalibur.upd"
+  wait_for 60 "the failed update" logged a "does not build here"
+  expect "the engine was removed or changed" test "$(cksum < "${S}/self/bin/syncalibur")" = "${before}"
+  expect "the clone moved to the broken version" test "$(head_of "${S}/self")" = "${head}"
+  expect "leftovers of the build" test "$(find "${S}/self/bin" -name '*.new*' | wc -l)" -eq 0
+}
+
+test_self_update_leaves_local_commits() {
+  self_install
+  start a
+  echo mine >> "${S}/self/go.mod.notes"
+  git -C "${S}/self" add -A
+  git -C "${S}/self" commit -qm mine
+  local head
+  head="$(head_of "${S}/self")"
+  echo docs > "${S}/dev/docs.md"
+  release_self docs
+  touch "${DIR[a]}/.git/syncalibur.upd"
+  wait_for 30 "the report" logged a "has commits of its own"
+  expect "local commits were rewritten" test "$(head_of "${S}/self")" = "${head}"
+}
+
+eval "${runner}"
