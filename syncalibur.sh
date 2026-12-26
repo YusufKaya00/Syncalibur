@@ -393,44 +393,130 @@ derive_settings() {
 }
 derive_settings
 
-resolve_default_watch_fallback() {
-  local fallback
-  if fallback="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null)"; then
-    printf '%s\n' "${fallback}"
-  else
-    resolve_path "${SCRIPT_DIR}"
+# Which repository is this command about?
+#   1. an explicit path argument      syncalibur status ~/notes
+#   2. the repository you are in      cd ~/notes && syncalibur save
+#   3. the configured repository      SYNCALIBUR_REPO_PATH
+# Commands about the installed service (install, start, stop, run, fleet, ...) always mean the configured one.
+# Everything below (state files, .syncalibur, scope) is derived from the answer, so a command can't read one
+# repository's state and act on another.
+SYNCALIBUR_CMD="${1:-}"
+HELP_REQUESTED=0
+for arg in "$@"; do
+  [[ "${arg}" == "-h" || "${arg}" == "--help" ]] && HELP_REQUESTED=1
+  [[ "${arg}" == "--" ]] && break
+done
+[[ "${SYNCALIBUR_CMD}" == "help" || -z "${SYNCALIBUR_CMD}" ]] && HELP_REQUESTED=1
+
+# Prints the repository a command names or runs in; returns 1 for "use the configured one", 2 for a bad path.
+resolve_command_repo() {
+  local cmd="${1:-}" arg path top
+  shift || true
+  case "${cmd}" in
+    save | quicksave | push | commit | check | preflight | shield | shields | noshield | undo | recover | redo | prompt \
+      | checkpoint | checkpoints | release | tidy | mode | hook | status | ui | watch | logs | log | doctor | pr | pull \
+      | sync | pause | resume | abort | resolve | alert | commit-msg) ;;
+    *) return 1 ;;
+  esac
+
+  for arg in "$@"; do
+    case "${arg}" in
+      -*) continue ;;
+      /* | . | .. | ./* | ../* | "~" | "~/"*) ;;
+      *)
+        # 'syncalibur save notes' is a message, even next to a folder called notes
+        case "${cmd}" in save | quicksave | push | commit | mode | hook | pr | release) continue ;; esac
+        [[ -d "${arg}" ]] || continue
+        ;;
+    esac
+    path="$(normalize_path_input "${arg}")"
+    if [[ ! -d "${path}" ]]; then
+      # A message may start with a path ('save "/etc notes"'); anything else is a typo worth reporting
+      case "${cmd}" in save | quicksave | push | commit) continue ;; esac
+      echo "✕ '${arg}' is not a folder." >&2
+      return 2
+    fi
+    if ! top="$(git -C "${path}" rev-parse --show-toplevel 2>/dev/null)"; then
+      echo "✕ '${arg}' is not inside a git repository." >&2
+      return 2
+    fi
+    printf '%s\n' "${top}"
+    return 0
+  done
+
+  top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
+  # Looking at things from inside the install folder (README: 'cd ~/Syncalibur; ./syncalibur.sh status') means the
+  # configured repository, unless Syncalibur's own clone is being watched as well.
+  if [[ -n "${SELF_REPO_ROOT}" && "$(resolve_path "${top}")" == "$(resolve_path "${SELF_REPO_ROOT}")" ]]; then
+    case "${cmd}" in
+      status | ui | watch | logs | log | doctor | alert | prompt)
+        [[ -f "$(git -C "${top}" rev-parse --absolute-git-dir)/syncalibur.log" ]] || return 1
+        ;;
+    esac
   fi
+  printf '%s\n' "${top}"
 }
 
 WATCH_PATH="${SYNCALIBUR_REPO_PATH:-${SYNCALIBUR_REPO_DIR:-${AUTO_SYNC_REPO_PATH:-}}}"
+WATCH_PATH_CONFIGURED=0
 if [[ -n "${WATCH_PATH}" ]]; then
+  WATCH_PATH_CONFIGURED=1
   WATCH_PATH="$(normalize_path_input "${WATCH_PATH}")"
   [[ "${WATCH_PATH}" == /* ]] || WATCH_PATH="$(dirname "${CONFIG_FILE:-${SCRIPT_PATH}}")/${WATCH_PATH}"
-  if [[ ! -d "${WATCH_PATH}" ]]; then
-    FALLBACK_WATCH_PATH="$(resolve_default_watch_fallback)"
-    echo "▲  Configured SYNCALIBUR_REPO_PATH ('${WATCH_PATH}') not found on this machine; automatically using '${FALLBACK_WATCH_PATH}'." >&2
-    WATCH_PATH="${FALLBACK_WATCH_PATH}"
-  fi
 else
-  WATCH_PATH="$(resolve_default_watch_fallback)"
+  WATCH_PATH="${SELF_REPO_ROOT:-${SCRIPT_DIR}}"
+fi
+
+# Commands that must work even when the configured repository is missing or not a git repository
+repo_is_optional() {
+  (( HELP_REQUESTED )) && return 0
+  case "${SYNCALIBUR_CMD}" in
+    version | --version | -v | uninstall | fleet | notify | telegram-test | webhook-test) return 0 ;;
+  esac
+  return 1
+}
+
+command_repo_rc=0
+COMMAND_REPO="$(resolve_command_repo "$@")" || command_repo_rc=$?
+if (( command_repo_rc == 2 )) && (( ! HELP_REQUESTED )); then
+  exit 2
+elif (( command_repo_rc == 0 )); then
+  COMMAND_REPO="$(resolve_path "${COMMAND_REPO}")"
+  # Inside the configured repository, keep a configured subfolder as the scope
+  if [[ ! -d "${WATCH_PATH}" ]] || [[ "$(resolve_path "$(git -C "${WATCH_PATH}" rev-parse --show-toplevel 2>/dev/null || echo /)")" != "${COMMAND_REPO}" ]]; then
+    WATCH_PATH="${COMMAND_REPO}"
+  fi
+elif [[ ! -d "${WATCH_PATH}" ]] && (( WATCH_PATH_CONFIGURED )) && ! repo_is_optional; then
+  # Never fall back to some other folder: the daemon would commit and push whatever is there
+  if [[ "${SYNCALIBUR_CMD}" == "run" ]]; then
+    echo "▲  Watched folder '${WATCH_PATH}' is missing (drive not mounted? renamed?). Waiting for it..." >&2
+    until [[ -d "${WATCH_PATH}" ]]; do sleep 10; done
+    echo "✓  Watched folder '${WATCH_PATH}' is back." >&2
+  else
+    echo "✕ Watched folder '${WATCH_PATH}' (SYNCALIBUR_REPO_PATH in ${CONFIG_FILE:-the environment}) does not exist." >&2
+    echo "  Mount it, or choose another one: syncalibur install /path/to/repo" >&2
+    exit 1
+  fi
 fi
 WATCH_PATH="$(resolve_path "${WATCH_PATH}")"
 
 if ! REPO_ROOT="$(git -C "${WATCH_PATH}" rev-parse --show-toplevel 2>/dev/null)"; then
-  if [[ "${AUTO_CREATE_REMOTE}" == "true" || "${1:-}" == "install" ]]; then
+  if [[ "${SYNCALIBUR_CMD}" == "install" ]] || { [[ "${AUTO_CREATE_REMOTE}" == "true" ]] && ! repo_is_optional; }; then
     echo "✦  '${WATCH_PATH}' is not a git repository yet; initializing with 'git init -b main'..."
     git -C "${WATCH_PATH}" init -b main >/dev/null 2>&1 || {
       git -C "${WATCH_PATH}" init >/dev/null 2>&1
       git -C "${WATCH_PATH}" symbolic-ref HEAD refs/heads/main 2>/dev/null || true
     }
     REPO_ROOT="${WATCH_PATH}"
+  elif repo_is_optional; then
+    REPO_ROOT="${WATCH_PATH:-${SCRIPT_DIR}}"
   else
     echo "✕ '${WATCH_PATH}' is not inside a git repository." >&2
     exit 1
   fi
 fi
 REPO_ROOT="$(resolve_path "${REPO_ROOT}")"
-GIT_DIR="$(git -C "${REPO_ROOT}" rev-parse --absolute-git-dir)"
+GIT_DIR="$(git -C "${REPO_ROOT}" rev-parse --absolute-git-dir 2>/dev/null || echo "${REPO_ROOT}/.git")"
 GIT_COMMON_DIR="$(git -C "${REPO_ROOT}" rev-parse --git-common-dir 2>/dev/null || echo "${GIT_DIR}")"
 [[ "${GIT_COMMON_DIR}" != /* ]] && GIT_COMMON_DIR="$(cd "${REPO_ROOT}/${GIT_COMMON_DIR}" 2>/dev/null && pwd || echo "${GIT_DIR}")"
 
@@ -4878,9 +4964,12 @@ cmd_release() {
   fi
 }
 
+# Plain text: --help must not probe the network or touch the repository
 usage() {
-  print_syncalibur_dashboard
   cat << EOF
+
+  ${C_GOLD}${C_BOLD}Syncalibur${C_RESET} ${SYNCALIBUR_PLATFORM_VERSION} ${C_SLATE}- git autopilot, one way or both${C_RESET}
+
   ${C_GOLD}${C_BOLD}Usage:${C_RESET} syncalibur ${C_CYAN}{push|commit|check|release|version|tidy|mode|hook|install|status|fleet|doctor|logs|...}${C_RESET}
 
   ${C_GOLD}${C_BOLD}Developer Ergonomics & Flight Recorder:${C_RESET}
@@ -4918,6 +5007,11 @@ usage() {
 
 EOF
 }
+
+if (( HELP_REQUESTED )); then
+  usage
+  exit 0
+fi
 
 case "${1:-}" in
   save | quicksave) shift; cmd_save "$@" ;;
@@ -4959,5 +5053,8 @@ case "${1:-}" in
   resolve)    shift; cmd_resolve "$@" ;;
   alert)      cmd_alert "${2:-}" ;;
   run)        run_daemon ;;
-  *)          usage; exit 1 ;;
+  *)
+    echo "✕ Unknown command '${1}'. Run 'syncalibur --help' for the list." >&2
+    exit 2
+    ;;
 esac
