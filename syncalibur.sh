@@ -3970,11 +3970,7 @@ resolve_current_repo_mode() {
 
   # 2. Check repos.list (fleet entry with mode=...)
   if [[ -z "${m}" && -f "${FLEET_LIST_FILE}" ]]; then
-    local fleet_line
-    fleet_line="$(grep -E "^[[:space:]]*${target_repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null | head -n1 || true)"
-    if [[ "${fleet_line}" =~ mode=([a-zA-Z0-9_-]+) ]]; then
-      m="${BASH_REMATCH[1]}"
-    fi
+    fleet_lookup "${target_repo}" && m="${FLEET_MODE}"
   fi
 
   # 3. Check environment variable
@@ -4336,115 +4332,219 @@ cmd_resolve() {
 # Domain 1.1: Multi-Repository Fleet Supervisor (`syncalibur fleet`)
 # ==============================================================================
 
-cmd_fleet() {
-  local subcmd="${1:-status}"
-  local arg="${2:-}"
+fleet_usage() {
+  cat << 'EOF'
+Usage: syncalibur fleet <command>
+  status                                             show all repositories (default)
+  add <path> [--mode=autopilot|manual] [--remote=NAME]
+  remove <path>
+  scan [folder]                                      add every git repository below a folder
+  start | stop                                       start or stop the daemon of each repository
+EOF
+}
 
+# The path as the list stores it; also works for a folder that no longer exists, so that it can be removed
+fleet_target() {
+  local path
+  path="$(normalize_path_input "$1")"
+  resolve_path "${path}" 2>/dev/null && return 0
+  [[ "${path}" == /* ]] || path="${PWD}/${path}"
+  printf '%s\n' "${path%/}"
+}
+
+# Rewrites one entry ($2 = new line, empty = drop it). Comments, order and file permissions stay.
+fleet_rewrite() {
+  local target="$1" entry="$2" line text="" done_once=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if parse_fleet_line "${line}" && same_path "${FLEET_PATH}" "${target}"; then
+      (( done_once )) && continue
+      done_once=1
+      [[ -n "${entry}" ]] || continue
+      line="${entry}"
+    fi
+    text="${text}${line}"$'\n'
+  done < "${FLEET_LIST_FILE}"
+  printf '%s' "${text}" > "${FLEET_LIST_FILE}"
+}
+
+fleet_append() {
+  # The last line may lack its newline
+  if [[ -s "${FLEET_LIST_FILE}" && -n "$(tail -c 1 "${FLEET_LIST_FILE}")" ]]; then
+    printf '\n' >> "${FLEET_LIST_FILE}" || return 1
+  fi
+  printf '%s\n' "$1" >> "${FLEET_LIST_FILE}"
+}
+
+fleet_add() {
+  local path="" target mode="" remote="" entry old_mode old_remote known=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --mode=*) mode="${1#*=}" ;;
+      --remote=*) remote="${1#*=}" ;;
+      --mode | --remote)
+        [[ -n "${2:-}" ]] || { echo "✕ $1 needs a value." >&2; return 2; }
+        [[ "$1" == "--mode" ]] && mode="$2" || remote="$2"
+        shift
+        ;;
+      -*) echo "✕ Unknown option '$1'." >&2; fleet_usage >&2; return 2 ;;
+      *) if [[ -z "${path}" ]]; then path="$1"; else mode="$1"; fi ;;
+    esac
+    shift
+  done
+  [[ -n "${path}" ]] || { fleet_usage >&2; return 2; }
+  case "${mode}" in
+    "" | autopilot | manual) ;;
+    idle | sentinel) mode="manual" ;;
+    # Names from older versions
+    instant-push | instant | stream | continuous | commit-generator | commit-gen | developer | pro | team | devops | infra | k8s | iac | pr | review) mode="autopilot" ;;
+    *) echo "✕ Unknown mode '${mode}': use autopilot or manual." >&2; return 2 ;;
+  esac
+
+  target="$(fleet_target "${path}")"
+  if [[ ! -d "${target}" ]]; then
+    echo "✕ '${path}' does not exist. Nothing was added." >&2
+    return 1
+  fi
+  if is_too_broad_to_watch "${target}"; then
+    echo "✕ Not adding '${target}': everything below it would be committed. Add single projects instead." >&2
+    return 1
+  fi
+  if ! git -C "${target}" rev-parse --show-toplevel >/dev/null 2>&1; then
+    git -C "${target}" init -b main >/dev/null 2>&1 || git -C "${target}" init >/dev/null 2>&1 \
+      || { echo "✕ '${target}' is not a git repository and 'git init' failed there." >&2; return 1; }
+    echo "✦ '${target}' was not a git repository; ran 'git init'."
+  fi
+  if [[ -n "${remote}" ]] && ! is_known_remote "${remote}" "${target}"; then
+    echo "✕ '${target}' has no remote called '${remote}'." >&2
+    return 1
+  fi
+
+  fleet_lookup "${target}" && known=1
+  old_mode="${FLEET_MODE}" old_remote="${FLEET_REMOTE}"
+  mode="${mode:-${old_mode}}"
+  remote="${remote:-${old_remote}}"
+  entry="${target}${mode:+ [mode=${mode}]}${remote:+ [remote=${remote}]}"
+  if ! parse_fleet_line "${entry}" || [[ "${FLEET_PATH}" != "${target}" || "${entry}" == *$'\n'* ]]; then
+    echo "✕ The fleet list can't store this path: ${target}" >&2
+    return 1
+  fi
+  if (( known )); then
+    if [[ "${mode}${remote}" == "${old_mode}${old_remote}" ]]; then
+      echo "✓ '${target}' is already in the fleet${mode:+ (${mode})}."
+      return 0
+    fi
+    fleet_rewrite "${target}" "${entry}" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
+    echo "✓ Updated: ${entry}"
+  else
+    fleet_append "${entry}" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
+    echo "✓ Added: ${entry}"
+    echo "  Start it with: syncalibur fleet start"
+  fi
+}
+
+fleet_scan() {
+  local scan_dir="$1" count=0 repo
+  scan_dir="$(resolve_path "$(normalize_path_input "${scan_dir}")")"
+  [[ -d "${scan_dir}" ]] || { echo "✕ '$1' is not a folder." >&2; return 1; }
+  echo "◇ Looking for git repositories in '${scan_dir}'..."
+  while IFS= read -r repo; do
+    [[ -n "${repo}" ]] || continue
+    # Syncalibur's own clone updates itself; as a synced project it would commit your local changes to it
+    [[ -n "${SELF_REPO_ROOT}" && "${repo}" -ef "${SELF_REPO_ROOT}" ]] && continue
+    is_too_broad_to_watch "${repo}" && continue
+    fleet_lookup "${repo}" && continue
+    parse_fleet_line "${repo}" && [[ "${FLEET_PATH}" == "${repo}" ]] || continue
+    fleet_append "${repo}" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
+    echo "  + ${repo}"
+    count=$(( count + 1 ))
+  done < <(
+    if ensure_go_engine; then
+      "${GO_ENGINE_BIN}" fleet-scan "${scan_dir}"
+    else
+      find "${scan_dir}" -maxdepth 4 -name ".git" -type d -prune 2>/dev/null | sed 's#/\.git$##'
+    fi
+  )
+  if (( count )); then
+    echo "✓ Added ${count} to the fleet. Remove what you don't want synced (syncalibur fleet remove <path>), then: syncalibur fleet start"
+  else
+    echo "✓ No new repositories found."
+  fi
+}
+
+# Runs 'syncalibur start' or 'stop' for each repository; each one decides itself whether the installed service or a
+# daemon of its own is meant.
+fleet_each() {
+  local action="$1" line ok=0 failed=0 i
+  local -a repos=()
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    parse_fleet_line "${line}" && repos+=("${FLEET_PATH}")
+  done < "${FLEET_LIST_FILE}"
+  if (( ${#repos[@]} == 0 )); then
+    echo "  The fleet is empty. Add a repository: syncalibur fleet add <path>"
+    return 0
+  fi
+  for (( i = 0; i < ${#repos[@]}; i++ )); do
+    if [[ ! -d "${repos[$i]}" ]]; then
+      echo "✕ Missing folder, skipped: ${repos[$i]}" >&2
+      failed=$(( failed + 1 ))
+    elif SYNCALIBUR_REPO_PATH="${repos[$i]}" SYNCALIBUR_CONFIG="${CONFIG_FILE}" SYNCALIBUR_FLEET_LIST="${FLEET_LIST_FILE}" \
+      "${BASH}" "${SCRIPT_PATH}" "${action}" </dev/null; then
+      ok=$(( ok + 1 ))
+    else
+      failed=$(( failed + 1 ))
+    fi
+  done
+  if [[ "${action}" == "start" ]]; then
+    echo "◈ Fleet: ${ok} running, ${failed} not."
+  else
+    echo "◈ Fleet: ${ok} stopped, ${failed} not."
+  fi
+  (( failed == 0 ))
+}
+
+cmd_fleet() {
+  local subcmd="${1:-status}" target
+  shift || true
   case "${subcmd}" in
     add)
-      [[ -n "${arg}" ]] || { echo "✕ Usage: syncalibur fleet add <path> [--mode=instant-push|developer|devops|pr]"; return 1; }
-      local target target_mode="developer"
-      target="$(resolve_path "$(normalize_path_input "${arg}")")"
-      shift 2 2>/dev/null || true
-      while [[ $# -gt 0 ]]; do
-        case "$1" in
-          --mode=*) target_mode="${1#*=}" ;;
-          instant-push|instant|stream|continuous|commit-generator|commit-gen) target_mode="instant-push" ;;
-          developer|pro|team) target_mode="developer" ;;
-          devops|infra|k8s|iac) target_mode="devops" ;;
-          pr|review) target_mode="pr" ;;
-        esac
-        shift
-      done
-      mkdir -p "${target}" 2>/dev/null || true
-      if ! git -C "${target}" rev-parse --show-toplevel >/dev/null 2>&1; then
-        git -C "${target}" init -b main >/dev/null 2>&1 || git -C "${target}" init >/dev/null 2>&1
-      fi
-      touch "${FLEET_LIST_FILE}"
-      local entry="${target} [mode=${target_mode}]"
-      if ! grep -E "^[[:space:]]*${target}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null; then
-        printf '%s\n' "${entry}" >> "${FLEET_LIST_FILE}"
-        echo "✓ Added '${target}' (${target_mode}) to Syncalibur Fleet (${FLEET_LIST_FILE})."
-      else
-        safe_sed_i "s|^[[:space:]]*${target}([[:space:]].*)?$|${entry}|" "${FLEET_LIST_FILE}"
-        echo "✓ Updated '${target}' in Fleet to mode '${target_mode}'."
-      fi
+      fleet_add "$@"
       ;;
     remove | rm)
-      [[ -n "${arg}" && -f "${FLEET_LIST_FILE}" ]] || { echo "✕ Usage: syncalibur fleet remove <path>"; return 1; }
-      local target tmp
-      target="$(resolve_path "$(normalize_path_input "${arg}")")"
-      tmp="$(mktemp)"
-      grep -vE "^[[:space:]]*${target}([[:space:]]|$)" "${FLEET_LIST_FILE}" > "${tmp}" || true
-      mv "${tmp}" "${FLEET_LIST_FILE}"
-      echo "✓ Removed '${target}' from Syncalibur Fleet."
+      [[ -n "${1:-}" ]] || { fleet_usage >&2; return 2; }
+      target="$(fleet_target "$1")"
+      if ! fleet_lookup "${target}"; then
+        echo "✕ '${target}' is not in the fleet." >&2
+        return 1
+      fi
+      fleet_rewrite "${target}" "" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
+      echo "✓ Removed '${target}' from the fleet. A daemon that is running for it keeps running until you stop it:"
+      echo "  SYNCALIBUR_REPO_PATH=$(printf '%q' "${target}") syncalibur stop"
       ;;
     scan)
-      local scan_dir="${arg:-${HOME}}"
-      scan_dir="$(resolve_path "$(normalize_path_input "${scan_dir}")")"
-      echo "◇ Scanning '${scan_dir}' for Git repositories via Go engine..."
-      touch "${FLEET_LIST_FILE}"
-      local count=0 repo
-      if ensure_go_engine; then
-        while IFS= read -r repo; do
-          [[ -z "${repo}" ]] && continue
-          if ! grep -E "^[[:space:]]*${repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null; then
-            printf '%s\n' "${repo}" >> "${FLEET_LIST_FILE}"
-            echo "  + Enrolled: ${repo}"
-            count=$(( count + 1 ))
-          fi
-        done < <("${GO_ENGINE_BIN}" fleet-scan "${scan_dir}")
-      else
-        while IFS= read -r repo; do
-          repo="$(dirname "${repo}")"
-          if ! grep -E "^[[:space:]]*${repo}([[:space:]]|$)" "${FLEET_LIST_FILE}" 2>/dev/null; then
-            printf '%s\n' "${repo}" >> "${FLEET_LIST_FILE}"
-            echo "  + Enrolled: ${repo}"
-            count=$(( count + 1 ))
-          fi
-        done < <(find "${scan_dir}" -maxdepth 3 -name ".git" -type d 2>/dev/null)
-      fi
-      echo "✦ Fleet scan complete (${count} new repository/repositories enrolled)."
+      fleet_scan "${1:-${HOME}}"
       ;;
     start)
-      [[ -f "${FLEET_LIST_FILE}" ]] || { echo "▲  No fleet list found. Run 'syncalibur fleet scan' or 'syncalibur fleet add <path>' first."; return 1; }
-      local line repo_path rest repo_mode
-      while IFS= read -r line; do
-        line="${line%%#*}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -z "${line}" ]] && continue
-        read -r repo_path rest <<< "${line}"
-        [[ -z "${repo_path}" || ! -d "${repo_path}" ]] && continue
-        repo_mode="developer"
-        if [[ "${rest}" =~ mode=([a-zA-Z0-9_-]+) ]]; then
-          repo_mode="${BASH_REMATCH[1]}"
-        elif [[ "${rest}" =~ (instant-push|instant|stream|continuous|commit-generator|commit-gen|developer|devops|pr) ]]; then
-          repo_mode="${BASH_REMATCH[1]}"
-        fi
-        SYNCALIBUR_REPO_PATH="${repo_path}" SYNCALIBUR_MODE="${repo_mode}" "${SCRIPT_PATH}" start
-      done < "${FLEET_LIST_FILE}"
+      [[ -f "${FLEET_LIST_FILE}" ]] || { echo "▲  No fleet list yet. Run 'syncalibur fleet scan' or 'syncalibur fleet add <path>' first." >&2; return 1; }
+      fleet_each start
       ;;
     stop)
-      [[ -f "${FLEET_LIST_FILE}" ]] || return 0
-      local line repo_path rest
-      while IFS= read -r line; do
-        line="${line%%#*}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -z "${line}" ]] && continue
-        read -r repo_path rest <<< "${line}"
-        [[ -z "${repo_path}" || ! -d "${repo_path}" ]] && continue
-        SYNCALIBUR_REPO_PATH="${repo_path}" "${SCRIPT_PATH}" stop
-      done < "${FLEET_LIST_FILE}"
+      [[ -f "${FLEET_LIST_FILE}" ]] || { echo "  No fleet list, nothing to stop."; return 0; }
+      fleet_each stop
       ;;
-    status | list | *)
+    status | list | ls)
       print_syncalibur_dashboard
-      if ensure_go_engine; then
-        "${GO_ENGINE_BIN}" fleet-status "${FLEET_LIST_FILE}"
-      elif [[ -f "${FLEET_LIST_FILE}" ]]; then
-        cat "${FLEET_LIST_FILE}"
-      else
+      if [[ ! -f "${FLEET_LIST_FILE}" ]]; then
         echo "  No repositories enrolled in Fleet yet. Run: syncalibur fleet scan ~"
+      elif ensure_go_engine; then
+        "${GO_ENGINE_BIN}" fleet-status "${FLEET_LIST_FILE}"
+      else
+        cat "${FLEET_LIST_FILE}"
       fi
+      ;;
+    *)
+      echo "✕ Unknown fleet command '${subcmd}'." >&2
+      fleet_usage >&2
+      return 2
       ;;
   esac
 }
@@ -5728,7 +5828,7 @@ case "${1:-}" in
   logs | log) cmd_logs ;;
   ui)         shift; cmd_status "$@" ;;
   watch)      shift; cmd_watch "$@" ;;
-  fleet)      cmd_fleet "${2:-status}" "${3:-}" ;;
+  fleet)      shift; cmd_fleet "$@" ;;
   doctor)     cmd_doctor ;;
   notify | telegram-test | webhook-test)
     shift
