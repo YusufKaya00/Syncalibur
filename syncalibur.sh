@@ -2949,301 +2949,388 @@ upstream_ref() {
 }
 
 
+# Names the files the last commit_changes left out, and why. HELD_BACK = how many, HELD_LEFT = changed files it
+# should have committed but did not.
+HELD_BACK=0
+HELD_LEFT=0
+report_held_files() {
+  local path reason known item
+  local -a secrets=() broken=()
+  secrets=(${QUARANTINED[@]+"${QUARANTINED[@]}"})
+  broken=(${HELD[@]+"${HELD[@]}"})
+  HELD_BACK=$(( ${#secrets[@]} + ${#broken[@]} ))
+  HELD_LEFT=0
 
-cmd_check() {
-  local target_repo="" no_shield=0
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --no-shield | --skip-shield | --noshield)
-        no_shield=1
-        shift
-        ;;
-      *)
-        if [[ -z "${target_repo}" ]]; then
-          target_repo="$1"
-        fi
-        shift
-        ;;
-    esac
+  for path in ${secrets[@]+"${secrets[@]}"}; do
+    printf '  %s⛨ Held back: %s (looks like it contains a password or key)%s\n' "${C_RED}" "${path}" "${C_RESET}"
   done
-
-  [[ -z "${target_repo}" ]] && target_repo="${REPO_ROOT}"
-  [[ -d "${target_repo}" ]] || target_repo="${PWD}"
-  target_repo="$(cd "${target_repo}" && git rev-parse --show-toplevel 2>/dev/null || echo "${target_repo}")"
-
-  echo -e "${C_CYAN}◈ Syncalibur Preflight & Safety Inspection${C_RESET} [$(basename "${target_repo}") @ $(git -C "${target_repo}" branch --show-current 2>/dev/null || echo "detached")]"
-  echo "────────────────────────────────────────────────────────────────────────"
-
-  # 1. Secret Shield & Syntax Hold via Go engine
-  if ensure_go_engine; then
-    local -a pf_shield_args=()
-    local skip_shield=0
-    if (( no_shield )) || are_shields_disabled "${target_repo}"; then
-      skip_shield=1
-      pf_shield_args=("--no-shield")
-    fi
-    local pf_raw pf_rc=0
-    pf_raw="$("${GO_ENGINE_BIN}" preflight "${target_repo}" "${pf_shield_args[@]}" 2>&1)" || pf_rc=$?
-    if (( skip_shield )); then
-      echo -e "  ${C_AMBER}⛨ Secret Shield : Bypassed (Shields Disabled • test mode active)${C_RESET}"
-      echo -e "  ${C_AMBER}▲ Syntax Hold   : Bypassed (Shields Disabled • test mode active)${C_RESET}"
-    elif (( pf_rc == 0 )); then
-      echo -e "  ${C_GREEN}⛨ Secret Shield : Clean (0 credentials detected)${C_RESET}"
-      echo -e "  ${C_GREEN}▲ Syntax Hold   : Valid (universal lexical balance passed)${C_RESET}"
-    else
-      echo -e "  ${C_AMBER}▲ Preflight Notice:${C_RESET}"
-      echo "${pf_raw}"
-    fi
-  fi
-
-  # 2. Working Tree Changes
-  local changed_cnt unpushed_cnt remotes_desc branch
-  branch="$(git -C "${target_repo}" branch --show-current 2>/dev/null || echo "main")"
-  changed_cnt="$(git -C "${target_repo}" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
-  unpushed_cnt="$(cd "${target_repo}" && unpushed_count "$(get_remote)" "${branch}")"
-  remotes_desc="$(cd "${target_repo}" && describe_push_targets_inline "$(get_remote)")"
-
-  echo -e "  ${C_CYAN}✦ Working Tree  : ${changed_cnt} changed file(s)${C_RESET}"
-  if (( changed_cnt > 0 )); then
-    git -C "${target_repo}" -c core.quotePath=false status --short 2>/dev/null | head -n 8 | while IFS= read -r line; do
-      echo -e "    ${C_SLATE}• ${line}${C_RESET}"
+  for path in ${broken[@]+"${broken[@]}"}; do
+    printf '  %s▲ Held back: %s (syntax error or conflict markers)%s\n' "${C_AMBER}" "${path}" "${C_RESET}"
+  done
+  while IFS= read -r -d '' path; do
+    known=0
+    for item in ${secrets[@]+"${secrets[@]}"} ${broken[@]+"${broken[@]}"}; do
+      [[ "${item}" == "${path}" ]] && { known=1; break; }
     done
-    if (( changed_cnt > 8 )); then
-      echo -e "    ${C_SLATE}... and $(( changed_cnt - 8 )) more file(s)${C_RESET}"
+    (( known )) && continue
+    if reason="$(block_reason "${path}")"; then
+      HELD_BACK=$(( HELD_BACK + 1 ))
+      printf '  %s▲ Held back: %s (%s)%s\n' "${C_AMBER}" "${path}" "${reason}" "${C_RESET}"
+    else
+      HELD_LEFT=$(( HELD_LEFT + 1 ))
     fi
-  fi
+  done < <(changed_paths)
 
-  # 3. Proposed Commit Message
-  if ensure_go_engine && (( changed_cnt > 0 )); then
-    local proposed_msg
-    proposed_msg="$("${GO_ENGINE_BIN}" commit-msg "${target_repo}" 2>/dev/null || true)"
-    if [[ -n "${proposed_msg}" ]]; then
-      echo -e "  ${C_GOLD}✦ Proposed Msg  : ${proposed_msg}${C_RESET}"
-    fi
-  fi
-
-  # 4. Remote & Sync Status
-  echo -e "  ${C_CYAN}⇄ Remote Status : Behind: 0 | Ahead: ${unpushed_cnt} unpushed commit(s)${C_RESET}"
-  echo -e "  ${C_CYAN}↗ Push Targets  : ${remotes_desc}${C_RESET}"
-  echo "────────────────────────────────────────────────────────────────────────"
-  if (( changed_cnt > 0 || unpushed_cnt > 0 )); then
-    echo -e "  ${C_GREEN}Status: Ready to sync.${C_RESET} Run '${C_CYAN}syncalibur push${C_RESET}' to commit and push."
-  else
-    echo -e "  ${C_GREEN}Status: All files committed and remotes up to date.${C_RESET}"
+  (( HELD_BACK > 0 )) || return 0
+  echo -e "  ${C_AMBER}${C_BOLD}${HELD_BACK} file(s) held back${C_RESET} and not committed. Fix them or add them to .gitignore."
+  if (( ${#secrets[@]} + ${#broken[@]} > 0 )); then
+    echo -e "  ${C_SLATE}False alarm? 'syncalibur save --no-shield' commits them anyway, this one time.${C_RESET}"
   fi
 }
 
+# The commit step of 'save' and 'commit'. COMMIT_RESULT becomes:
+#   clean      nothing to commit
+#   committed  something was committed (HELD_BACK may still be > 0)
+#   held       nothing was committed, because every changed file was held back
+#   failed     git add or git commit failed
+COMMIT_RESULT=""
+commit_for_user() {
+  local rc=0 changes
+  HELD_BACK=0
+  if ! changes="$(git status --porcelain -uall -- "${SCOPE}")"; then
+    COMMIT_RESULT="failed"
+    return 0
+  fi
+  if [[ -z "${changes}" ]]; then
+    COMMIT_RESULT="clean"
+    return 0
+  fi
+  commit_changes "$@" || rc=$?
+  report_held_files
+  if (( rc == 0 )); then
+    COMMIT_RESULT="committed"
+  elif (( HELD_BACK > 0 )) && (( rc == 2 || HELD_LEFT == 0 )); then
+    COMMIT_RESULT="held"
+  elif (( rc == 2 )); then
+    COMMIT_RESULT="clean"
+    echo -e "  ${C_SLATE}• Nothing to commit here. Changes inside a submodule have to be committed in the submodule.${C_RESET}"
+  else
+    COMMIT_RESULT="failed"
+  fi
+}
+
+# Options shared by 'save' and 'commit'; sets ARG_*
+parse_save_args() {
+  ARG_MESSAGE="" ARG_TIDY=0 ARG_DRY_RUN=0 ARG_NO_SHIELD=0
+  local repo_seen=0 words_only=0
+  while (( $# > 0 )); do
+    if (( ! words_only )); then
+      case "$1" in
+        --) words_only=1; shift; continue ;;
+        --tidy) ARG_TIDY=1; shift; continue ;;
+        --dry-run) ARG_DRY_RUN=1; shift; continue ;;
+        --no-shield | --skip-shield | --noshield) ARG_NO_SHIELD=1; shift; continue ;;
+        -m | --message)
+          if (( $# < 2 )); then usage_error "'$1' needs a message."; return 2; fi
+          ARG_MESSAGE="${ARG_MESSAGE:+${ARG_MESSAGE} }$2"
+          shift 2
+          continue
+          ;;
+        --message=*) ARG_MESSAGE="${ARG_MESSAGE:+${ARG_MESSAGE} }${1#--message=}"; shift; continue ;;
+        -*[[:space:]]*) ;; # a message like "- fix the list"
+        -*) usage_error "Unknown option '$1'."; return 2 ;;
+      esac
+      if (( ! repo_seen )) && is_repo_path_arg "$1"; then
+        repo_seen=1
+        shift
+        continue
+      fi
+    fi
+    ARG_MESSAGE="${ARG_MESSAGE:+${ARG_MESSAGE} }$1"
+    shift
+  done
+}
+
+# What to put into push_state once everything that can be pushed is pushed
+record_synced_state() {
+  local -a leaking=() unfinished=()
+  leaking=(${QUARANTINED[@]+"${QUARANTINED[@]}"})
+  unfinished=(${HELD[@]+"${HELD[@]}"})
+  record_push_state "IN_SYNC" "$1"
+  if (( ${#leaking[@]} > 0 )); then
+    record_push_state "BLOCKED_SHIELD" "${#leaking[@]} file(s) held back, the rest syncs"
+  elif (( ${#unfinished[@]} > 0 )); then
+    record_push_state "BLOCKED_SYNTAX" "${#unfinished[@]} file(s) held back, the rest syncs"
+  fi
+}
+
+cmd_check() {
+  local no_shield=0 staged=0 repo_seen=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --no-shield | --skip-shield | --noshield) no_shield=1 ;;
+      --staged | --staged-only) staged=1 ;;
+      *)
+        if (( ! repo_seen )) && is_repo_arg "$1"; then
+          repo_seen=1
+        else
+          usage_error "'check' does not know '$1'."
+          return 2
+        fi
+        ;;
+    esac
+    shift
+  done
+  cd "${REPO_ROOT}" || return 1
+  (( no_shield )) && export SYNCALIBUR_DISABLE_SHIELDS="true"
+
+  if (( staged )); then
+    check_staged
+    return $?
+  fi
+
+  echo -e "${C_CYAN}◈ Syncalibur Preflight & Safety Inspection${C_RESET} [$(basename "${REPO_ROOT}") @ $(get_branch || echo "detached HEAD")]"
+  echo "────────────────────────────────────────────────────────────────────────"
+
+  # 1. Secrets, syntax and conflict markers
+  local pf_rc=0
+  if ensure_go_engine; then
+    local pf_raw
+    pf_raw="$(run_preflight 2>&1)" || pf_rc=$?
+    if (( pf_rc == 0 )) && are_shields_disabled; then
+      echo -e "  ${C_AMBER}⛨ Secret Shield : OFF (test mode, nothing is scanned; 'syncalibur shield on' turns it on)${C_RESET}"
+      echo -e "  ${C_AMBER}▲ Syntax Hold   : OFF${C_RESET}"
+    elif (( pf_rc == 0 )); then
+      echo -e "  ${C_GREEN}⛨ Secret Shield : Clean${C_RESET}"
+      echo -e "  ${C_GREEN}▲ Syntax Hold   : Valid${C_RESET}"
+    else
+      printf '%s\n' "${pf_raw}"
+    fi
+  else
+    pf_rc=5
+    echo -e "  ${C_RED}⛨ Secret scan unavailable: the Syncalibur engine is missing. Install Go or run 'syncalibur install'.${C_RESET}"
+  fi
+
+  # 2. Changed files, and those that never get committed
+  local changed_cnt line path reason
+  changed_cnt="$(git status --porcelain -uall -- "${SCOPE}" 2>/dev/null | wc -l | tr -d ' ')"
+  echo -e "  ${C_CYAN}✦ Working Tree  : ${changed_cnt} changed file(s)${C_RESET}"
+  git -c core.quotePath=false status --short -uall -- "${SCOPE}" 2>/dev/null | head -n 8 | while IFS= read -r line; do
+    printf '    %s• %s%s\n' "${C_SLATE}" "${line}" "${C_RESET}"
+  done
+  (( changed_cnt > 8 )) && echo -e "    ${C_SLATE}... and $(( changed_cnt - 8 )) more file(s)${C_RESET}"
+  while IFS= read -r -d '' path; do
+    if reason="$(block_reason "${path}")"; then
+      printf '    %s▲ will be left out: %s (%s)%s\n' "${C_AMBER}" "${path}" "${reason}" "${C_RESET}"
+    fi
+  done < <(changed_paths)
+
+  # 3. Proposed commit message
+  if (( changed_cnt > 0 )) && ensure_go_engine; then
+    local proposed_msg
+    proposed_msg="$("${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}" 2>/dev/null | head -n 1)"
+    [[ -n "${proposed_msg}" ]] && printf '  %s✦ Proposed Msg  : %s%s\n' "${C_GOLD}" "${proposed_msg}" "${C_RESET}"
+  fi
+
+  # 4. Remote
+  local remote branch upstream ahead=0 behind=0
+  remote="$(get_remote)"
+  branch="$(get_branch || echo HEAD)"
+  ahead="$(unpushed_count "${remote}" "${branch}")"
+  if upstream="$(upstream_ref)"; then
+    behind="$(git rev-list --count "HEAD..${upstream}" 2>/dev/null || echo 0)"
+    echo -e "  ${C_CYAN}⇄ Remote Status : Behind: ${behind} | Ahead: ${ahead} commit(s), as of the last fetch${C_RESET}"
+  else
+    echo -e "  ${C_CYAN}⇄ Remote Status : '${branch}' is not on a remote yet | Ahead: ${ahead} commit(s)${C_RESET}"
+  fi
+  echo -e "  ${C_CYAN}↗ Push Targets  : $(describe_push_targets_inline "${remote}")${C_RESET}"
+  echo "────────────────────────────────────────────────────────────────────────"
+
+  case "${pf_rc}" in
+    0 | 4) ;;
+    2) echo -e "  ${C_AMBER}Status: files with syntax errors or conflict markers will be held back.${C_RESET}"; return 2 ;;
+    3) echo -e "  ${C_RED}Status: files that look like they contain secrets will be held back.${C_RESET}"; return 3 ;;
+    *) echo -e "  ${C_RED}Status: the scan could not run, so nothing would be committed.${C_RESET}"; return 1 ;;
+  esac
+  if (( behind > 0 && ahead > 0 )); then
+    echo -e "  ${C_AMBER}Status: this branch and the remote both have new commits.${C_RESET} 'syncalibur save' combines them."
+  elif (( changed_cnt > 0 || ahead > 0 )); then
+    echo -e "  ${C_GREEN}Status: Ready to sync.${C_RESET} 'syncalibur save' commits and pushes."
+  elif (( behind > 0 )); then
+    echo -e "  ${C_AMBER}Status: the remote has ${behind} new commit(s).${C_RESET} 'syncalibur pull' gets them."
+  else
+    echo -e "  ${C_GREEN}Status: All files are committed and pushed.${C_RESET}"
+  fi
+}
+
+# The engine's scan with this repository's settings
+run_preflight() {
+  local -a args=()
+  are_shields_disabled && args+=("--no-shield")
+  [[ "${SYNCALIBUR_PROTECT_SYNTAX:-true}" == "false" ]] && args+=("--no-syntax")
+  [[ "${SCOPE}" != "." ]] && args+=("--scope" "${SCOPE}")
+  "${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" ${args[@]+"${args[@]}"} "$@"
+}
+
+# What the pre-commit hook runs: only what is about to be committed, quiet when it is fine.
+# 127 = no engine, so the hook can tell "not scanned" from "found something".
+check_staged() {
+  local rc=0 out path pattern name found=0
+  ensure_go_engine || return 127
+  # 'git commit' takes the whole index, also outside a watched subfolder
+  local SCOPE="."
+  out="$(run_preflight --staged-only 2>&1)" || rc=$?
+  if (( rc != 0 )); then
+    printf '%s\n' "${out}"
+  fi
+  # The engine does not know the user's own SYNCALIBUR_SENSITIVE_PATTERNS
+  if (( rc == 0 || rc == 2 || rc == 4 )) && ! are_shields_disabled && [[ "${EFFECTIVE_SENSITIVE}" != "${DEFAULT_SENSITIVE_PATTERNS}" ]]; then
+    while IFS= read -r -d '' path; do
+      name="${path##*/}"
+      case "${name}" in *.example | *.sample | *.template | *.dist | *.default | *.skel) continue ;; esac
+      for pattern in ${SENSITIVE_PATTERNS[@]+"${SENSITIVE_PATTERNS[@]}"}; do
+        # shellcheck disable=SC2053 # these are globs
+        if [[ "${name}" == ${pattern} || "${path}" == ${pattern} ]]; then
+          printf '⛨ %s: looks sensitive (matches %s)\n' "${path}" "${pattern}"
+          found=1
+          break
+        fi
+      done
+    done < <(git diff --cached --name-only -z --no-renames --diff-filter=d)
+    (( found )) && return 3
+  fi
+  return "${rc}"
+}
 
 cmd_save() {
   cmd_push "$@"
 }
 
 cmd_push() {
-  local custom_msg="" tidy_mode=0 dry_run=0 no_shield=0 target_repo=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --tidy) tidy_mode=1; shift ;;
-      --dry-run) dry_run=1; shift ;;
-      --no-shield | --skip-shield | --noshield) no_shield=1; shift ;;
+  parse_save_args "$@" || return $?
+  cd "${REPO_ROOT}" || return 1
+  assert_git_operable "${REPO_ROOT}" || return 1
+
+  local branch remote targets_desc unpushed sync_rc=0 reachable=1
+  branch="$(get_branch)" || return 1
+  remote="$(get_remote)"
+  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Quicksave & Push${C_RESET} [$(basename "${REPO_ROOT}") @ ${branch}]"
+  # Exported, so that the pre-commit hook of this one commit knows as well
+  (( ARG_NO_SHIELD )) && export SYNCALIBUR_DISABLE_SHIELDS="true"
+
+  if (( ARG_DRY_RUN )); then
+    echo -e "  ${C_AMBER}✦ --dry-run: nothing is committed or pushed${C_RESET}"
+    cmd_check
+    return $?
+  fi
+  are_shields_disabled && echo -e "  ${C_AMBER}⚠ Shields are off: files are not checked for secrets or syntax errors${C_RESET}"
+
+  # 1. Commit
+  reattach_undone || true
+  commit_for_user ${ARG_MESSAGE:+"${ARG_MESSAGE}"}
+  case "${COMMIT_RESULT}" in
+    failed)
+      record_push_state "FAILED" "commit failed"
+      echo -e "  ${C_RED}✕ Committing failed, so nothing was pushed. Details: ${LOG_FILE}${C_RESET}"
+      return 1
+      ;;
+    clean) echo -e "  ${C_SLATE}• Working tree clean (no new changes to commit)${C_RESET}" ;;
+  esac
+
+  if [[ -z "${remote}" && "${AUTO_CREATE_REMOTE}" != "true" ]]; then
+    echo -e "  ${C_RED}✕ Not pushed: this repository has no remote.${C_RESET} Add one: git remote add origin <url>"
+    return 1
+  fi
+
+  # 2. Get the other machines' commits
+  if [[ "${BIDIRECTIONAL_SYNC}" == "true" && -n "${remote}" ]]; then
+    safe_bidirectional_sync "${remote}" "${branch}" 1 || sync_rc=$?
+    case "${sync_rc}" in
+      0) ;;
+      3) reachable=0 ;; # the push says what is wrong, if there is something to push
       *)
-        if [[ -z "${target_repo}" && -d "$1" ]] && git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1; then
-          target_repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || echo "$1")"
-        elif [[ -z "${custom_msg}" ]]; then
-          custom_msg="$1"
-        else
-          custom_msg="${custom_msg} $1"
-        fi
-        shift
+        echo -e "  ${C_RED}✕ Not pushed: the remote has new commits that could not be combined with yours.${C_RESET}"
+        echo -e "    ${C_CYAN}syncalibur resolve${C_RESET} shows the files and lets you choose. Your commits are safe."
+        return 1
         ;;
     esac
-  done
-
-  local current_repo
-  if [[ -n "${target_repo}" ]]; then
-    current_repo="${target_repo}"
-  else
-    current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  fi
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
-
-  echo -e "${C_CYAN}${C_BOLD}◈ Syncalibur Quicksave & Push${C_RESET} [$(basename "${current_repo}") @ $(git branch --show-current 2>/dev/null || echo "main")]"
-
-  if (( dry_run )); then
-    echo -e "  ${C_AMBER}✦ Running in --dry-run mode (no changes will be committed or pushed)${C_RESET}"
-    cmd_check "${current_repo}"
-    return 0
   fi
 
-  # If tidy mode requested, tidy unpushed commits first
-  if (( tidy_mode )); then
-    cmd_tidy "${current_repo}" || true
+  if (( ARG_TIDY )); then
+    cmd_tidy || echo -e "  ${C_AMBER}▲ Commits were not squashed; pushing them as they are.${C_RESET}"
   fi
 
-  # 1. Run Pre-flight Safety Gate
-  if ensure_go_engine; then
-    local -a pf_shield_args=()
-    local skip_shield=0
-    if (( no_shield )) || are_shields_disabled "${current_repo}"; then
-      skip_shield=1
-      pf_shield_args=("--no-shield")
-    fi
-    local pf_raw pf_rc=0
-    pf_raw="$("${GO_ENGINE_BIN}" preflight "${current_repo}" "${pf_shield_args[@]}" 2>&1)" || pf_rc=$?
-    if (( ! skip_shield )); then
-      if (( pf_rc == 2 )); then
-        echo -e "  ${C_AMBER}▲ [SYNTAX HOLD] Incomplete syntax detected; push halted:${C_RESET}"
-        echo "${pf_raw}"
-        record_push_state "BLOCKED_SYNTAX" "syntax hold active" "${current_repo}"
-        trigger_failure_alert "SYNTAX HOLD (PUSH BLOCKED)" "Incomplete syntax detected; push halted" "${pf_raw}"
-        return 1
-      elif (( pf_rc == 3 )); then
-        echo -e "  ${C_RED}⛨ [SECRET SHIELD] High-entropy credential detected in files:${C_RESET}"
-        echo "${pf_raw}"
-        echo -e "  ${C_SLATE}Hint: Move credentials to .env or add to .gitignore before pushing.${C_RESET}"
-        echo -e "  ${C_SLATE}Or run 'syncalibur shield off' / press [x] in cockpit to allow test passwords.${C_RESET}"
-        record_push_state "BLOCKED_SHIELD" "high-entropy credential detected" "${current_repo}"
-        trigger_failure_alert "SECRET SHIELD (PUSH BLOCKED)" "High-entropy credential detected; push halted to protect repository" "${pf_raw}"
-        return 1
-      elif (( pf_rc == 4 )); then
-        echo -e "  ${C_AMBER}☸ [DEVOPS ADVISORY] Infrastructure lint warnings detected (non-blocking).${C_RESET}"
-      fi
-      echo -e "  ${C_GREEN}⛨ Secret Shield : Clean${C_RESET}"
-      echo -e "  ${C_GREEN}▲ Syntax Hold   : Valid${C_RESET}"
-    else
-      echo -e "  ${C_AMBER}⚠ Shields Bypassed (--no-shield active: test secrets allowed)${C_RESET}"
-    fi
-  fi
-
-  # 2. Stage & Commit if changes exist
-  local branch remote
-  branch="$(get_branch || echo "main")"
-  remote="$(get_remote)"
-
-  if has_changes_in_scope; then
-    if [[ -n "${custom_msg}" ]]; then
-      local valid_save_files=() p reason
-      while IFS= read -r -d '' p; do
-        if ! reason="$(block_reason "${p}")"; then
-          valid_save_files+=("${p}")
-        else
-          echo -e "  ${C_AMBER}⛨ [QUARANTINE] '${p}' (${reason}); excluded from commit.${C_RESET}"
-        fi
-      done < <(changed_paths)
-      if (( ${#valid_save_files[@]} > 0 )); then
-        run_git_with_backoff git add -- "${valid_save_files[@]}" 2>/dev/null || true
-        run_git_with_backoff git commit -m "${custom_msg}"
-        record_timeline_checkpoint
-        echo -e "  ${C_GREEN}✓ Committed     : ${custom_msg}${C_RESET}"
-      else
-        echo -e "  ${C_AMBER}▲ All modified files were quarantined or held; commit skipped.${C_RESET}"
-      fi
-    else
-      commit_changes || true
-    fi
-  else
-    echo -e "  ${C_SLATE}• Working tree clean (no new changes to commit)${C_RESET}"
-  fi
-
-  # 3. Pull if behind (safe bidirectional rebase)
-  if [[ "${BIDIRECTIONAL_SYNC}" == "true" ]]; then
-    safe_bidirectional_sync "${remote}" "${branch}" 1 || true
-  fi
-
-  # 4. Push to all remotes
-  local unpushed targets_desc
+  # 3. Push
   unpushed="$(unpushed_count "${remote}" "${branch}")"
   targets_desc="$(describe_push_targets_inline "${remote}")"
   if (( unpushed > 0 )); then
     echo -e "  ${C_CYAN}↗ Pushing ${unpushed} commit(s) -> ${targets_desc}...${C_RESET}"
-    record_push_state "PUSHING" "${targets_desc}" "${current_repo}"
-    if push_changes "${remote}" "${branch}"; then
-      record_push_state "IN_SYNC" "${targets_desc}" "${current_repo}"
-      echo -e "  ${C_GREEN}✓ PUSH SUCCESS  : ${branch} -> ${targets_desc} (all remotes in sync).${C_RESET}"
-      return 0
-    else
-      record_push_state "FAILED" "push to ${remote} failed" "${current_repo}"
-      echo -e "  ${C_RED}✕ PUSH FAILED   : Push to remote failed (diagnostic alert triggered).${C_RESET}"
+    record_push_state "PUSHING" "${targets_desc}"
+    if ! push_changes "${remote}" "${branch}"; then
+      if grep -qs '^PUSHING|' "${PUSH_STATE_FILE}"; then
+        record_push_state "FAILED" "push to ${remote} failed"
+      fi
+      echo -e "  ${C_RED}✕ PUSH FAILED   : your work is committed on this machine, but not on the remote.${C_RESET}"
       return 1
     fi
-  else
+    record_synced_state "${targets_desc}"
+    echo -e "  ${C_GREEN}✓ PUSH SUCCESS  : ${branch} -> ${targets_desc}${C_RESET}"
+  elif (( reachable )); then
     clear_sync_failure
-    record_push_state "IN_SYNC" "${targets_desc}" "${current_repo}"
-    echo -e "  ${C_GREEN}✓ IN SYNC       : 0 unpushed commits (branch '${branch}' is fully pushed to ${targets_desc}).${C_RESET}"
-    return 0
+    record_synced_state "${targets_desc}"
+    echo -e "  ${C_GREEN}✓ IN SYNC       : nothing to push ('${branch}' is on ${targets_desc}).${C_RESET}"
+  else
+    echo -e "  ${C_AMBER}▲ Nothing to push. '${remote}' could not be reached to look for new commits.${C_RESET}"
   fi
+
+  if lift_undo_pause; then
+    echo -e "  ${C_GREEN}▶ Auto-sync is on again (it was paused by 'undo').${C_RESET}"
+  fi
+  if [[ "${COMMIT_RESULT}" == "held" ]]; then
+    echo -e "  ${C_RED}✕ Nothing new was committed: every changed file was held back.${C_RESET}"
+    return 1
+  fi
+  return 0
 }
 
 cmd_commit() {
-  local custom_msg="" dry_run=0 no_shield=0
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --dry-run) dry_run=1; shift ;;
-      --no-shield | --skip-shield | --noshield) no_shield=1; shift ;;
-      *)
-        if [[ -z "${custom_msg}" ]]; then
-          custom_msg="$1"
-        else
-          custom_msg="${custom_msg} $1"
-        fi
-        shift
-        ;;
-    esac
-  done
-
-  local current_repo
-  current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  cd "${current_repo}" || return 1
-  assert_git_operable "${current_repo}" || return 1
-
-  echo -e "${C_CYAN}◈ Syncalibur Local Commit${C_RESET} [$(basename "${current_repo}") @ $(git branch --show-current 2>/dev/null || echo "main")]"
-
-  if (( dry_run )); then
-    cmd_check "${current_repo}"
-    return 0
+  parse_save_args "$@" || return $?
+  if (( ARG_TIDY )); then
+    usage_error "'commit' has no --tidy; run 'syncalibur tidy' afterwards."
+    return 2
   fi
+  cd "${REPO_ROOT}" || return 1
+  assert_git_operable "${REPO_ROOT}" || return 1
 
-  # Pre-flight gate
-  if ensure_go_engine; then
-    local -a pf_shield_args=()
-    local skip_shield=0
-    if (( no_shield )) || are_shields_disabled "${current_repo}"; then
-      skip_shield=1
-      pf_shield_args=("--no-shield")
-    fi
-    local pf_raw pf_rc=0
-    pf_raw="$("${GO_ENGINE_BIN}" preflight "${current_repo}" "${pf_shield_args[@]}" 2>&1)" || pf_rc=$?
-    if (( ! skip_shield )); then
-      if (( pf_rc == 2 )); then
-        echo -e "  ${C_AMBER}▲ [SYNTAX HOLD] Incomplete syntax detected:${C_RESET}"
-        echo "${pf_raw}"
-        return 1
-      elif (( pf_rc == 3 )); then
-        echo -e "  ${C_RED}⛨ [SECRET SHIELD] High-entropy credential detected:${C_RESET}"
-        echo "${pf_raw}"
-        return 1
-      elif (( pf_rc == 4 )); then
-        echo -e "  ${C_RED}☸ [DEVOPS HOLD] Infrastructure lint policy violation detected:${C_RESET}"
-        echo "${pf_raw}"
-        return 1
+  echo -e "${C_CYAN}◈ Syncalibur Local Commit${C_RESET} [$(basename "${REPO_ROOT}") @ $(get_branch)]"
+  (( ARG_NO_SHIELD )) && export SYNCALIBUR_DISABLE_SHIELDS="true"
+  if (( ARG_DRY_RUN )); then
+    cmd_check
+    return $?
+  fi
+  are_shields_disabled && echo -e "  ${C_AMBER}⚠ Shields are off: files are not checked for secrets or syntax errors${C_RESET}"
+
+  reattach_undone || true
+  commit_for_user ${ARG_MESSAGE:+"${ARG_MESSAGE}"}
+  case "${COMMIT_RESULT}" in
+    clean)
+      if [[ "${SCOPE}" == "." ]]; then
+        echo -e "  ${C_SLATE}• No changes to commit${C_RESET}"
+      else
+        echo -e "  ${C_SLATE}• No changes to commit in '${SCOPE}', the folder Syncalibur watches${C_RESET}"
       fi
-    else
-      echo -e "  ${C_AMBER}⚠ Shields Bypassed (--no-shield active: secrets & syntax hold skipped)${C_RESET}"
-    fi
-  fi
-
-  if ! has_changes_in_scope; then
-    echo -e "  ${C_SLATE}• No changes to commit in '${SCOPE}'${C_RESET}"
-    return 0
-  fi
-
-  if [[ -n "${custom_msg}" ]]; then
-    git add -A -- "${SCOPE}" 2>/dev/null
-    git commit -m "${custom_msg}"
-    echo -e "  ${C_GREEN}✓ Committed : ${custom_msg}${C_RESET}"
-  else
-    commit_changes
-  fi
+      ;;
+    committed) echo -e "  ${C_GREEN}✓ Committed: $(git log -1 --pretty=%h) (not pushed)${C_RESET}" ;;
+    held)
+      echo -e "  ${C_RED}✕ Nothing was committed: every changed file was held back.${C_RESET}"
+      return 1
+      ;;
+    *)
+      echo -e "  ${C_RED}✕ Committing failed. Details: ${LOG_FILE}${C_RESET}"
+      return 1
+      ;;
+  esac
+  return 0
 }
 
 cmd_tidy() {
