@@ -99,7 +99,8 @@ func TestAlertWindowDoesNotHoldDaemonLock(t *testing.T) {
 	write(filepath.Join(repo, "a.txt"), "a\n", 0o644)
 	eventually("alert window opens", func() bool { return held(filepath.Join(repo, ".git", "syncalibur.alert.lock")) })
 	seen := lines("notified")
-	write(filepath.Join(repo, "b.txt"), "b\n", 0o644)
+	// The same failure is reported only once, so this has to be another kind
+	write(filepath.Join(repo, "b.json"), "{\n", 0o644)
 	eventually("second failure is reported", func() bool { return lines("notified") > seen })
 	time.Sleep(time.Second)
 	if n := lines("windows"); n != 1 {

@@ -1704,52 +1704,79 @@ has_notification_channel() {
   [[ -n "${WEBHOOK_URL}" ]] || [[ -n "${TELEGRAM_BOT_TOKEN}" && -n "${TELEGRAM_CHAT_ID}" ]]
 }
 
+json_string() {
+  local text="${1//\\/\\\\}"
+  text="${text//\"/\\\"}"
+  text="${text//$'\n'/\\n}"
+  text="${text//$'\t'/ }"
+  printf '"%s"' "${text//[[:cntrl:]]/}"
+}
+
+# Without the engine: plain messages with curl. $1 is the text; returns 1 unless every configured channel took it.
+send_with_curl() {
+  local text="$1" event_type="$2" repo_name="$3" rc=0 body lurl
+  command -v curl >/dev/null 2>&1 || return 1
+  # URLs and the bot token go through stdin (-K -), so they don't show up in the process list
+  if [[ -n "${TELEGRAM_BOT_TOKEN}" && -n "${TELEGRAM_CHAT_ID}" ]]; then
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "${TELEGRAM_BOT_TOKEN#bot}" \
+      | curl -fsSL -m 8 -K - --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${text}" >/dev/null 2>&1 || rc=1
+  fi
+  if [[ -n "${WEBHOOK_URL}" ]]; then
+    lurl="$(tr '[:upper:]' '[:lower:]' <<< "${WEBHOOK_URL}")"
+    case "${lurl}" in
+      *discord*) body="{\"content\":$(json_string "${text}")}" ;;
+      *slack.com* | *api.telegram.org*) body="{\"text\":$(json_string "${text}")}" ;;
+      *) body="{\"event\":$(json_string "${event_type}"),\"repository\":$(json_string "${repo_name}"),\"text\":$(json_string "${text}")}" ;;
+    esac
+    printf 'url = "%s"\n' "${WEBHOOK_URL}" \
+      | curl -fsSL -m 8 -K - -H 'Content-Type: application/json' --data-raw "${body}" >/dev/null 2>&1 || rc=1
+  fi
+  return "${rc}"
+}
+
+# 0 = sent ("sync") or handed to a background process ("async"), 1 = could not be sent, 3 = nothing to send it to
 send_webhook_notification() {
-  local event_type="$1" title="$2" message="$3" details="${4:-}" sync_flag="${5:-async}"
-  has_notification_channel || return 0
+  local event_type="$1" title message details sync_flag="${5:-async}"
+  has_notification_channel || return 3
 
   if [[ "${event_type}" != "test" ]]; then
     if [[ "${event_type}" == "success" ]]; then
       if [[ "${WEBHOOK_ON_SUCCESS}" != "true" && ",${WEBHOOK_EVENTS}," != *",success,"* && "${WEBHOOK_EVENTS}" != "all" ]]; then
-        return 0
+        return 3
       fi
     elif [[ ",${WEBHOOK_EVENTS}," != *",${event_type},"* && "${WEBHOOK_EVENTS}" != "all" ]]; then
-      return 0
+      return 3
     fi
   fi
 
   local repo_name branch_name
+  title="$(mask_sensitive_text "$2")"
+  message="$(mask_sensitive_text "$3")"
+  details="$(mask_sensitive_text "${4:-}")"
   repo_name="$(basename "${REPO_ROOT}")"
   branch_name="$(get_branch || echo main)"
 
+  # Background jobs without a ( ) wrapper: a waiting subshell would keep the daemon lock open
   if ensure_go_engine; then
     if [[ "${sync_flag}" == "sync" ]]; then
       SYNCALIBUR_TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" \
       SYNCALIBUR_TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
         "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}"
       return $?
-    else
-      # No ( ) wrapper: a waiting subshell would keep the daemon lock open
-      SYNCALIBUR_TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" \
-      SYNCALIBUR_TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
-        "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}" >/dev/null 2>&1 &
-      return 0
     fi
+    SYNCALIBUR_TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN}" \
+    SYNCALIBUR_TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID}" \
+      "${GO_ENGINE_BIN}" webhook "${WEBHOOK_URL}" "${event_type}" "${repo_name}" "${branch_name}" "${title}" "${message}" "${details}" >/dev/null 2>&1 &
+    return 0
   fi
 
-  # Pure-Bash curl fallback when Go binary is unavailable
-  if command -v curl >/dev/null 2>&1 && [[ -n "${TELEGRAM_BOT_TOKEN}" && -n "${TELEGRAM_CHAT_ID}" ]]; then
-    local tg_bot="${TELEGRAM_BOT_TOKEN#bot}"
-    local tg_text="◈ ${title} — ${message} [${repo_name} (${branch_name})]"
-    local tg_cfg
-    tg_cfg="$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "${tg_bot}")"
-    if [[ "${sync_flag}" == "sync" ]]; then
-      printf '%s\n' "${tg_cfg}" | curl -fsSL -m 8 -K - -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${tg_text}" >/dev/null 2>&1
-      return $?
-    else
-      (printf '%s\n' "${tg_cfg}" | curl -fsSL -m 8 -K - -d "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${tg_text}" >/dev/null 2>&1 &)
-    fi
+  local text="${title} — ${message} [${repo_name} (${branch_name})]"
+  if [[ "${sync_flag}" == "sync" ]]; then
+    send_with_curl "${text}" "${event_type}" "${repo_name}"
+    return
   fi
+  command -v curl >/dev/null 2>&1 || return 1
+  send_with_curl "${text}" "${event_type}" "${repo_name}" 9>&- >/dev/null 2>&1 &
   return 0
 }
 
@@ -1770,7 +1797,7 @@ cmd_notify() {
 
   printf '  %s✦ Dispatching notification for %s (%s)...%s\n' "${C_CYAN}" "${repo_name}" "${branch_name}" "${C_RESET}"
   if send_webhook_notification "test" "Syncalibur Notification (${repo_name})" "${custom_msg}" "Triggered via: syncalibur notify" "sync"; then
-    printf '  %s✓ Notification delivered successfully!%s\n' "${C_GREEN}${C_BOLD}" "${C_RESET}"
+    printf '  %s✓ Notification delivered.%s\n' "${C_GREEN}${C_BOLD}" "${C_RESET}"
     return 0
   else
     printf '  %s✕ Failed to deliver notification. Check your token/chat_id or webhook URL in %s.%s\n' "${C_RED}${C_BOLD}" "${CONFIG_FILE:-syncalibur.env}" "${C_RESET}" >&2
@@ -1815,39 +1842,105 @@ record_sync_failure() {
   hint="$(diagnose_failure_hint "${details} ${reason}")"
 
   mkdir -p "$(dirname "${FAIL_REPORT_FILE}")" 2>/dev/null || true
+  # Line 4 is the reason: one line, whatever git printed
   {
     printf '%s\n' "${ts}"
     printf '%s\n' "${stage}"
     printf '%s (%s)\n' "${targets}" "${branch}"
-    printf '%s\n' "${reason}"
+    printf '%s\n' "$(mask_sensitive_text "${reason}" | tr '\n' ' ')"
     printf '%s\n' "${hint}"
-    printf '%s\n' "${details}"
+    printf '%s\n' "$(mask_sensitive_text "${details}")"
   } > "${FAIL_REPORT_FILE}" 2>/dev/null || true
 }
 
+# What has been sent, one line per failure: epoch|open or closed|key|stage. Without it a conflict that waits
+# overnight sends a message on every pull cycle.
+ALERT_REPEAT_AFTER=21600
+
+alert_key() {
+  local stage="$1" reason="$2"
+  # Leave out what differs between two attempts at the same problem, like the position of a syntax error
+  case "${stage}" in
+    SYNTAX*) reason="${reason%%: *}" ;;
+    "GIT COMMIT"* | "GIT STAGE"*) reason="" ;; # quotes the generated commit message
+    "GIT PUSH"*) reason="$(tr -d '0-9' <<< "${reason}")" ;;
+  esac
+  printf '%s\n%s\n' "${stage}" "${reason}" | cksum | tr ' ' '-'
+}
+
+# alert_is_new <key>: not sent yet, sent more than 6 hours ago, or back after a recovery that is not just flapping
+alert_is_new() {
+  local at state key _ now
+  now="$(date +%s)"
+  [[ -f "${ALERT_SENT_FILE}" ]] || return 0
+  while IFS='|' read -r at state key _; do
+    [[ "${key}" == "$1" && "${at}" =~ ^[0-9]+$ ]] || continue
+    if [[ "${state}" == "open" ]]; then
+      (( now - at < ALERT_REPEAT_AFTER )) && return 1
+    else
+      (( now - at < ALERT_COOLDOWN )) && return 1
+    fi
+  done < "${ALERT_SENT_FILE}"
+  return 0
+}
+
+mark_alert_sent() {
+  local now old
+  now="$(date +%s)"
+  old="$(grep -vF "|$1|" "${ALERT_SENT_FILE}" 2>/dev/null | awk -F'|' -v now="${now}" '$1 + 86400 > now' || true)"
+  atomic_write_file "${ALERT_SENT_FILE}" "${old:+${old}$'\n'}${now}|open|$1|$2"
+}
+
+# Is this kind of failure still going on, although something else just worked?
+alert_still_holds() {
+  case "$1" in
+    "SECRET SHIELD"*) [[ -n "${QUARANTINED[*]-}" ]] ;;
+    "SYNTAX HOLD"*) [[ -n "${HELD[*]-}" ]] ;;
+    # A push that works says nothing about the self-update; its own success path clears with "all"
+    "SELF-UPDATE"*) [[ "$2" != "all" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+# clear_sync_failure [all]: something works again. Sends one recovery message, and only if a failure was sent.
+# shellcheck disable=SC2120
 clear_sync_failure() {
-  # Pushing the other files does not resolve a quarantine: keep its report and the alert cooldown
-  (( ${#QUARANTINED[@]} > 0 )) && grep -qs '^SECRET SHIELD' "${FAIL_REPORT_FILE}" && return 0
+  local scope="${1:-}" at state key stage lines="" recovered=0 report_stage
   if [[ -f "${FAIL_REPORT_FILE}" ]]; then
-    send_webhook_notification "recovery" "✓ Syncalibur Recovered ($(basename "${REPO_ROOT}"))" "Synchronization restored after previous error." "All remotes in sync."
+    report_stage="$(sed -n '2p' "${FAIL_REPORT_FILE}" 2>/dev/null)"
+    # Pushing the other files does not resolve a quarantine: keep its report
+    alert_still_holds "${report_stage}" "${scope}" || rm -f "${FAIL_REPORT_FILE}" "${ALERT_STATE_FILE}" 2>/dev/null
   fi
-  rm -f "${FAIL_REPORT_FILE}" "${ALERT_STATE_FILE}" 2>/dev/null || true
+  [[ -f "${ALERT_SENT_FILE}" ]] || return 0
+  while IFS='|' read -r at state key stage; do
+    [[ -n "${key}" ]] || continue
+    if [[ "${state}" == "open" ]] && ! alert_still_holds "${stage}" "${scope}"; then
+      state="closed"
+      recovered=1
+    fi
+    lines="${lines}${lines:+$'\n'}${at}|${state}|${key}|${stage}"
+  done < "${ALERT_SENT_FILE}"
+  (( recovered )) || return 0
+  atomic_write_file "${ALERT_SENT_FILE}" "${lines}"
+  send_webhook_notification "recovery" "✓ Syncalibur Recovered ($(basename "${REPO_ROOT}"))" "Synchronization restored after previous error." "" || true
 }
 
 send_desktop_alert() {
-  local title="$1" body="$2"
+  # File names from the repository end up in here; they must not become script code
+  local q="'"
+  local title="${1//[\"\\]/${q}}" body="${2//[\"\\]/${q}}"
   case "${OS_KERNEL}" in
     Darwin*)
-      command -v osascript >/dev/null 2>&1 && osascript -e "display notification \"${body//\"/\'}\" with title \"${title//\"/\'}\" sound name \"Basso\"" >/dev/null 2>&1 || true
+      command -v osascript >/dev/null 2>&1 && osascript -e "display notification \"${body}\" with title \"${title}\" sound name \"Basso\"" >/dev/null 2>&1
       ;;
     MINGW*|MSYS*|CYGWIN*)
-      command -v powershell.exe >/dev/null 2>&1 && powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \
-        "[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms'); [System.Windows.Forms.MessageBox]::Show('${body//\'/}', '${title//\'/}', 'OK', 'Warning')" >/dev/null 2>&1 &
+      command -v powershell.exe >/dev/null 2>&1 || return 1
+      # shellcheck disable=SC2016 # PowerShell variables
+      ALERT_TITLE="${title}" ALERT_BODY="${body}" powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \
+        '[void][System.Reflection.Assembly]::LoadWithPartialName("System.Windows.Forms"); [System.Windows.Forms.MessageBox]::Show($env:ALERT_BODY, $env:ALERT_TITLE, "OK", "Warning")' >/dev/null 2>&1 &
       ;;
     *)
-      if command -v notify-send >/dev/null 2>&1; then
-        notify-send -u critical -i "${LOGO_PNG_FILE}" "${title}" "${body}" >/dev/null 2>&1 || true
-      fi
+      command -v notify-send >/dev/null 2>&1 && notify-send -u critical -i "${LOGO_PNG_FILE}" -- "${title}" "${body}" >/dev/null 2>&1
       ;;
   esac
 }
@@ -1866,7 +1959,19 @@ trigger_failure_alert() {
   fi
 
   record_sync_failure "${stage}" "${reason}" "${safe_details}" "${remote}" "${branch}"
-  send_webhook_notification "failure" "✕ Syncalibur Alert — ${stage}" "${reason}" "${safe_details}"
+
+  local key
+  key="$(alert_key "${stage}" "${reason}")"
+  alert_is_new "${key}" || return 0
+
+  # What leaves this machine: names and git's transport messages. Parser and hook output quote the user's files.
+  local public_reason="${reason%%$'\n'*}" public_details=""
+  case "${stage}" in
+    SYNTAX*) public_reason="${public_reason%%: *}" ;;
+    "GIT PUSH"* | "BIDIRECTIONAL SYNC"* | "SELF-UPDATE"*) public_details="${safe_details}" ;;
+  esac
+  send_webhook_notification "failure" "✕ Syncalibur Alert — ${stage}" "${public_reason}" \
+    "${public_details:-Run 'syncalibur alert' on this computer for details.}" && mark_alert_sent "${key}" "${stage}"
 
   [[ "${ALERT_TERMINAL}" == "true" ]] || return 0
 
@@ -1881,7 +1986,9 @@ trigger_failure_alert() {
   fi
   printf '%s\n' "${now}" > "${ALERT_STATE_FILE}" 2>/dev/null || true
 
-  send_desktop_alert "Syncalibur — Issue Detected ($(basename "${REPO_ROOT}"))" "${reason}"
+  mark_alert_sent "${key}" "${stage}"
+
+  send_desktop_alert "Syncalibur — Issue Detected ($(basename "${REPO_ROOT}"))" "$(mask_sensitive_text "${public_reason}")" || true
 
   if [[ "${SYNCALIBUR_BACKGROUND:-0}" != "1" && -t 1 ]]; then
     return 0
@@ -1892,13 +1999,16 @@ trigger_failure_alert() {
     return 0
   fi
 
-  local alert_cmd="SYNCALIBUR_CONFIG=\"${CONFIG_FILE}\" \"${SCRIPT_PATH}\" alert --wait"
+  # The window is about this repository, not about the configured one
+  local alert_cmd osa_cmd
+  printf -v alert_cmd 'SYNCALIBUR_CONFIG=%q %q alert --wait %q' "${CONFIG_FILE}" "${SCRIPT_PATH}" "${REPO_ROOT}"
 
   case "${OS_KERNEL}" in
     Darwin*)
       if command -v osascript >/dev/null 2>&1; then
+        osa_cmd="${alert_cmd//\\/\\\\}"
         osascript -e "tell application \"Terminal\" to activate" \
-                  -e "tell application \"Terminal\" to do script \"${alert_cmd//\"/\\\"}\"" >/dev/null 2>&1 &
+                  -e "tell application \"Terminal\" to do script \"${osa_cmd//\"/\\\"}\"" >/dev/null 2>&1 &
       fi
       ;;
     MINGW*|MSYS*|CYGWIN*)
@@ -1906,7 +2016,7 @@ trigger_failure_alert() {
         local bash_win script_win
         bash_win="$(cygpath -w "$(command -v bash)")"
         script_win="$(cygpath -w "${SCRIPT_PATH}")"
-        cmd.exe //c start "Syncalibur Status & Diagnostic Alert" "${bash_win}" "${script_win}" alert --wait >/dev/null 2>&1 &
+        cmd.exe //c start "Syncalibur Status & Diagnostic Alert" "${bash_win}" "${script_win}" alert --wait "$(cygpath -w "${REPO_ROOT}")" >/dev/null 2>&1 &
       fi
       ;;
     *)
@@ -1934,7 +2044,7 @@ trigger_failure_alert() {
       elif command -v wezterm >/dev/null 2>&1; then
         wezterm start -- bash -c "${alert_cmd}" >/dev/null 2>&1 &
       elif command -v tilix >/dev/null 2>&1; then
-        tilix -t "Syncalibur Status & Diagnostic Alert" -e "bash -c '${alert_cmd}'" >/dev/null 2>&1 &
+        tilix -t "Syncalibur Status & Diagnostic Alert" -e "bash -c $(printf '%q' "${alert_cmd}")" >/dev/null 2>&1 &
       elif command -v mate-terminal >/dev/null 2>&1; then
         mate-terminal --title="Syncalibur Status & Diagnostic Alert" -x bash -c "${alert_cmd}" >/dev/null 2>&1 &
       elif command -v x-terminal-emulator >/dev/null 2>&1; then
@@ -2026,14 +2136,14 @@ cmd_alert() {
     exec 8>&-
     if [[ "${reply}" =~ ^[Xx]$ ]]; then
       cmd_shield off "${REPO_ROOT}"
-      clear_sync_failure
+      rm -f "${FAIL_REPORT_FILE}"
       echo -e "\n  ${C_GREEN}✓ Syncalibur Shields DISABLED for $(basename "${REPO_ROOT}") (Test Mode Active)!${C_RESET}"
       echo -e "  ${C_CYAN}Retrying push now...${C_RESET}\n"
       cmd_push "${REPO_ROOT}" || true
     elif [[ "${reply}" =~ ^[Ll]$ ]]; then
       cmd_logs
     elif [[ "${reply}" =~ ^[Rr]$ ]]; then
-      clear_sync_failure
+      rm -f "${FAIL_REPORT_FILE}"
       cmd_push "${REPO_ROOT}" || cmd_restart
     fi
   fi
