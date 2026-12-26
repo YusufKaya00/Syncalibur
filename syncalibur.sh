@@ -4044,83 +4044,196 @@ write_config_mode() {
   fi
 }
 
-cmd_hook() {
-  local action="${1:-status}"
-  local current_repo
-  current_repo="$(git rev-parse --show-toplevel 2>/dev/null || echo "${REPO_ROOT}")"
-  local hooks_dir
-  hooks_dir="$(git -C "${current_repo}" rev-parse --git-path hooks 2>/dev/null || echo "${current_repo}/.git/hooks")"
-  [[ "${hooks_dir}" != /* ]] && hooks_dir="${current_repo}/${hooks_dir}"
+# Prints a hook file without Syncalibur's own part. Prints nothing if nothing else is in there.
+hook_without_ours() {
+  awk '
+    /^# --- BEGIN SYNCALIBUR / { ours = 1 }
+    ! ours { text = text $0 "\n"; if ($0 !~ /^#!/ && $0 !~ /^[[:space:]]*$/) other = 1 }
+    /^# --- END SYNCALIBUR / { ours = 0 }
+    END { if (other) printf "%s", text }
+  ' "$1"
+}
 
-  if ! git -C "${current_repo}" rev-parse --git-dir >/dev/null 2>&1; then
-    echo -e "${C_RED}✕ Not a Git repository.${C_RESET}"
+hook_is_ours() { grep -qs '^# --- BEGIN SYNCALIBUR ' "$1"; }
+
+print_hook() {
+  local name="$1" known_path="$2"
+  cat << 'HOOK_EOF'
+#!/usr/bin/env bash
+HOOK_EOF
+  printf '# --- BEGIN SYNCALIBUR %s HOOK ---\n' "$(printf '%s' "${name}" | tr '[:lower:]' '[:upper:]')"
+  cat << 'HOOK_EOF'
+# Written by 'syncalibur hook install'; 'syncalibur hook uninstall' removes it and restores the previous hook.
+previous="$0.pre-syncalibur"
+if [ -x "${previous}" ]; then
+  "${previous}" "$@" || exit $?
+fi
+HOOK_EOF
+  printf 'syncalibur=%q\n' "${known_path}"
+  cat << 'HOOK_EOF'
+[ -x "${syncalibur}" ] || syncalibur="$(command -v syncalibur 2>/dev/null)"
+[ -x "${syncalibur}" ] || syncalibur="${HOME}/.local/bin/syncalibur"
+HOOK_EOF
+  if [[ "${name}" == "pre-commit" ]]; then
+    cat << 'HOOK_EOF'
+if [ -x "${syncalibur}" ]; then
+  "${syncalibur}" check --staged >&2
+  result=$?
+else
+  result=127
+fi
+case "${result}" in
+  0 | 4) ;;
+  126 | 127) echo "▲ Syncalibur was not found: this commit was NOT checked for secrets." >&2 ;;
+  2 | 3)
+    echo "✕ Commit stopped by Syncalibur: fix the files above, or skip the check with 'git commit --no-verify'." >&2
+    exit 1
+    ;;
+  *)
+    echo "✕ Commit stopped: Syncalibur could not check the files (see above). Skip the check with 'git commit --no-verify'." >&2
+    exit 1
+    ;;
+esac
+HOOK_EOF
+  else
+    cat << 'HOOK_EOF'
+# Only for a commit without a message of its own (-m, a merge, a template...)
+if [ -z "$2" ] && [ -x "${syncalibur}" ]; then
+  if suggestion="$("${syncalibur}" commit-msg 2>/dev/null)" && [ -n "${suggestion}" ]; then
+    template="$(cat "$1")"
+    printf '%s\n%s\n' "${suggestion}" "${template}" > "$1"
+  fi
+fi
+HOOK_EOF
+  fi
+  printf '# --- END SYNCALIBUR %s HOOK ---\n' "$(printf '%s' "${name}" | tr '[:lower:]' '[:upper:]')"
+}
+
+# Puts our hook in place. A hook that is there already is kept as <hook>.pre-syncalibur and still runs first.
+install_hook() {
+  local file="$1" known_path="$2" previous="$1.pre-syncalibur" tmp others
+  if [[ -e "${file}" || -L "${file}" ]]; then
+    if ! hook_is_ours "${file}"; then
+      if [[ -e "${previous}" || -L "${previous}" ]]; then
+        echo -e "  ${C_RED}✕ $(basename "${file}"): there is a hook of yours and an older one kept as $(basename "${previous}"). Combine them into one, then try again.${C_RESET}" >&2
+        return 1
+      fi
+      mv "${file}" "${previous}" || return 1
+      echo -e "  ${C_SLATE}Your own $(basename "${file}") hook is kept as $(basename "${previous}") and runs first.${C_RESET}"
+    else
+      # Older versions wrote only the marked part; anything else in the file is the user's
+      others="$(hook_without_ours "${file}")"
+      if [[ -n "${others}" && ! -e "${previous}" ]]; then
+        printf '%s\n' "${others}" > "${previous}" && chmod +x "${previous}" || return 1
+      fi
+    fi
+  fi
+  tmp="$(mktemp "${file}.XXXXXX")" || return 1
+  # mv, not a write into the file: it may be a symlink to a script of the user's
+  if print_hook "$(basename "${file}")" "${known_path}" > "${tmp}" && chmod 755 "${tmp}" && mv -f "${tmp}" "${file}"; then
+    return 0
+  fi
+  rm -f "${tmp}"
+  return 1
+}
+
+uninstall_hook() {
+  local file="$1" previous="$1.pre-syncalibur" others
+  if [[ ! -e "${file}" && ! -L "${file}" ]]; then
+    echo -e "  ${C_SLATE}○ $(basename "${file}"): not installed${C_RESET}"
+  elif ! hook_is_ours "${file}"; then
+    echo -e "  ${C_AMBER}▲ $(basename "${file}"): not Syncalibur's, left alone${C_RESET}"
+    return 0
+  else
+    others="$(hook_without_ours "${file}")"
+    rm -f "${file}" || return 1
+    if [[ -n "${others}" && ! -e "${previous}" ]]; then
+      printf '%s\n' "${others}" > "${file}" && chmod +x "${file}" || return 1
+    fi
+    echo -e "  ${C_GREEN}✓ $(basename "${file}"): removed${C_RESET}"
+  fi
+  if [[ -e "${previous}" || -L "${previous}" ]] && [[ ! -e "${file}" ]]; then
+    mv "${previous}" "${file}" || return 1
+    echo -e "  ${C_GREEN}✓ $(basename "${file}"): your own hook is back${C_RESET}"
+  fi
+}
+
+cmd_hook() {
+  local action="status" force=0 arg
+  for arg in "$@"; do
+    case "${arg}" in
+      install | uninstall | status) action="${arg}" ;;
+      --force) force=1 ;;
+      *) is_repo_path_arg "${arg}" || { usage_error "'hook' does not know '${arg}' (install, uninstall, status)."; return 2; } ;;
+    esac
+  done
+  cd "${REPO_ROOT}" || return 1
+
+  local hooks_dir common inside=0 name rc=0
+  hooks_dir="$(git rev-parse --git-path hooks)" || return 1
+  [[ "${hooks_dir}" == /* ]] || hooks_dir="${REPO_ROOT}/${hooks_dir}"
+  hooks_dir="$(resolve_path "${hooks_dir}")"
+  common="$(resolve_path "${GIT_COMMON_DIR}")"
+  case "${hooks_dir}/" in
+    "${common}"/*) inside=2 ;;
+    "${REPO_ROOT}"/*) inside=1 ;;
+  esac
+  if [[ "${action}" != "status" ]] && (( ! inside && ! force )); then
+    echo -e "${C_RED}✕ Git takes this repository's hooks from ${hooks_dir:-another folder} (core.hooksPath), which other repositories may use too.${C_RESET}" >&2
+    echo "  Nothing was changed. To do it anyway: syncalibur hook ${action} --force" >&2
     return 1
   fi
 
-  local pre_commit_hook="${hooks_dir}/pre-commit"
-  local prep_msg_hook="${hooks_dir}/prepare-commit-msg"
-
   case "${action}" in
     install)
-      mkdir -p "${hooks_dir}"
-      # 1. Install pre-commit hook (Secret Shield & Syntax Hold)
-      cat > "${pre_commit_hook}" << 'HOOK_EOF'
-#!/usr/bin/env bash
-# --- BEGIN SYNCALIBUR PRE-COMMIT HOOK ---
-# Universal pre-commit protection: Secret Shield & Syntax Hold
-if command -v syncalibur >/dev/null 2>&1; then
-  if ! syncalibur check "$(git rev-parse --show-toplevel)" 2>&1; then
-    echo -e "${C_RED}✕ [SYNCALIBUR HOOK] Commit rejected: fix syntax errors or remove secrets.${C_RESET}" >&2
-    exit 1
-  fi
-fi
-# --- END SYNCALIBUR PRE-COMMIT HOOK ---
-HOOK_EOF
-      chmod +x "${pre_commit_hook}"
-
-      # 2. Install prepare-commit-msg hook (Auto Conventional Commit default)
-      cat > "${prep_msg_hook}" << 'HOOK_EOF'
-#!/usr/bin/env bash
-# --- BEGIN SYNCALIBUR PREPARE-COMMIT-MSG HOOK ---
-COMMIT_MSG_FILE="$1"
-COMMIT_SOURCE="$2"
-if [[ -z "${COMMIT_SOURCE}" ]] && command -v syncalibur >/dev/null 2>&1; then
-  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-  SUGG="$(syncalibur commit-msg "${REPO_ROOT}" 2>/dev/null || true)"
-  if [[ -n "${SUGG}" ]]; then
-    printf '%s\n\n# Syncalibur AST Conventional Commit Suggestion\n' "${SUGG}" > "${COMMIT_MSG_FILE}"
-  fi
-fi
-# --- END SYNCALIBUR PREPARE-COMMIT-MSG HOOK ---
-HOOK_EOF
-
-      chmod +x "${prep_msg_hook}"
-
-      echo -e "${C_GREEN}✓ Installed Syncalibur Git hooks in $(basename "${current_repo}")/.git/hooks:${C_RESET}"
-      echo -e "  • ${C_CYAN}pre-commit${C_RESET}         (Secret Shield & Syntax Hold gate)"
-      echo -e "  • ${C_CYAN}prepare-commit-msg${C_RESET} (AST Conventional Commit suggestions)"
+      mkdir -p "${hooks_dir}" || return 1
+      # A hooks folder that is part of the repository gets shared: keep this machine's paths out of it
+      local known_path="${SCRIPT_PATH}"
+      (( inside == 1 )) && known_path=""
+      for name in pre-commit prepare-commit-msg; do
+        install_hook "${hooks_dir}/${name}" "${known_path}" || rc=1
+      done
+      if (( rc != 0 )); then
+        echo -e "${C_RED}✕ The hooks are not (all) installed.${C_RESET}" >&2
+        return 1
+      fi
+      echo -e "${C_GREEN}✓ Git hooks installed in ${hooks_dir}${C_RESET}"
+      echo -e "  • ${C_CYAN}pre-commit${C_RESET}          stops a commit with secrets, syntax errors or conflict markers"
+      echo -e "  • ${C_CYAN}prepare-commit-msg${C_RESET}  suggests a commit message"
       ;;
-
     uninstall)
-      rm -f "${pre_commit_hook}" "${prep_msg_hook}"
-      echo -e "${C_GREEN}✓ Uninstalled Syncalibur Git hooks from $(basename "${current_repo}")/.git/hooks.${C_RESET}"
+      echo -e "${C_CYAN}◈ Removing Syncalibur's Git hooks${C_RESET} [${hooks_dir}]"
+      for name in pre-commit prepare-commit-msg; do
+        uninstall_hook "${hooks_dir}/${name}" || rc=1
+      done
+      return "${rc}"
       ;;
-
-    status|*)
-      echo -e "${C_CYAN}◈ Syncalibur Git Hook Status${C_RESET} [$(basename "${current_repo}")]"
-      if [[ -x "${pre_commit_hook}" ]]; then
-        echo -e "  ${C_GREEN}✓ pre-commit${C_RESET}         : Active (${pre_commit_hook})"
-      else
-        echo -e "  ${C_SLATE}○ pre-commit${C_RESET}         : Not installed"
-      fi
-      if [[ -x "${prep_msg_hook}" ]]; then
-        echo -e "  ${C_GREEN}✓ prepare-commit-msg${C_RESET} : Active (${prep_msg_hook})"
-      else
-        echo -e "  ${C_SLATE}○ prepare-commit-msg${C_RESET} : Not installed"
-      fi
-      echo -e "  ${C_SLATE}Run 'syncalibur hook install' to activate universal protection.${C_RESET}"
+    *)
+      echo -e "${C_CYAN}◈ Syncalibur Git Hook Status${C_RESET} [${hooks_dir}]"
+      for name in pre-commit prepare-commit-msg; do
+        if hook_is_ours "${hooks_dir}/${name}" && [[ -x "${hooks_dir}/${name}" ]]; then
+          echo -e "  ${C_GREEN}✓ ${name}${C_RESET}: active"
+          grep -qs 'pre-syncalibur' "${hooks_dir}/${name}" \
+            || echo -e "    ${C_AMBER}▲ From an old version that lets secrets through. Run 'syncalibur hook install' again.${C_RESET}"
+        elif [[ -e "${hooks_dir}/${name}" ]]; then
+          echo -e "  ${C_SLATE}○ ${name}: a hook that is not Syncalibur's${C_RESET}"
+        else
+          echo -e "  ${C_SLATE}○ ${name}: not installed${C_RESET}"
+        fi
+      done
+      echo -e "  ${C_SLATE}'syncalibur hook install' protects every 'git commit' in this repository.${C_RESET}"
       ;;
   esac
+}
+
+# A suggested message for what is staged; used by the prepare-commit-msg hook
+cmd_commit_msg() {
+  local arg
+  for arg in "$@"; do
+    is_repo_arg "${arg}" || { usage_error "'commit-msg' takes no options."; return 2; }
+  done
+  ensure_go_engine || { echo "✕ 'commit-msg' needs the Syncalibur engine." >&2; return 1; }
+  "${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}"
 }
 
 # For commands that take nothing but a repository
