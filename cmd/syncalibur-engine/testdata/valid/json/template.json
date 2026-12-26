@@ -1,0 +1,1 @@
+{ "name": "{{ cookiecutter.name }}", {% if cookiecutter.x %}"x": 1{% endif %} }

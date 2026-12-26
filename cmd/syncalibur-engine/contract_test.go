@@ -15,6 +15,7 @@ import (
 
 // Built at runtime so that no credential-shaped text is in the source.
 var fakeGitHubToken = "gh" + "p_" + "R7kQ2mXv9TzL4bWc8NfY3hJd6PgS1aUe5KoB"
+var fakeAWSSecret = "kP3x/Vb9QmT2wZr7" + "Lc5YhN8dJf4GsA1u" + "Eo6RiB0t"
 
 type testRepo struct {
 	t   *testing.T

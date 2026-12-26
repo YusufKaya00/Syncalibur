@@ -75,7 +75,7 @@ func TestDetectSecretsInFile(t *testing.T) {
 
 	// 7. File with 'test' in name that contains a secret must NOT be bypassed
 	testCredFile := filepath.Join(tmpDir, "latest_creds.py")
-	_ = os.WriteFile(testCredFile, []byte("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"), 0644)
+	_ = os.WriteFile(testCredFile, []byte("AWS_SECRET_ACCESS_KEY="+fakeAWSSecret+"\n"), 0644)
 	if hasSecret, _ := detectSecretsInFile(testCredFile); !hasSecret {
 		t.Errorf("expected latest_creds.py with secret to be detected, but it bypassed scanning!")
 	}
@@ -952,26 +952,6 @@ func Greet() string { return "Hello from feature" }
 	}
 }
 
-func TestIsBinaryFile(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	// UTF-8 plain text file
-	textFile := filepath.Join(tmpDir, "readme.txt")
-	_ = os.WriteFile(textFile, []byte("Hello World, this is normal text.\n"), 0644)
-	isBin, err := isBinaryFile(textFile)
-	if err != nil || isBin {
-		t.Errorf("expected plain text file NOT to be flagged as binary (isBin=%v, err=%v)", isBin, err)
-	}
-
-	// Binary file with null bytes
-	binFile := filepath.Join(tmpDir, "data.bin")
-	_ = os.WriteFile(binFile, []byte{0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x00, 0x00}, 0644)
-	isBin2, err := isBinaryFile(binFile)
-	if err != nil || !isBin2 {
-		t.Errorf("expected file with null bytes to be flagged as binary (isBin=%v, err=%v)", isBin2, err)
-	}
-}
-
 func TestModeCycleAndBadge(t *testing.T) {
 	// Mode badge checks
 	if !strings.Contains(getModeBadge("autopilot"), "Autopilot") {
@@ -1047,32 +1027,6 @@ func TestCockpitAnimations(t *testing.T) {
 			if runeCount != 44 {
 				t.Fatalf("frame %d row %d: expected exactly 44 visible runes, got %d (%s)", frame, r, runeCount, clean)
 			}
-		}
-	}
-}
-
-func TestIsTypeScriptSyntaxError(t *testing.T) {
-	syntaxErrors := []string{
-		"Component.tsx(1,40): error TS1005: ';' expected.",
-		"Component.tsx(1,15): error TS1109: Expression expected.",
-		"Component.tsx(5,1): error TS1128: Declaration or statement expected.",
-	}
-	for _, se := range syntaxErrors {
-		if !isTypeScriptSyntaxError(se) {
-			t.Errorf("expected '%s' to be recognized as TS syntax error", se)
-		}
-	}
-
-	semanticErrors := []string{
-		"Component.tsx(1,38): error TS7026: JSX element implicitly has type 'any' because no interface 'JSX.IntrinsicElements' exists.",
-		"Component.tsx(1,20): error TS2304: Cannot find name 'document'.",
-		"Component.tsx(1,20): error TS2307: Cannot find module 'react' or its corresponding type declarations.",
-		"Component.tsx(1,20): error TS2584: Cannot find name 'console'. Do you need to change your target library?",
-		"Component.tsx(1,20): error TS2318: Cannot find global type 'Boolean'.",
-	}
-	for _, se := range semanticErrors {
-		if isTypeScriptSyntaxError(se) {
-			t.Errorf("expected semantic error '%s' to NOT be flagged as syntax error", se)
 		}
 	}
 }
@@ -1250,7 +1204,7 @@ func TestDetectSecretsUnquotedAndUTF16(t *testing.T) {
 	hasSecret, reason := detectSecretsInFile(tmpYaml.Name())
 	if !hasSecret {
 		t.Errorf("expected unquoted YAML secret to be detected, but was missed")
-	} else if !strings.Contains(reason, "matches known credential signature") {
+	} else if !strings.HasSuffix(reason, ": credential, line 2, AIza…34") {
 		t.Errorf("unexpected reason: %s", reason)
 	}
 
@@ -1261,7 +1215,7 @@ func TestDetectSecretsUnquotedAndUTF16(t *testing.T) {
 	}
 	defer os.Remove(tmpUtf16.Name())
 
-	secretPlain := "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+	secretPlain := "aws_secret_access_key = " + fakeAWSSecret + "\n"
 	u16Runes := utf16.Encode([]rune(secretPlain))
 	buf := []byte{0xFF, 0xFE} // UTF-16 LE BOM
 	for _, r := range u16Runes {
@@ -1272,7 +1226,7 @@ func TestDetectSecretsUnquotedAndUTF16(t *testing.T) {
 	hasU16Secret, u16Reason := detectSecretsInFile(tmpUtf16.Name())
 	if !hasU16Secret {
 		t.Errorf("expected UTF-16 encoded AWS secret to be detected, but was bypassed")
-	} else if !strings.Contains(u16Reason, "matches known credential signature") {
+	} else if !strings.Contains(u16Reason, ": AWS secret access key, line 1, …") {
 		t.Errorf("unexpected UTF-16 reason: %s", u16Reason)
 	}
 }
@@ -1297,7 +1251,7 @@ func TestDetectSecretsLargeFileNoBypass(t *testing.T) {
 	hasSecret, reason := detectSecretsInFile(tmpFile.Name())
 	if !hasSecret {
 		t.Errorf("expected secret in SQL dump to be detected, but was missed")
-	} else if !strings.Contains(reason, "matches known credential signature") {
+	} else if !strings.HasSuffix(reason, ": GitHub token, line 250, ghp_…89") {
 		t.Errorf("unexpected reason: %s", reason)
 	}
 }

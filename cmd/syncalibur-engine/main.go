@@ -16,7 +16,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -41,8 +40,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf16"
 )
 
 
@@ -447,7 +444,8 @@ func main() {
 		fmt.Println("  ui                   Launch interactive live TUI cockpit")
 		fmt.Println("  smart-stage [repo]   Analyze and partition working tree changes into atomic scoped groups")
 		fmt.Println("  commit-msg [repo]    Generate Conventional Commit message for staged diff")
-		fmt.Println("  preflight [repo]     Run Shannon entropy & syntax validation (--no-shield supported)")
+		fmt.Println("  preflight [repo]     Scan changes for secrets and broken syntax (--staged-only, --secrets-only,")
+		fmt.Println("                       --no-syntax, --no-shield, --scope <path>, --json)")
 		fmt.Println("  shield [subcmd]      Toggle or check Secret Shield & Syntax Hold (on | off | toggle | status)")
 		fmt.Println("  release [mode]       Automated SemVer release & CHANGELOG generation")
 		fmt.Println("  sparkline [repo]     Render 7-day commit velocity sparkline")
@@ -1070,177 +1068,13 @@ func tryAICommitMessage(repoRoot string) string {
 // 3. Pre-flight Syntax Gate & Shannon Entropy Secret Shield (`preflight`)
 // ==============================================================================
 
-var (
-	uuidRegex    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	pureHexRegex = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
-	// Public YouTube channel ID, random enough to pass for a token
-	youtubeChannelRegex = regexp.MustCompile(`^UC[A-Za-z0-9_-]{22}$`)
-)
-
-func hasLetterAndDigit(s string) bool {
-	hasLetter := false
-	hasDigit := false
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-			hasLetter = true
-		} else if r >= '0' && r <= '9' {
-			hasDigit = true
-		}
-		if hasLetter && hasDigit {
-			return true
-		}
-	}
-	return false
+// leavesRoot: "..notes.md" is an ordinary file name, "../notes.md" is not.
+func leavesRoot(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
-
-func calculateShannonEntropy(s string) float64 {
-	if len(s) == 0 {
-		return 0
-	}
-	var freq [256]float64
-	var unicodeFreq map[rune]float64
-	hasUnicode := false
-	total := float64(len([]rune(s)))
-
-	for _, r := range s {
-		if uint32(r) < 256 {
-			freq[r]++
-		} else {
-			hasUnicode = true
-			if unicodeFreq == nil {
-				unicodeFreq = make(map[rune]float64)
-			}
-			unicodeFreq[r]++
-		}
-	}
-
-	var entropy float64
-	for _, count := range freq {
-		if count > 0 {
-			p := count / total
-			entropy -= p * math.Log2(p)
-		}
-	}
-	if hasUnicode {
-		for _, count := range unicodeFreq {
-			p := count / total
-			entropy -= p * math.Log2(p)
-		}
-	}
-	return entropy
-}
-
-var knownSecretRegexes = []*regexp.Regexp{
-	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),                                                            // AWS Access Key ID
-	regexp.MustCompile(`(?i)aws[_-]?secret[_-]?access[_-]?key\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?`), // AWS Secret Access Key
-	regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9_]{36,}\b`),                                                // GitHub Classic Tokens
-	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{82}\b`),                                                // GitHub Fine-Grained PAT
-	regexp.MustCompile(`\bglpat-[A-Za-z0-9\-]{20,}\b`),                                                   // GitLab PAT
-	regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{32,}\b`),                                                      // OpenAI Key
-	regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{32,}\b`),                                                  // Anthropic Key
-	regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`),                                               // Slack Token
-	regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{24,}\b`),                                   // Stripe Keys
-	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),                                             // Private Key (RSA, EC, PKCS8, OPENSSH)
-	regexp.MustCompile(`(?i)(?:api[_-]?key|secret|password|auth[_-]?token|bearer)\s*[:=]\s*["']?([A-Za-z0-9_\-+/=]{20,})["']?`), // Generic Secret assignments
-}
-
-
-// Value of a credential assignment in prose, tables or code: `token: X`, `API key (prod) = X`, `| Password | X |`, `Bearer X`.
-// \x60 is a backtick.
-var docCredentialRegex = regexp.MustCompile(`(?i)(?:` +
-	`(?:key|token|secret|passw(?:or)?d|credential|bearer|basic)[\pL\w'’-]*["'\x60*]*` + // name
-	`(?:\s*(?:\(|for\s|:)[^=|,.;\x60]{0,30}[:=|]|(?:\s+is)?[\s:=|])` + // qualifier or type, then the separator
-	`|auth[\w-]*["'\x60*]*\s*[:=])` +
-	`["'\x60*\s:=|>→–—-]*([^\s"'\x60|]{24,})`)
-
-// Link targets often carry harmless signed query strings
-var docLinkTargetRegex = regexp.MustCompile(`\]\([^)]*\)`)
-
-var defaultSensitiveGlobs = []string{
-	".env*", "*.tfstate*", "*.tfvars*", "credentials.json", "*serviceaccount*.json",
-	"client_secret*.json", "azureProfile.json", "*.pem", "*.key", "*.p12", "*.pfx",
-	"*.pkcs12", "*.jks", "*.keystore", "id_rsa*", "id_ecdsa*", "id_ed25519*", "id_dsa*",
-	"*.asc", "secring.gpg", "*.kdbx", "kubeconfig", "*.kubeconfig", "*.ovpn", "*.tblk",
-	"auth.json", ".netrc", ".npmrc", ".pypirc", "*.htpasswd", "*.dump", "*.rdb",
-}
-
-func matchesSensitivePattern(filePath string) bool {
-	base := strings.ToLower(filepath.Base(filePath))
-	// Whitelist templates and samples
-	if strings.HasSuffix(base, ".example") || strings.HasSuffix(base, ".sample") ||
-		strings.HasSuffix(base, ".template") || strings.HasSuffix(base, ".dist") ||
-		strings.HasSuffix(base, ".default") || strings.HasSuffix(base, ".skel") {
-		return false
-	}
-	for _, pattern := range defaultSensitiveGlobs {
-		if matched, _ := filepath.Match(pattern, base); matched {
-			return true
-		}
-	}
-	return false
-}
-
-func decodeUTF16(b []byte) string {
-	if len(b) < 2 {
-		return string(b)
-	}
-	var endian binary.ByteOrder = binary.LittleEndian
-	offset := 0
-	if b[0] == 0xFF && b[1] == 0xFE {
-		endian = binary.LittleEndian
-		offset = 2
-	} else if b[0] == 0xFE && b[1] == 0xFF {
-		endian = binary.BigEndian
-		offset = 2
-	} else {
-		return string(b)
-	}
-
-	u16 := make([]uint16, (len(b)-offset)/2)
-	for i := range u16 {
-		u16[i] = endian.Uint16(b[offset+i*2:])
-	}
-	runes := utf16.Decode(u16)
-	return string(runes)
-}
-
-func isBinaryFile(filePath string) (bool, error) {
-	st, err := os.Lstat(filePath)
-	if err != nil {
-		return false, err
-	}
-	if !st.Mode().IsRegular() {
-		return false, nil
-	}
-
-	f, err := os.Open(filePath)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-
-	buf := make([]byte, 8000)
-	n, err := f.Read(buf)
-	if err != nil && err != io.EOF {
-		return false, err
-	}
-
-	// UTF-16 BOM (Little Endian or Big Endian) denotes text, not binary
-	if n >= 2 && ((buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)) {
-		return false, nil
-	}
-
-	for i := 0; i < n; i++ {
-		if buf[i] == 0 {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 
 func isSafePath(repoRoot, relPath string) (bool, string) {
-	if clean := filepath.ToSlash(filepath.Clean(relPath)); filepath.IsAbs(relPath) || clean == ".." || strings.HasPrefix(clean, "../") {
+	if filepath.IsAbs(relPath) || leavesRoot(filepath.Clean(relPath)) {
 		return false, "path targets location outside repository"
 	}
 	absPath := filepath.Join(repoRoot, relPath)
@@ -1264,8 +1098,8 @@ func isSafePath(repoRoot, relPath string) (bool, string) {
 	}
 
 	relToRoot, err := filepath.Rel(canonicalRoot, canonicalTarget)
-	if err != nil || strings.HasPrefix(relToRoot, "..") || filepath.IsAbs(relToRoot) {
-		return false, fmt.Sprintf("path traverses outside repository via symlink: %s -> %s", relPath, canonicalTarget)
+	if err != nil || leavesRoot(relToRoot) || filepath.IsAbs(relToRoot) {
+		return false, fmt.Sprintf("path traverses outside repository via symlink: %s -> %s", displayPath(relPath), displayPath(canonicalTarget))
 	}
 
 	targetSt, err := os.Stat(canonicalTarget)
@@ -1273,417 +1107,7 @@ func isSafePath(repoRoot, relPath string) (bool, string) {
 		return false, "failed to stat resolved path"
 	}
 	if !targetSt.Mode().IsRegular() && !targetSt.Mode().IsDir() {
-		return false, fmt.Sprintf("special file/socket/pipe rejected: %s", relPath)
-	}
-
-	return true, ""
-}
-
-func detectConflictMarkers(filePath string) (bool, string) {
-	base := strings.ToLower(filepath.Base(filePath))
-	if strings.HasSuffix(base, "_test.go") || strings.HasSuffix(base, ".test.ts") || strings.HasSuffix(base, ".test.js") || strings.HasPrefix(base, "fixture_") {
-		return false, ""
-	}
-
-	st, err := os.Lstat(filePath)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > 10*1024*1024 {
-		return false, ""
-	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return false, ""
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-
-	lineNum := 0
-	inConflictBlock := false
-	for scanner.Scan() {
-		lineNum++
-		line := strings.TrimRight(scanner.Text(), "\r\n")
-		if strings.HasPrefix(line, "<<<<<<< ") {
-			inConflictBlock = true
-			return true, fmt.Sprintf("%s:%d: unresolved merge conflict marker '<<<<<<<'", filepath.Base(filePath), lineNum)
-		} else if strings.HasPrefix(line, ">>>>>>> ") {
-			return true, fmt.Sprintf("%s:%d: unresolved merge conflict marker '>>>>>>>'", filepath.Base(filePath), lineNum)
-		} else if line == "=======" || line == "|||||||" || strings.HasPrefix(line, "||||||| ") {
-			// Standalone '=======' without preceding '<<<<<<<' is likely a CommonMark Setext H1 header
-			if inConflictBlock {
-				return true, fmt.Sprintf("%s:%d: unresolved merge conflict marker '%s'", filepath.Base(filePath), lineNum, strings.Fields(line)[0])
-			}
-		}
-	}
-	return false, ""
-}
-
-func detectSecretsInFile(filePath string) (bool, string) {
-	base := strings.ToLower(filepath.Base(filePath))
-
-	// Unit test files: only skip heuristic entropy scanning to avoid false positives on mock/dummy test values,
-	// but ALWAYS verify blacklist patterns (.env, id_rsa, *.pem, credentials.json, etc.).
-	// NEVER use strings.Contains(base, "test") as that would blindly bypass test_api_keys.json or latest_creds.py!
-	isTestCode := strings.HasSuffix(base, "_test.go") || strings.HasSuffix(base, ".test.ts") ||
-		strings.HasSuffix(base, ".test.js") || strings.HasSuffix(base, ".spec.ts") ||
-		strings.HasSuffix(base, ".spec.js") || strings.HasPrefix(base, "fixture_") ||
-		strings.HasSuffix(base, "_fixture.json")
-
-	// 1. Blacklist pattern verification (always enforced, even in test code)
-	if matchesSensitivePattern(filePath) {
-		return true, fmt.Sprintf("%s (matches sensitive file pattern blacklist)", filepath.Base(filePath))
-	}
-
-	if isTestCode {
-		return false, ""
-	}
-
-	// 2. Binary safety check (check header bytes)
-	if isBin, _ := isBinaryFile(filePath); isBin {
-		return false, ""
-	}
-
-	f, err := os.Open(filePath)
-	if err != nil {
-		return false, ""
-	}
-	defer f.Close()
-
-	bom := make([]byte, 2)
-	nBom, _ := f.Read(bom)
-	isUTF16 := nBom >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF))
-	_, _ = f.Seek(0, io.SeekStart)
-
-	ext := strings.ToLower(filepath.Ext(filePath))
-	isDocFile := ext == ".md" || ext == ".markdown" || ext == ".rst" || ext == ".txt"
-
-	var scanner *bufio.Scanner
-	if isUTF16 {
-		limited := io.LimitReader(f, 20*1024*1024)
-		rawBytes, err := io.ReadAll(limited)
-		if err != nil {
-			return false, ""
-		}
-		decodedStr := decodeUTF16(rawBytes)
-		scanner = bufio.NewScanner(strings.NewReader(decodedStr))
-	} else {
-		limited := io.LimitReader(f, 50*1024*1024)
-		scanner = bufio.NewScanner(limited)
-	}
-
-	buf := make([]byte, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-
-	lineNum := 0
-	for scanner.Scan() {
-		lineNum++
-		line := scanner.Text()
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
-			// Skip explicit sample/example comments
-			if strings.Contains(strings.ToLower(trimmed), "example") || strings.Contains(strings.ToLower(trimmed), "test") {
-				continue
-			}
-		}
-
-		// Skip SVG vector elements and HTML integrity hashes
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, "xmlns") || strings.Contains(lower, "<svg") || strings.Contains(lower, "<path") ||
-			strings.Contains(lower, "integrity=\"sha") || strings.Contains(lower, "sha512-") || strings.Contains(lower, "sha256-") {
-			continue
-		}
-
-		for _, re := range knownSecretRegexes {
-			if m := re.FindString(trimmed); m != "" {
-				return true, fmt.Sprintf("%s:%d (matches known credential signature)", filepath.Base(filePath), lineNum)
-			}
-		}
-
-		// Shannon Entropy check on long continuous strings (skip comments for raw entropy to avoid false positives)
-		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		words := strings.Fields(trimmed)
-		if isDocFile {
-			// Notes are full of harmless IDs, so only the value of a credential assignment is a suspect
-			words = nil
-			for _, m := range docCredentialRegex.FindAllStringSubmatch(docLinkTargetRegex.ReplaceAllString(trimmed, "]"), -1) {
-				words = append(words, m[1])
-			}
-		}
-		for _, w := range words {
-			if idx := strings.Index(w, "="); idx != -1 {
-				w = w[idx+1:]
-			}
-			w = strings.Trim(w, `"'=:,;()[]{}<>$*`+"`")
-			// Skip shell variable expansions, regexes, code syntax
-			if strings.Contains(w, "${") || strings.Contains(w, ":-") || strings.ContainsAny(w, "()[]{}<>^&|;*~") {
-				continue
-			}
-			if len(w) >= 24 {
-				// Exclude benign high-entropy structures: data URIs, base64 data, UUIDs, pure hex hashes, YouTube channel IDs
-				if strings.HasPrefix(w, "data:") || strings.Contains(w, "base64,") ||
-					uuidRegex.MatchString(w) || pureHexRegex.MatchString(w) || youtubeChannelRegex.MatchString(w) {
-					continue
-				}
-
-				// Exclude URLs, markdown links, file paths, template placeholders, CLI flags
-				if strings.Contains(w, "://") || strings.Contains(w, "http://") || strings.Contains(w, "https://") || strings.Contains(w, "ftp://") {
-					continue
-				}
-				if strings.Contains(w, "](") || strings.Contains(w, ")[") || strings.Contains(w, "[") || strings.Contains(w, "]") {
-					continue
-				}
-				if strings.Contains(w, "<") && strings.Contains(w, ">") {
-					continue
-				}
-				if (strings.Count(w, "/") >= 2 || strings.Count(w, "\\") >= 2) && !strings.HasSuffix(w, "=") {
-					continue
-				}
-				if strings.HasPrefix(w, "./") || strings.HasPrefix(w, "../") || strings.HasPrefix(w, "/") {
-					continue
-				}
-				if strings.Contains(w, "--") {
-					continue
-				}
-				if strings.Contains(w, "@") && strings.Contains(w, ".") {
-					continue
-				}
-				lowerW := strings.ToLower(w)
-				if strings.HasSuffix(lowerW, ".md") || strings.HasSuffix(lowerW, ".go") || strings.HasSuffix(lowerW, ".ts") ||
-					strings.HasSuffix(lowerW, ".tsx") || strings.HasSuffix(lowerW, ".json") || strings.HasSuffix(lowerW, ".yaml") ||
-					strings.HasSuffix(lowerW, ".yml") || strings.HasSuffix(lowerW, ".tf") || strings.HasSuffix(lowerW, ".png") ||
-					strings.HasSuffix(lowerW, ".jpg") || strings.HasSuffix(lowerW, ".html") || strings.HasSuffix(lowerW, ".css") ||
-					strings.HasSuffix(lowerW, ".sh") || strings.HasSuffix(lowerW, ".py") || strings.HasSuffix(lowerW, ".txt") {
-					continue
-				}
-
-				ent := calculateShannonEntropy(w)
-				if ent >= 4.4 {
-					if hasLetterAndDigit(w) {
-						return true, fmt.Sprintf("%s:%d (high entropy %.2f bit/char token)", filepath.Base(filePath), lineNum, ent)
-					}
-				}
-			}
-		}
-	}
-	return false, ""
-
-}
-
-type bracketToken struct {
-	char rune
-	line int
-}
-
-func checkLexicalBalance(src []byte, ext string) (bool, string) {
-	var stack []bracketToken
-	runes := []rune(string(src))
-	n := len(runes)
-	line := 1
-
-	inLineComment := false
-	inBlockComment := false
-	inDoubleQuote := false
-	inSingleQuote := false
-	inBacktick := false
-	inTripleDoubleQuote := false
-	inTripleSingleQuote := false
-	escaped := false
-
-	isRust := ext == ".rs"
-	isPython := ext == ".py"
-	isBash := ext == ".sh" || ext == ".bash"
-	isHashComment := ext == ".py" || ext == ".sh" || ext == ".bash" || ext == ".yaml" || ext == ".yml" || ext == ".rb" || ext == ".toml" || ext == ".r"
-
-	for i := 0; i < n; i++ {
-		ch := runes[i]
-		if ch == '\n' {
-			line++
-			if inLineComment {
-				inLineComment = false
-			}
-			escaped = false
-			continue
-		}
-
-		if inLineComment {
-			continue
-		}
-
-		if inBlockComment {
-			if ch == '*' && i+1 < n && runes[i+1] == '/' {
-				inBlockComment = false
-				i++
-			}
-			continue
-		}
-
-		if inTripleDoubleQuote {
-			if ch == '"' && i+2 < n && runes[i+1] == '"' && runes[i+2] == '"' && !escaped {
-				inTripleDoubleQuote = false
-				i += 2
-			} else if ch == '\\' && !escaped {
-				escaped = true
-			} else {
-				escaped = false
-			}
-			continue
-		}
-
-		if inTripleSingleQuote {
-			if ch == '\'' && i+2 < n && runes[i+1] == '\'' && runes[i+2] == '\'' && !escaped {
-				inTripleSingleQuote = false
-				i += 2
-			} else if ch == '\\' && !escaped {
-				escaped = true
-			} else {
-				escaped = false
-			}
-			continue
-		}
-
-		if escaped {
-			escaped = false
-			continue
-		}
-
-		if ch == '\\' && (inDoubleQuote || inSingleQuote || inBacktick) {
-			escaped = true
-			continue
-		}
-
-		if inDoubleQuote {
-			if ch == '"' {
-				inDoubleQuote = false
-			}
-			continue
-		}
-
-		if inSingleQuote {
-			if ch == '\'' {
-				// In YAML/SQL, two consecutive single quotes '' is an escaped quote inside a single-quoted scalar
-				if (ext == ".yaml" || ext == ".yml" || ext == ".sql") && i+1 < n && runes[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingleQuote = false
-			}
-			continue
-		}
-
-		if inBacktick {
-			if ch == '`' {
-				inBacktick = false
-			}
-			continue
-		}
-
-		// Check Python multiline triple quotes
-		if isPython {
-			if ch == '"' && i+2 < n && runes[i+1] == '"' && runes[i+2] == '"' {
-				inTripleDoubleQuote = true
-				i += 2
-				continue
-			}
-			if ch == '\'' && i+2 < n && runes[i+1] == '\'' && runes[i+2] == '\'' {
-				inTripleSingleQuote = true
-				i += 2
-				continue
-			}
-		}
-
-		// Check comment starts
-		if isHashComment && ch == '#' {
-			inLineComment = true
-			continue
-		}
-
-		// In '#'-comment languages, // is an operator (Python floor division), not a comment
-		if ch == '/' && i+1 < n && !isHashComment {
-			if runes[i+1] == '/' {
-				inLineComment = true
-				i++
-				continue
-			} else if runes[i+1] == '*' {
-				inBlockComment = true
-				i++
-				continue
-			}
-		}
-
-		// Check string starts
-		if ch == '"' {
-			inDoubleQuote = true
-			continue
-		}
-		if ch == '\'' && !isRust {
-			// Contraction or apostrophe within words:
-			// e.g. Node'lar, Swap'i, Master'a, Token'i, it's, don't, can't
-			if i > 0 && (unicode.IsLetter(runes[i-1]) || unicode.IsDigit(runes[i-1])) && i+1 < n && unicode.IsLetter(runes[i+1]) {
-				continue
-			}
-			// Plural possessive or end-of-word apostrophe followed by whitespace/punctuation
-			if i > 0 && unicode.IsLetter(runes[i-1]) && i >= 2 && unicode.IsLetter(runes[i-2]) && (i+1 < n && (unicode.IsSpace(runes[i+1]) || runes[i+1] == '\n' || runes[i+1] == ',' || runes[i+1] == '.' || runes[i+1] == ':' || runes[i+1] == ';')) {
-				continue
-			}
-			// In YAML/plain text, an apostrophe attached to an identifier is not a string opener
-			if (ext == ".yaml" || ext == ".yml") && i > 0 && (unicode.IsLetter(runes[i-1]) || unicode.IsDigit(runes[i-1])) {
-				continue
-			}
-			inSingleQuote = true
-			continue
-		}
-		if ch == '`' {
-			inBacktick = true
-			continue
-		}
-
-		// Brackets
-		if ch == '{' || ch == '(' || ch == '[' {
-			stack = append(stack, bracketToken{char: ch, line: line})
-		} else if ch == '}' || ch == ')' || ch == ']' {
-			if len(stack) == 0 {
-				// In Bash, case patterns end with a lone ')' (e.g. pattern) cmd ;; esac)
-				if isBash && ch == ')' {
-					continue
-				}
-				return false, fmt.Sprintf("line %d: unexpected closing '%c' with no matching open bracket", line, ch)
-			}
-			top := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-
-			if (ch == '}' && top.char != '{') ||
-				(ch == ')' && top.char != '(') ||
-				(ch == ']' && top.char != '[') {
-				if isBash && ch == ')' && top.char != '(' {
-					stack = append(stack, top)
-					continue
-				}
-				return false, fmt.Sprintf("line %d: mismatched closing '%c' (expected closing for '%c' from line %d)", line, ch, top.char, top.line)
-			}
-		}
-	}
-
-	if inTripleDoubleQuote || inTripleSingleQuote {
-		return false, "unclosed multiline docstring spanning to end of file"
-	}
-	if inBlockComment {
-		return false, "unclosed block comment '/*' spanning to end of file"
-	}
-	if inDoubleQuote {
-		return false, "unclosed string literal '\"' spanning to end of file"
-	}
-	if inSingleQuote {
-		return false, "unclosed single quote literal ''' spanning to end of file"
-	}
-	if inBacktick {
-		return false, "unclosed template literal '`' spanning to end of file"
-	}
-	if len(stack) > 0 {
-		top := stack[len(stack)-1]
-		return false, fmt.Sprintf("line %d: unclosed '%c' at end of file", top.line, top.char)
+		return false, fmt.Sprintf("special file/socket/pipe rejected: %s", displayPath(relPath))
 	}
 
 	return true, ""
@@ -1748,727 +1172,6 @@ func cleanProcessEnv() []string {
 	}
 
 	return cleaned
-}
-
-func validateFileSyntax(repoRoot, relPath string) (bool, string) {
-	absPath := filepath.Join(repoRoot, relPath)
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return true, "" // file might be deleted in git
-	}
-
-	ext := strings.ToLower(filepath.Ext(relPath))
-	baseName := strings.ToLower(filepath.Base(relPath))
-
-	// Documentation and plain text files should NEVER be blocked by syntax hold
-	if ext == ".md" || ext == ".markdown" || ext == ".txt" || ext == ".rst" || ext == ".adoc" || ext == ".log" {
-		return true, ""
-	}
-
-	// Dockerfile / Containerfile
-	if baseName == "dockerfile" || baseName == "containerfile" || strings.HasPrefix(baseName, "dockerfile.") || strings.HasSuffix(baseName, ".dockerfile") {
-		return validateDockerfileSyntax(data, relPath)
-	}
-
-	switch ext {
-	case ".go":
-		fset := token.NewFileSet()
-		if _, err := parser.ParseFile(fset, absPath, data, parser.AllErrors); err != nil {
-			return false, fmt.Sprintf("%s: %v", relPath, err)
-		}
-	case ".py":
-		if _, err := exec.LookPath("python3"); err == nil {
-			cmd := exec.Command("python3", "-I", "-B", "-m", "py_compile", absPath)
-			cmd.Env = cleanProcessEnv()
-			if out, err := cmd.CombinedOutput(); err != nil {
-				errMsg := strings.TrimSpace(string(out))
-				if errMsg == "" {
-					errMsg = "Python syntax compilation failed"
-				}
-				return false, fmt.Sprintf("%s: %s", relPath, errMsg)
-			}
-		}
-		if ok, reason := checkLexicalBalance(data, ext); !ok {
-			return false, fmt.Sprintf("%s: %s", relPath, reason)
-		}
-	case ".js", ".mjs", ".cjs":
-		if _, err := exec.LookPath("node"); err == nil {
-			cmd := exec.Command("node", "--check", absPath)
-			cmd.Env = cleanProcessEnv()
-			if out, err := cmd.CombinedOutput(); err != nil {
-				errMsg := strings.TrimSpace(string(out))
-				if errMsg == "" {
-					errMsg = "JavaScript syntax check failed"
-				}
-				return false, fmt.Sprintf("%s: %s", relPath, errMsg)
-			}
-		}
-		if ok, reason := checkLexicalBalance(data, ext); !ok {
-			return false, fmt.Sprintf("%s: %s", relPath, reason)
-		}
-	case ".ts", ".tsx", ".jsx":
-		tscBin := ""
-		if p, err := exec.LookPath("tsc"); err == nil {
-			tscBin = p
-		}
-		if tscBin != "" {
-
-			cmd := exec.Command(tscBin, "--noEmit", "--skipLibCheck", "--target", "esnext", "--jsx", "preserve", absPath)
-			cmd.Env = cleanProcessEnv()
-			if out, err := cmd.CombinedOutput(); err != nil {
-				errMsg := strings.TrimSpace(string(out))
-				if errMsg != "" {
-					lines := strings.Split(errMsg, "\n")
-					for _, l := range lines {
-						lTrim := strings.TrimSpace(l)
-						if lTrim == "" || !strings.Contains(lTrim, "error TS") {
-							continue
-						}
-						// Only genuine syntactic parsing errors (TS1xxx) fail the syntax gate.
-						// Ambient missing declarations, global types, or import errors are ignored in standalone checks.
-						if isTypeScriptSyntaxError(lTrim) {
-							return false, fmt.Sprintf("%s: %s", relPath, lTrim)
-						}
-					}
-				}
-			}
-		}
-		if ok, reason := checkLexicalBalance(data, ext); !ok {
-			return false, fmt.Sprintf("%s: %s", relPath, reason)
-		}
-	case ".java":
-		if javac, err := exec.LookPath("javac"); err == nil {
-			tmpDir, err := os.MkdirTemp("", "syncalibur-javac-*")
-			if err == nil {
-				defer os.RemoveAll(tmpDir)
-				cmd := exec.Command(javac, "-nowarn", "-d", tmpDir, absPath)
-				cmd.Env = cleanProcessEnv()
-				if out, err := cmd.CombinedOutput(); err != nil {
-					errMsg := strings.TrimSpace(string(out))
-					if errMsg != "" && !strings.Contains(errMsg, "cannot find symbol") && !strings.Contains(errMsg, "does not exist") {
-						lines := strings.Split(errMsg, "\n")
-						return false, fmt.Sprintf("%s: %s", relPath, lines[0])
-					}
-				}
-			}
-		}
-		if ok, reason := checkLexicalBalance(data, ext); !ok {
-			return false, fmt.Sprintf("%s: %s", relPath, reason)
-		}
-	case ".json", ".jsonc", ".json5":
-		cleanJSON := stripCommentsFromJSON(data)
-		var v any
-		if err := json.Unmarshal(cleanJSON, &v); err != nil {
-			return false, fmt.Sprintf("%s: invalid JSON: %v", relPath, err)
-		}
-	case ".yaml", ".yml":
-		return validateYAMLSyntax(data, relPath)
-	case ".sh", ".bash", ".zsh":
-		bashBin := ""
-		if p, err := exec.LookPath("bash"); err == nil {
-			bashBin = p
-		} else if runtime.GOOS == "windows" {
-			for _, candidate := range []string{
-				`C:\Program Files\Git\bin\bash.exe`,
-				`C:\Program Files\Git\usr\bin\bash.exe`,
-				`C:\Git\bin\bash.exe`,
-			} {
-				if _, err := os.Stat(candidate); err == nil {
-					bashBin = candidate
-					break
-				}
-			}
-		}
-		if bashBin != "" {
-			cmd := exec.Command(bashBin, "-n", absPath)
-			cmd.Env = cleanProcessEnv()
-			if out, err := cmd.CombinedOutput(); err != nil {
-				errMsg := strings.TrimSpace(string(out))
-				if errMsg == "" {
-					errMsg = "Shell script syntax validation failed"
-				}
-				return false, fmt.Sprintf("%s: %s", relPath, errMsg)
-			}
-			return true, ""
-		}
-		if ok, reason := checkLexicalBalance(data, ext); !ok {
-			return false, fmt.Sprintf("%s: %s", relPath, reason)
-		}
-	case ".rb":
-		if _, err := exec.LookPath("ruby"); err == nil {
-			cmd := exec.Command("ruby", "-c", absPath)
-			cmd.Env = cleanProcessEnv()
-			if out, err := cmd.CombinedOutput(); err != nil {
-				errMsg := strings.TrimSpace(string(out))
-				if errMsg != "" && strings.Contains(errMsg, "syntax error") {
-					lines := strings.Split(errMsg, "\n")
-					return false, fmt.Sprintf("%s: %s", relPath, lines[0])
-				}
-			}
-		}
-		if ok, reason := checkLexicalBalance(data, ext); !ok {
-			return false, fmt.Sprintf("%s: %s", relPath, reason)
-		}
-	case ".php":
-		if _, err := exec.LookPath("php"); err == nil {
-			cmd := exec.Command("php", "-l", absPath)
-			cmd.Env = cleanProcessEnv()
-			if out, err := cmd.CombinedOutput(); err != nil {
-				errMsg := strings.TrimSpace(string(out))
-				if errMsg != "" {
-					lines := strings.Split(errMsg, "\n")
-					return false, fmt.Sprintf("%s: %s", relPath, lines[0])
-				}
-			}
-		}
-		if ok, reason := checkLexicalBalance(data, ext); !ok {
-			return false, fmt.Sprintf("%s: %s", relPath, reason)
-		}
-	case ".tf", ".tfvars", ".hcl":
-		return validateHCLSyntax(data, relPath)
-	case ".sql":
-		return validateSQLSyntax(data, relPath)
-	case ".css", ".scss", ".sass", ".less":
-		return validateCSSSyntax(data, relPath)
-	case ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".rs", ".kt", ".kts", ".cs", ".swift", ".scala", ".lua":
-		if ok, reason := checkLexicalBalance(data, ext); !ok {
-			return false, fmt.Sprintf("%s: %s", relPath, reason)
-		}
-	}
-	return true, ""
-}
-
-func isTypeScriptSyntaxError(line string) bool {
-	idx := strings.Index(line, "error TS")
-	if idx == -1 {
-		return false
-	}
-	codePart := line[idx+len("error TS"):]
-	// In TypeScript compiler, syntactic/grammar parsing errors strictly belong to the TS1000-TS1999 range (TS1xxx).
-	// Semantic errors (missing modules, missing types, missing globals, type checking) are TS2000+.
-	if len(codePart) >= 4 && codePart[0] == '1' {
-		isAllDigits := true
-		for i := 1; i < 4; i++ {
-			if codePart[i] < '0' || codePart[i] > '9' {
-				isAllDigits = false
-				break
-			}
-		}
-		if isAllDigits {
-			return true
-		}
-	}
-	return false
-}
-
-func stripCommentsFromJSON(data []byte) []byte {
-	var out []byte
-	inString := false
-	escaped := false
-	n := len(data)
-
-	for i := 0; i < n; i++ {
-		ch := data[i]
-		if inString {
-			out = append(out, ch)
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
-				inString = false
-			}
-			continue
-		}
-
-		if ch == '"' {
-			inString = true
-			out = append(out, ch)
-			continue
-		}
-
-		if ch == '/' && i+1 < n && data[i+1] == '/' {
-			for i < n && data[i] != '\n' {
-				i++
-			}
-			if i < n {
-				out = append(out, '\n')
-			}
-			continue
-		}
-
-		if ch == '/' && i+1 < n && data[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(data[i] == '*' && data[i+1] == '/') {
-				i++
-			}
-			i++
-			continue
-		}
-
-		out = append(out, ch)
-	}
-	return out
-}
-
-func validateYAMLSyntax(data []byte, relPath string) (bool, string) {
-	lines := strings.Split(string(data), "\n")
-
-	inBlockScalar := false
-	blockScalarIndent := 0
-
-	templateStack := 0
-	flowStack := []rune{}
-
-	for lineNum, line := range lines {
-		trimmed := strings.TrimRight(line, "\r")
-
-		// 1. Check forbidden tabs for indentation (YAML spec)
-		if strings.HasPrefix(trimmed, "\t") {
-			return false, fmt.Sprintf("%s:%d: YAML syntax error: tabs are forbidden for indentation", relPath, lineNum+1)
-		}
-
-		// Calculate indentation
-		indent := 0
-		for _, ch := range trimmed {
-			if ch == ' ' {
-				indent++
-			} else {
-				break
-			}
-		}
-
-		cleanLine := strings.TrimSpace(trimmed)
-		if cleanLine == "" {
-			continue
-		}
-
-		// Check if inside multiline literal/folded block scalar (| or >)
-		// e.g. ConfigMap with embedded HTML, CSS, Shell, JSON, Nginx
-		if inBlockScalar {
-			if indent > blockScalarIndent {
-				// Embedded content lines: do NOT parse YAML syntax or CSS hex (#0f172a) as comments!
-				// Only verify template tag balances ({{ ... }}) if present
-				if strings.Contains(cleanLine, "{{") || strings.Contains(cleanLine, "}}") {
-					for i := 0; i < len(cleanLine); i++ {
-						if i+1 < len(cleanLine) && cleanLine[i] == '{' && cleanLine[i+1] == '{' {
-							templateStack++
-							i++
-						} else if i+1 < len(cleanLine) && cleanLine[i] == '}' && cleanLine[i+1] == '}' {
-							if templateStack > 0 {
-								templateStack--
-							}
-							i++
-						}
-					}
-				}
-				continue
-			} else {
-				inBlockScalar = false
-			}
-		}
-
-		// Check if this line begins a multiline block scalar
-		// e.g. "index.html: |", "script: |-", "config: >"
-		if strings.Contains(cleanLine, ": |") || strings.Contains(cleanLine, ": |-") ||
-			strings.Contains(cleanLine, ": |+") || strings.Contains(cleanLine, ": >") ||
-			strings.Contains(cleanLine, ": >-") || strings.Contains(cleanLine, ": >+") ||
-			cleanLine == "|" || cleanLine == "|-" || cleanLine == ">" || cleanLine == ">-" {
-			inBlockScalar = true
-			blockScalarIndent = indent
-		}
-
-		// Parse line outside block scalar
-		runes := []rune(cleanLine)
-		n := len(runes)
-		inQuote := rune(0)
-
-		for i := 0; i < n; i++ {
-			r := runes[i]
-
-			if inQuote != 0 {
-				if r == inQuote {
-					if r == '\'' && i+1 < n && runes[i+1] == '\'' {
-						i++ // escaped '' in YAML
-						continue
-					}
-					inQuote = 0
-				}
-				continue
-			}
-			if r == '"' || r == '\'' {
-				if i == 0 || unicode.IsSpace(runes[i-1]) || runes[i-1] == ':' || runes[i-1] == '-' || runes[i-1] == '[' || runes[i-1] == '{' {
-					inQuote = r
-				}
-				continue
-			}
-
-			// Comment check: YAML comments start with # preceded by whitespace or at line start
-			if r == '#' && (i == 0 || unicode.IsSpace(runes[i-1])) {
-				break
-			}
-
-			// Template tags: {{ and }}
-			if i+1 < n && r == '{' && runes[i+1] == '{' {
-				templateStack++
-				i++
-				continue
-			}
-			if i+1 < n && r == '}' && runes[i+1] == '}' {
-				if templateStack > 0 {
-					templateStack--
-				}
-				i++
-				continue
-			}
-
-			// Flow mapping braces outside template tags
-			if templateStack == 0 {
-				if r == '{' || r == '[' {
-					flowStack = append(flowStack, r)
-				} else if r == '}' || r == ']' {
-					if len(flowStack) > 0 {
-						top := flowStack[len(flowStack)-1]
-						if (r == '}' && top == '{') || (r == ']' && top == '[') {
-							flowStack = flowStack[:len(flowStack)-1]
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if templateStack > 0 {
-		return false, fmt.Sprintf("%s: unclosed template tag '{{' at end of file", relPath)
-	}
-	if len(flowStack) > 0 {
-		return false, fmt.Sprintf("%s: unclosed flow mapping '%c' at end of file", relPath, flowStack[len(flowStack)-1])
-	}
-	return true, ""
-}
-
-func validateCSSSyntax(data []byte, relPath string) (bool, string) {
-	lines := strings.Split(string(data), "\n")
-	var stack []bracketToken
-	inBlockComment := false
-	inString := rune(0)
-	escaped := false
-
-	for lineNum, line := range lines {
-		runes := []rune(line)
-		n := len(runes)
-
-		for i := 0; i < n; i++ {
-			r := runes[i]
-
-			if inBlockComment {
-				if r == '*' && i+1 < n && runes[i+1] == '/' {
-					inBlockComment = false
-					i++
-				}
-				continue
-			}
-
-			if inString != 0 {
-				if escaped {
-					escaped = false
-				} else if r == '\\' {
-					escaped = true
-				} else if r == inString {
-					inString = 0
-				}
-				continue
-			}
-
-			// Single-line SCSS/Less comment //
-			if r == '/' && i+1 < n && runes[i+1] == '/' {
-				break
-			}
-			// Block comment /*
-			if r == '/' && i+1 < n && runes[i+1] == '*' {
-				inBlockComment = true
-				i++
-				continue
-			}
-
-			if r == '"' || r == '\'' {
-				inString = r
-				continue
-			}
-
-			if r == '{' || r == '(' || r == '[' {
-				stack = append(stack, bracketToken{char: r, line: lineNum + 1})
-			} else if r == '}' || r == ')' || r == ']' {
-				if len(stack) == 0 {
-					return false, fmt.Sprintf("%s:%d: unexpected closing '%c' with no matching open bracket", relPath, lineNum+1, r)
-				}
-				top := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if (r == '}' && top.char != '{') || (r == ')' && top.char != '(') || (r == ']' && top.char != '[') {
-					return false, fmt.Sprintf("%s:%d: mismatched closing '%c' (expected closing for '%c' from line %d)", relPath, lineNum+1, r, top.char, top.line)
-				}
-			}
-		}
-	}
-
-	if inBlockComment {
-		return false, fmt.Sprintf("%s: unclosed block comment '/*' at end of file", relPath)
-	}
-	if inString != 0 {
-		return false, fmt.Sprintf("%s: unclosed string literal '%c' at end of file", relPath, inString)
-	}
-	if len(stack) > 0 {
-		top := stack[len(stack)-1]
-		return false, fmt.Sprintf("%s: line %d: unclosed '%c' at end of file", relPath, top.line, top.char)
-	}
-	return true, ""
-}
-
-func validateHCLSyntax(data []byte, relPath string) (bool, string) {
-	lines := strings.Split(string(data), "\n")
-	var stack []bracketToken
-	inBlockComment := false
-	inHeredoc := false
-	heredocMarker := ""
-	inString := false
-	escaped := false
-
-	for lineNum, line := range lines {
-		trimmed := strings.TrimSpace(line)
-
-		if inHeredoc {
-			if trimmed == heredocMarker {
-				inHeredoc = false
-				heredocMarker = ""
-			}
-			continue
-		}
-
-		runes := []rune(line)
-		n := len(runes)
-
-		for i := 0; i < n; i++ {
-			r := runes[i]
-
-			if inBlockComment {
-				if r == '*' && i+1 < n && runes[i+1] == '/' {
-					inBlockComment = false
-					i++
-				}
-				continue
-			}
-
-			if inString {
-				if escaped {
-					escaped = false
-				} else if r == '\\' {
-					escaped = true
-				} else if r == '"' {
-					inString = false
-				}
-				continue
-			}
-
-			if r == '#' || (r == '/' && i+1 < n && runes[i+1] == '/') {
-				break
-			}
-			if r == '/' && i+1 < n && runes[i+1] == '*' {
-				inBlockComment = true
-				i++
-				continue
-			}
-
-			if r == '<' && i+1 < n && runes[i+1] == '<' {
-				rem := strings.TrimSpace(string(runes[i+2:]))
-				rem = strings.TrimPrefix(rem, "-")
-				marker := strings.TrimSpace(rem)
-				if marker != "" && !strings.ContainsAny(marker, " \t\r\n\"'{}()") {
-					inHeredoc = true
-					heredocMarker = marker
-					break
-				}
-			}
-
-			if r == '"' {
-				inString = true
-				continue
-			}
-
-			if r == '{' || r == '(' || r == '[' {
-				stack = append(stack, bracketToken{char: r, line: lineNum + 1})
-			} else if r == '}' || r == ')' || r == ']' {
-				if len(stack) == 0 {
-					return false, fmt.Sprintf("%s:%d: unexpected closing '%c'", relPath, lineNum+1, r)
-				}
-				top := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if (r == '}' && top.char != '{') || (r == ')' && top.char != '(') || (r == ']' && top.char != '[') {
-					return false, fmt.Sprintf("%s:%d: mismatched closing '%c' (expected closing for '%c' from line %d)", relPath, lineNum+1, r, top.char, top.line)
-				}
-			}
-		}
-	}
-
-	if inHeredoc {
-		return false, fmt.Sprintf("%s: unclosed heredoc '<<%s' at end of file", relPath, heredocMarker)
-	}
-	if inBlockComment {
-		return false, fmt.Sprintf("%s: unclosed block comment '/*' at end of file", relPath)
-	}
-	if inString {
-		return false, fmt.Sprintf("%s: unclosed string literal '\"' at end of file", relPath)
-	}
-	if len(stack) > 0 {
-		top := stack[len(stack)-1]
-		return false, fmt.Sprintf("%s: line %d: unclosed '%c' at end of file", relPath, top.line, top.char)
-	}
-	return true, ""
-}
-
-func validateSQLSyntax(data []byte, relPath string) (bool, string) {
-	lines := strings.Split(string(data), "\n")
-	var stack []bracketToken
-	inBlockComment := false
-	inString := false
-	inDollarQuote := false
-	dollarTag := ""
-
-	for lineNum, line := range lines {
-		runes := []rune(line)
-		n := len(runes)
-
-		for i := 0; i < n; i++ {
-			r := runes[i]
-
-			if inBlockComment {
-				if r == '*' && i+1 < n && runes[i+1] == '/' {
-					inBlockComment = false
-					i++
-				}
-				continue
-			}
-
-			if inDollarQuote {
-				tagRunes := []rune(dollarTag)
-				tagLen := len(tagRunes)
-				if i+tagLen <= n && string(runes[i:i+tagLen]) == dollarTag {
-					inDollarQuote = false
-					i += tagLen - 1
-				}
-				continue
-			}
-
-			if inString {
-				if r == '\'' {
-					if i+1 < n && runes[i+1] == '\'' {
-						i++
-						continue
-					}
-					inString = false
-				}
-				continue
-			}
-
-			if (r == '-' && i+1 < n && runes[i+1] == '-') || r == '#' {
-				break
-			}
-			if r == '/' && i+1 < n && runes[i+1] == '*' {
-				inBlockComment = true
-				i++
-				continue
-			}
-
-			// PostgreSQL dollar-quoting: $$ or $tag$
-			if r == '$' {
-				endIdx := -1
-				for j := i + 1; j < n; j++ {
-					if runes[j] == '$' {
-						endIdx = j
-						break
-					}
-					rj := runes[j]
-					if !((rj >= 'a' && rj <= 'z') || (rj >= 'A' && rj <= 'Z') || (rj >= '0' && rj <= '9') || rj == '_') {
-						break
-					}
-				}
-				if endIdx != -1 {
-					dollarTag = string(runes[i : endIdx+1])
-					inDollarQuote = true
-					i = endIdx
-					continue
-				}
-			}
-
-			if r == '\'' {
-				inString = true
-				continue
-			}
-
-			if r == '(' {
-				stack = append(stack, bracketToken{char: r, line: lineNum + 1})
-			} else if r == ')' {
-				if len(stack) == 0 {
-					return false, fmt.Sprintf("%s:%d: unexpected closing ')'", relPath, lineNum+1)
-				}
-				stack = stack[:len(stack)-1]
-			}
-		}
-	}
-
-	if inDollarQuote {
-		return false, fmt.Sprintf("%s: unclosed dollar quote '%s' at end of file", relPath, dollarTag)
-	}
-	if inString {
-		return false, fmt.Sprintf("%s: unclosed string literal ''' at end of file", relPath)
-	}
-	if len(stack) > 0 {
-		top := stack[len(stack)-1]
-		return false, fmt.Sprintf("%s: line %d: unclosed '(' at end of file", relPath, top.line)
-	}
-	return true, ""
-}
-
-func validateDockerfileSyntax(data []byte, relPath string) (bool, string) {
-	lines := strings.Split(string(data), "\n")
-	validInstructions := map[string]bool{
-		"FROM": true, "RUN": true, "CMD": true, "LABEL": true, "MAINTAINER": true,
-		"EXPOSE": true, "ENV": true, "ADD": true, "COPY": true, "ENTRYPOINT": true,
-		"VOLUME": true, "USER": true, "WORKDIR": true, "ARG": true, "ONBUILD": true,
-		"STOPSIGNAL": true, "HEALTHCHECK": true, "SHELL": true,
-	}
-
-	inContinuation := false
-
-	for lineNum, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-
-		if inContinuation {
-			if strings.HasSuffix(trimmed, "\\") {
-				inContinuation = true
-			} else {
-				inContinuation = false
-			}
-			continue
-		}
-
-		parts := strings.Fields(trimmed)
-		if len(parts) == 0 {
-			continue
-		}
-
-		instr := strings.ToUpper(parts[0])
-		if !validInstructions[instr] {
-			return false, fmt.Sprintf("%s:%d: unknown Dockerfile instruction '%s'", relPath, lineNum+1, parts[0])
-		}
-
-		if strings.HasSuffix(trimmed, "\\") {
-			inContinuation = true
-		}
-	}
-	return true, ""
 }
 
 // ==============================================================================
@@ -3024,7 +1727,21 @@ func lintDockerfile(data []byte, relPath, repoRoot string) []InfraIssue {
 	return issues
 }
 
+func readFrom(repoRoot string) func(rel string) ([]byte, error) {
+	return func(rel string) ([]byte, error) { return os.ReadFile(filepath.Join(repoRoot, rel)) }
+}
+
+func isDevOpsFile(name string) bool {
+	base := strings.ToLower(filepath.Base(name))
+	ext := filepath.Ext(base)
+	return ext == ".yaml" || ext == ".yml" || strings.Contains(base, "tfvars") || base == "containerfile" || base == "dockerfile" || strings.HasPrefix(base, "dockerfile.")
+}
+
 func lintTerraformHygiene(repoRoot string, files []string) []InfraIssue {
+	return lintTerraformContents(repoRoot, files, readFrom(repoRoot))
+}
+
+func lintTerraformContents(repoRoot string, files []string, read func(rel string) ([]byte, error)) []InfraIssue {
 	var issues []InfraIssue
 	hasTF := false
 	for _, f := range files {
@@ -3074,8 +1791,7 @@ func lintTerraformHygiene(repoRoot string, files []string) []InfraIssue {
 			if strings.HasSuffix(base, ".example") || strings.HasSuffix(base, ".sample") {
 				continue
 			}
-			absPath := filepath.Join(repoRoot, rel)
-			data, err := os.ReadFile(absPath)
+			data, err := read(rel)
 			if err != nil {
 				continue
 			}
@@ -3107,17 +1823,20 @@ func lintTerraformHygiene(repoRoot string, files []string) []InfraIssue {
 }
 
 func validateDevOpsGate(repoRoot string, files []string) []InfraIssue {
+	return validateDevOpsContents(repoRoot, files, readFrom(repoRoot))
+}
+
+func validateDevOpsContents(repoRoot string, files []string, read func(rel string) ([]byte, error)) []InfraIssue {
 	var allIssues []InfraIssue
 	var k8sManifests []*K8sResource
 
 	for _, rel := range files {
 		ext := strings.ToLower(filepath.Ext(rel))
 		base := strings.ToLower(filepath.Base(rel))
-		absPath := filepath.Join(repoRoot, rel)
 
 		// 1. Kubernetes YAML manifests
 		if ext == ".yaml" || ext == ".yml" {
-			data, err := os.ReadFile(absPath)
+			data, err := read(rel)
 			if err == nil {
 				dataStr := string(data)
 				if strings.Contains(dataStr, "apiVersion:") && strings.Contains(dataStr, "kind:") {
@@ -3137,7 +1856,7 @@ func validateDevOpsGate(repoRoot string, files []string) []InfraIssue {
 
 		// 2. Dockerfile linting
 		if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") || base == "containerfile" {
-			data, err := os.ReadFile(absPath)
+			data, err := read(rel)
 			if err == nil {
 				issues := lintDockerfile(data, rel, repoRoot)
 				allIssues = append(allIssues, issues...)
@@ -3168,7 +1887,7 @@ func validateDevOpsGate(repoRoot string, files []string) []InfraIssue {
 	}
 
 	// 3. Terraform hygiene
-	allIssues = append(allIssues, lintTerraformHygiene(repoRoot, files)...)
+	allIssues = append(allIssues, lintTerraformContents(repoRoot, files, read)...)
 
 	return allIssues
 }
@@ -3197,7 +1916,7 @@ type preflightJSONResult struct {
 	ShieldsDisabled bool         `json:"shields_disabled,omitempty"`
 	Mode            string       `json:"mode,omitempty"`
 	SyntaxErrors    []string     `json:"syntax_errors"`
-	Quarantined     []string     `json:"quarantined_files"`
+	Quarantined     []string     `json:"quarantined_files,omitempty"`
 	DevOpsIssues    []InfraIssue `json:"devops_issues,omitempty"`
 	Details         []string     `json:"details"`
 }
@@ -3313,81 +2032,33 @@ func runPreflightWith(opts preflightOptions) (int, string) {
 		return scanFailed(opts, err)
 	}
 
-	var syntaxErrors []string
-	var quarantinedFiles []string
-	var details []string
-
-	scanOne := func(rel, base, file string) {
-		if !opts.secretsOnly {
-			if hasMarker, markerMsg := detectConflictMarkers(file); hasMarker {
-				syntaxErrors = append(syntaxErrors, rel)
-				details = append(details, markerMsg)
-			}
-		}
-		if shieldsDisabled {
-			return
-		}
-		if hasSecret, reason := detectSecretsInFile(file); hasSecret {
-			quarantinedFiles = append(quarantinedFiles, rel)
-			details = append(details, reason)
-		}
-		if !opts.secretsOnly && !opts.noSyntax {
-			if valid, errReason := validateFileSyntax(base, strings.TrimPrefix(file, base+string(filepath.Separator))); !valid {
-				syntaxErrors = append(syntaxErrors, rel)
-				details = append(details, errReason)
-			}
-		}
+	devops := !opts.secretsOnly && (mode == "devops" || mode == "infra" || mode == "k8s")
+	scan := &repoScan{
+		root:     repoRoot,
+		items:    items,
+		secrets:  !shieldsDisabled,
+		syntax:   !shieldsDisabled && !opts.secretsOnly && !opts.noSyntax,
+		conflict: !opts.secretsOnly,
+		strict:   mergeInProgress(repoRoot),
 	}
-
-	tmp, err := os.MkdirTemp("", "syncalibur-scan-*")
-	if err != nil {
+	if devops {
+		scan.keep = isDevOpsFile
+	}
+	if err := scan.run(); err != nil {
 		return scanFailed(opts, err)
 	}
-	defer os.RemoveAll(tmp)
-	var staged []scanItem
-	var oids []string
-	for _, it := range items {
-		if it.oid != "" {
-			staged = append(staged, it)
-			oids = append(oids, it.oid)
-			continue
-		}
-		if opts.stagedOnly && it.unmerged {
-			syntaxErrors = append(syntaxErrors, it.path)
-			details = append(details, displayPath(it.path)+": unresolved merge conflict")
-			continue
-		}
-		if safe, reason := isSafePath(repoRoot, it.path); !safe {
+
+	var syntaxErrors, quarantinedFiles, files, details []string
+	for i, it := range items {
+		files = append(files, it.path)
+		if f := scan.findings[i]; f.secret != "" {
 			quarantinedFiles = append(quarantinedFiles, it.path)
-			details = append(details, fmt.Sprintf("%s: %s", displayPath(it.path), reason))
-			continue
-		}
-		absPath := filepath.Join(repoRoot, it.path)
-		if st, err := os.Stat(absPath); err == nil && !st.IsDir() {
-			scanOne(it.path, repoRoot, absPath)
+			details = append(details, displayPath(it.path)+": "+f.secret)
+		} else if f.hold != "" {
+			syntaxErrors = append(syntaxErrors, it.path)
+			details = append(details, holdDetail(it.path, f.hold))
 		}
 	}
-	err = readBlobs(repoRoot, oids, func(i int, size int64, r io.Reader) error {
-		file := filepath.Join(tmp, filepath.Base(staged[i].path))
-		f, err := os.OpenFile(file, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(f, r); err != nil {
-			_ = f.Close()
-			return err
-		}
-		if err := f.Close(); err != nil {
-			return err
-		}
-		scanOne(staged[i].path, tmp, file)
-		return os.Remove(file)
-	})
-	if err != nil {
-		return scanFailed(opts, err)
-	}
-	sort.Strings(quarantinedFiles)
-	sort.Strings(syntaxErrors)
 	for file, list := range map[string][]string{opts.quarantineFile: quarantinedFiles, opts.holdFile: syntaxErrors} {
 		if file != "" {
 			if err := writeNULList(file, list); err != nil {
@@ -3396,17 +2067,16 @@ func runPreflightWith(opts preflightOptions) (int, string) {
 		}
 	}
 
-	files := make([]string, len(items))
-	for i, it := range items {
-		files[i] = it.path
-	}
-
 	// 4. DevOps Policy Gate (for devops mode or general devops files)
 	var devopsIssues []InfraIssue
 	hasDevOpsError := false
-	if opts.secretsOnly {
-	} else if mode == "devops" || mode == "infra" || mode == "k8s" {
-		devopsIssues = validateDevOpsGate(repoRoot, files)
+	if devops {
+		devopsIssues = validateDevOpsContents(repoRoot, files, func(rel string) ([]byte, error) {
+			if data, ok := scan.kept[rel]; ok {
+				return data, nil
+			}
+			return nil, os.ErrNotExist
+		})
 		for _, iss := range devopsIssues {
 			if iss.Severity == "ERROR" {
 				hasDevOpsError = true

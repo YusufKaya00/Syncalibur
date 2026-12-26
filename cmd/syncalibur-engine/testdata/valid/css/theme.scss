@@ -1,0 +1,3 @@
+// don't {
+$map: (a: 1, b: (c: 2));
+.a { &:hover { color: map.get($map, "a"); } background: url("#{$base}/x.png"); .b-#{$i} { c: url(http://example.com/x); } }

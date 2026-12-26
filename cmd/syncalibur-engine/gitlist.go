@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -149,12 +150,14 @@ func listChanges(root, scope string, stagedOnly bool) ([]scanItem, error) {
 	}
 	items := make(map[string]scanItem)
 	head := make(map[string]string)
+	var gone []rawEntry
 	for _, e := range cached {
 		if e.oldOID != "" {
 			head[e.path] = e.oldOID
 		}
 		switch e.status {
 		case 'D':
+			gone = append(gone, e)
 		case 'U':
 			items[e.path] = scanItem{path: e.path, unmerged: true}
 		default:
@@ -172,6 +175,7 @@ func listChanges(root, scope string, stagedOnly bool) ([]scanItem, error) {
 		}
 		for _, e := range unstaged {
 			if e.status == 'D' {
+				gone = append(gone, e)
 				continue // a staged version that was deleted on disk still gets committed, so keep it listed
 			}
 			headOID, inHead := head[e.path]
@@ -192,8 +196,19 @@ func listChanges(root, scope string, stagedOnly bool) ([]scanItem, error) {
 		}
 	}
 
+	// A file that moved is compared with what it was before the move.
+	byContent, byName := make(map[string]string), make(map[string]string)
+	for _, e := range gone {
+		byContent[e.oldOID] = e.oldOID
+		byName[path.Base(e.path)] = e.oldOID
+	}
 	list := make([]scanItem, 0, len(items))
 	for _, it := range items {
+		if it.headOID == "" && len(gone) > 0 {
+			if it.headOID = byContent[it.oid]; it.headOID == "" {
+				it.headOID = byName[path.Base(it.path)]
+			}
+		}
 		if it.mode != modeSubmodule {
 			list = append(list, it)
 		}

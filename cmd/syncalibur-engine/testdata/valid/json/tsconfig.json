@@ -1,0 +1,7 @@
+{
+  // it's a comment {
+  "compilerOptions": {
+    "paths": { "@/*": ["./src/*"], }, /* " */
+    "strict": true,
+  },
+}

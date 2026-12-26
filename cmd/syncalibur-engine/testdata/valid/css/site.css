@@ -1,0 +1,7 @@
+@import url(https://example.com/a.css);
+@charset "utf-8";
+.a { background: url(//example.com/a.png) no-repeat, url(data:image/svg+xml;utf8,it's) }
+.b::before { content: "\""; content: '{'; }
+/* don't { */
+.c:not([data-x="}"]) { width: calc(100% - (2 * 1rem)); }
+// it's no comment, but it is used as one (

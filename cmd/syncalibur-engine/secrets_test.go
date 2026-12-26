@@ -1,0 +1,418 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"testing/iotest"
+	"unicode/utf16"
+)
+
+const (
+	base62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	upper  = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	digits = "0123456789"
+	hexes  = "0123456789abcdef"
+)
+
+// Tokens are random and assembled at runtime: nothing in this file looks like a credential.
+func randomText(r *rand.Rand, alphabet string, n int) string {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = alphabet[r.Intn(len(alphabet))]
+	}
+	b[n/2] = alphabet[len(alphabet)-3] // a digit, or a letter for hex
+	if n > 8 {
+		b[n/3] = '7'
+	}
+	return string(b)
+}
+
+func fakeTokens(seed int64) map[string]string {
+	r := rand.New(rand.NewSource(seed))
+	b62 := func(n int) string { return randomText(r, base62, n) }
+	hex := func(n int) string { return randomText(r, hexes, n) }
+	up := func(n int) string { return randomText(r, upper, n) }
+	num := func(n int) string { return "1" + randomText(r, digits, n-1) }
+	b64 := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	return map[string]string{
+		"GitHub classic":         "gh" + "p_" + b62(36),
+		"GitHub app":             "gh" + "s_" + b62(36),
+		"GitHub fine-grained":    "github" + "_pat_" + b62(22) + "_" + b62(59),
+		"GitLab PAT":             "gl" + "pat-" + b62(9) + "_" + b62(10),
+		"GitLab runner":          "gl" + "rt-" + b62(20),
+		"GitLab trigger":         "glp" + "tt-" + hex(40),
+		"AWS id":                 "AK" + "IA" + up(16),
+		"AWS temporary id":       "AS" + "IA" + up(16),
+		"Anthropic":              "sk-" + "ant-api03-" + b62(90),
+		"OpenAI":                 "sk-" + "proj-" + b62(60),
+		"OpenRouter":             "sk-" + "or-v1-" + hex(64),
+		"Slack bot":              "xo" + "xb-" + num(12) + "-" + num(12) + "-" + b62(24),
+		"Slack app":              "xa" + "pp-1-" + up(11) + "-" + num(13) + "-" + hex(64),
+		"Slack webhook":          "https://hooks.slack" + ".com/services/T" + up(10) + "/B" + up(10) + "/" + b62(24),
+		"Discord webhook":        "https://discord" + ".com/api/webhooks/" + num(18) + "/" + b62(68),
+		"Stripe":                 "sk_" + "live_" + b62(24),
+		"Stripe webhook":         "whs" + "ec_" + b62(32),
+		"Google API":             "AI" + "za" + b62(35),
+		"Google OAuth secret":    "GOC" + "SPX-" + b62(28),
+		"Google OAuth token":     "ya" + "29." + b62(60),
+		"Telegram":               num(10) + ":" + "AA" + b62(33),
+		"npm":                    "np" + "m_" + b62(36),
+		"PyPI":                   "py" + "pi-AgEI" + b62(80),
+		"Docker Hub":             "dck" + "r_pat_" + b62(27),
+		"Hugging Face":           "h" + "f_" + b62(34),
+		"Groq":                   "gs" + "k_" + b62(52),
+		"xAI":                    "xa" + "i-" + b62(80),
+		"SendGrid":               "S" + "G." + b62(22) + "." + b62(43),
+		"Twilio":                 "S" + "K" + hex(32),
+		"Mailgun":                "ke" + "y-" + hex(32),
+		"DigitalOcean":           "do" + "p_v1_" + hex(64),
+		"Databricks":             "da" + "pi" + hex(32),
+		"Vault":                  "hv" + "s." + b62(40),
+		"Azure connection":       "DefaultEndpointsProtocol=https;AccountName=x;Account" + "Key=" + b62(86) + "==",
+		"Tailscale":              "tsk" + "ey-auth-" + b62(12) + "-" + b62(24),
+		"age":                    "AGE-SECRET" + "-KEY-1" + up(58),
+		"Shopify":                "shp" + "at_" + hex(32),
+		"Linear":                 "lin" + "_api_" + b62(40),
+		"Notion":                 "nt" + "n_" + b62(46),
+		"Supabase":               "sb_se" + "cret_" + b62(22) + "_" + b62(8),
+		"JWT":                    b64(`{"alg":"HS256","typ":"JWT"}`) + "." + b64(`{"sub":"`+b62(12)+`"}`) + "." + b62(43),
+		"Postgres URL":           "postgres" + "://app:" + b62(16) + "@db.internal.net:5432/x",
+		"MongoDB URL":            "mongodb+srv" + "://app:" + b62(12) + "@c0.abcde.mongodb.net/x",
+		"URL with user and pass": "https" + "://bob:" + b62(14) + "@git.somewhere.org/x.git",
+	}
+}
+
+func scanText(t *testing.T, name, content string) *secretHit {
+	t.Helper()
+	hit, err := contentVerdict(name, strings.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hit
+}
+
+func TestSignaturesInEveryContext(t *testing.T) {
+	contexts := []struct{ name, file, before, after string }{
+		{"python", "a.py", "x = 1\nk = '", "'\n"},
+		{"json", "a.json", `{"k": "`, `"}`},
+		{"escaped line break", "a.json", `{"k": "a\n`, `\nb"}`},
+		{"markdown prose", "a.md", "See ", " in the log.\n"},
+		{"markdown code", "a.md", "See `", "`.\n"},
+		{"config", "a.conf", "", "\n"},
+		{"test comment", "a.py", "# test one ", "\n"},
+		{"example comment", "a.js", "// example: call(", ")\n"},
+		{"svg line", "a.svg", `<svg xmlns="http://www.w3.org/2000/svg"><!-- `, " --></svg>"},
+		{"hash line", "a.txt", "sha256-abc sha512-def ", "\n"},
+		{"Go test", "a_test.go", "var k = \"", "\"\n"},
+		{"TS spec", "api.spec.ts", "const k = \"", "\";\n"},
+		{"fixture", "fixture_prod.yaml", "k: ", "\n"},
+		{"lock file", "package-lock.json", `{"k": "`, `"}`},
+		{"binary", "a.bin", "\x7fELF\x01\x02\x00\x00", "\x00\x01"},
+		{"after a certificate", "a.txt", "-----BEGIN CERTIFICATE-----\nMIID\n", "\n"},
+		{"after a 2 MB line", "a.txt", strings.Repeat("abc ", 1<<19) + "\n", "\n"},
+		{"inside a 2 MB line", "a.txt", strings.Repeat("abc ", 1<<18), strings.Repeat(" abc", 1<<18)},
+	}
+	for seed := int64(1); seed <= 3; seed++ {
+		for kind, token := range fakeTokens(seed) {
+			for _, c := range contexts {
+				if seed > 1 && len(c.before) > 1<<20 {
+					continue
+				}
+				hit := scanText(t, c.file, c.before+token+c.after)
+				if hit == nil {
+					t.Errorf("%s in %s: missed", kind, c.name)
+					continue
+				}
+				if want := 1 + strings.Count(c.before, "\n"); hit.line != want {
+					t.Errorf("%s in %s: line %d, want %d", kind, c.name, hit.line, want)
+				}
+				secret := token[len(token)-10 : len(token)-2]
+				if s := hit.String(); strings.Contains(s, secret) {
+					t.Errorf("%s in %s: report shows the secret: %s", kind, c.name, s)
+				}
+			}
+		}
+	}
+}
+
+func TestPrivateKeys(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	body := "MIIE" + randomText(r, base62, 60) + "\n" + randomText(r, base62, 64)
+	begin := func(kind string) string { return "-----BEGIN " + kind + "-----" }
+	for name, content := range map[string]string{
+		"PKCS8":        begin("PRIVATE KEY") + "\n" + body + "\n-----END PRIVATE KEY-----\n",
+		"CRLF":         begin("RSA PRIVATE KEY") + "\r\n" + strings.ReplaceAll(body, "\n", "\r\n"),
+		"encrypted":    begin("RSA PRIVATE KEY") + "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n" + body,
+		"OpenSSH":      begin("OPENSSH PRIVATE KEY") + "\nb3BlbnNzaC1rZXktdjEA" + body,
+		"PGP":          begin("PGP PRIVATE KEY BLOCK") + "\nVersion: GnuPG v2\n\n" + body,
+		"JSON string":  `{"private_key": "` + begin("PRIVATE KEY") + `\n` + strings.ReplaceAll(body, "\n", `\n`) + `"}`,
+		"concatenated": `k := "` + begin("EC PRIVATE KEY") + `\n" +` + "\n\t\"" + body + `"`,
+		"indented":     "  key: |\n    " + begin("PRIVATE KEY") + "\n    " + strings.ReplaceAll(body, "\n", "\n    "),
+	} {
+		if scanText(t, "a_test.go", content) == nil {
+			t.Errorf("%s: missed", name)
+		}
+	}
+	for name, content := range map[string]string{
+		"only the header":  `const header = "` + begin("RSA PRIVATE KEY") + `"` + "\nfunc parsePrivateKeyFromMemory() {}\n",
+		"documentation":    begin("PRIVATE KEY") + "\n...\n-----END PRIVATE KEY-----\n",
+		"your key here":    begin("PRIVATE KEY") + "\n<your private key here>\n-----END PRIVATE KEY-----\n",
+		"public key":       begin("PUBLIC KEY") + "\n" + body + "\n-----END PUBLIC KEY-----\n",
+		"certificate":      begin("CERTIFICATE") + "\n" + body + "\n-----END CERTIFICATE-----\n",
+		"split over a cut": strings.Repeat("a line of text\n", 1<<17) + begin("PRIVATE KEY") + "\n",
+	} {
+		if hit := scanText(t, "a.txt", content); hit != nil {
+			t.Errorf("%s: %s", name, hit)
+		}
+	}
+	// The key material sits right behind a window of the reader.
+	pad := scanWindow + scanOverlap - 30
+	for shift := 0; shift < 60; shift += 7 {
+		if scanText(t, "a.txt", strings.Repeat("x\n", (pad+shift)/2)+begin("PRIVATE KEY")+"\n"+body+"\n") == nil {
+			t.Errorf("key at a window border (+%d): missed", shift)
+		}
+	}
+}
+
+func TestCredentialAssignments(t *testing.T) {
+	r := rand.New(rand.NewSource(2))
+	value := randomText(r, base62, 22)
+	key64 := randomText(r, hexes, 64)
+	azure := base64.StdEncoding.EncodeToString([]byte(randomText(r, base62, 64)))
+	for _, tc := range []struct{ file, line string }{
+		{"a.json", `"client_secret": "` + value + `",`},
+		{"a.py", `client_secret = "` + value + `"`},
+		{"a.ini", "client_secret=" + value},
+		{"a.rb", ":password => '" + value + "'"},
+		{"a.go", `secret := "` + value + `"`},
+		{"a.py", `password = b"` + value + `"`},
+		{"a.py", `password="` + randomText(r, base62, 20) + `"`},
+		{"a.env.txt", "SECRET_KEY_BASE=" + key64},
+		{"a.yaml", "encryption_key: " + key64[:32]},
+		{"a.py", `storage_key = "` + azure + `"`},
+		{"a.sh", `curl -H "Authorization: Bearer ` + value + `"`},
+		{"a.py", "AWS_SECRET_ACCESS_KEY = '" + fakeAWSSecret + "'"},
+		{"a.json", `"SecretAccessKey": "` + fakeAWSSecret + `"`},
+		{"a.py", "# test password = '" + value + "'"},
+		{"a.yaml", "x: " + randomText(r, base62, 40)},
+	} {
+		hit := scanText(t, tc.file, tc.line+"\n")
+		if hit == nil {
+			t.Errorf("missed: %s", tc.line)
+		} else if s := hit.String(); strings.Contains(s, value[4:18]) || !strings.Contains(s, "line 1") {
+			t.Errorf("report: %s", s)
+		}
+	}
+}
+
+func TestOrdinaryTextIsNotASecret(t *testing.T) {
+	r := rand.New(rand.NewSource(3))
+	sha := randomText(r, hexes, 40)
+	random := randomText(r, base62, 40)
+	for _, tc := range []struct{ file, line string }{
+		// placeholders
+		{"a.md", "aws_access_key_id = AK" + "IAIOSFODNN7EXAMPLE"},
+		{"a.py", "aws_secret_access_key = 'wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY'"},
+		{"a.md", `WEBHOOK_SECRET="your-webhook-secret-here"`},
+		{"a.env.example.txt", "API_KEY=your_api_key_1234567890abcd"},
+		{"a.md", "token: gh" + "p_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+		{"a.md", "token: gh" + "p_" + strings.Repeat("0", 36)},
+		{"a.yml", "github_token: <your-personal-access-token-2026>"},
+		{"a.yml", "password: ${DB_PASSWORD_FROM_VAULT_V2}"},
+		{"a.yml", "token: ${{ secrets.MY_LONG_TOKEN_NAME_V2_X }}"},
+		{"a.md", "postgres" + "://user:password@db.example.com/x"},
+		{"a.md", "postgres" + "://postgres:postgres@db:5432/x"},
+		{"a.md", "https" + "://user:" + random[:12] + "@localhost:8080/"},
+		{"a.md", "ssh://git@github.com:22/x and http://a.b/c:d@e"},
+		{"a.md", "xo" + "xb-your-token-here-for-slack"},
+		// names, not values
+		{"a.js", "secret: getSecretFromVaultProvider,"},
+		{"a.yaml", "password: vault-kv-production-database"},
+		{"a.yaml", "secretName: my-app-production-tls-2026-cert"},
+		{"a.md", "password: ask-Jane-for-the-new-one-2026"},
+		{"a.ts", "import {ChangePasswordRequestV2Dto,UserProfileResponse3Dto,CreateSessionRequestV2Dto} from './dto'"},
+		{"a.py", "password = os.environ['DB_PASSWORD_2']"},
+		{"a.py", "private_key=args.encryption_key_sha256_v2"},
+		{"a.ts", "const token = createAccessTokenV2ForUser1(user)"},
+		{"a.css", ".sk-fading-circle-loader-with-12-dots-and-more {}"},
+		{"a.h", "#include <x>\n int NID_sha256WithRSAEncryption_v2 = 1;"},
+		// public data
+		{"ci.yml", "      - uses: some-owner/some-action@" + sha + " # v4"},
+		{"ci.yml", "      uses: step-security/harden-runner@" + sha},
+		{"known_hosts", "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA" + random},
+		{"keys.txt", "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ" + random},
+		{"a.py", `ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"`},
+		{"a.js", `const chars = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict"`},
+		{"ja.json", `{"hint": "パスワードを忘れた場合はこちらから再設定してください2026年版"}`},
+		{"tr.json", `{"hint": "ŞifreÇokUzunVeGüvenliDeğilMi2026ÖğrenmekİçinTıkla"}`},
+		{"a.csv", "np.float32,0x3f800000,-1.2345678901234567e-08,0x4e3a2b1c"},
+		{"go.sum", "example.org/x v1.0.0 h1:" + random + "XyZ="},
+		{"a.go", `sum = "h1:` + random + `XyZ="`},
+		{"a.html", `<img src="data:image/png;base64,iVBOR` + random + `">`},
+		{"a.json", `{"commit_id": "` + sha + `", "id": "c82c1970-4ff7-461a-80d0-e958b320a7ec"}`},
+		{"a.txt", "secret_hash = " + sha},
+		{"a.md", "The token cache lives in ~/.cache/tool/tokens-v2/session.json"},
+		{"a_test.go", `id := "` + random + `"`},
+		{"a.js", "// " + random},
+	} {
+		if hit := scanText(t, tc.file, tc.line+"\n"); hit != nil {
+			t.Errorf("%s %q: %s", tc.file, tc.line, hit)
+		}
+	}
+}
+
+func TestSecretsInOtherEncodings(t *testing.T) {
+	text := "first line\nk = " + fakeGitHubToken + "\n"
+	encode := func(big, bom bool) string {
+		units := utf16.Encode([]rune(text))
+		if bom {
+			units = append([]uint16{0xFEFF}, units...)
+		}
+		var b bytes.Buffer
+		for _, u := range units {
+			if big {
+				b.Write([]byte{byte(u >> 8), byte(u)})
+			} else {
+				b.Write([]byte{byte(u), byte(u >> 8)})
+			}
+		}
+		return b.String()
+	}
+	for name, content := range map[string]string{
+		"UTF-16LE": encode(false, true), "UTF-16BE": encode(true, true),
+		"UTF-16LE without BOM": encode(false, false), "UTF-16BE without BOM": encode(true, false),
+		"NUL behind the first block": strings.Repeat("x\n", 6000) + "\x00" + text,
+		"ASCII behind UTF-16":        encode(false, true) + "" + text,
+		"UTF-16 inside a binary":     "\x7fELF" + strings.Repeat("\x00\x01\x02\x03", 4000) + encode(false, false),
+	} {
+		hit := scanText(t, "a.txt", content)
+		if hit == nil {
+			t.Errorf("%s: missed", name)
+		} else if strings.HasPrefix(name, "UTF-16LE") && hit.line != 2 {
+			t.Errorf("%s: line %d", name, hit.line)
+		}
+	}
+}
+
+func TestScanContentReportsReadErrors(t *testing.T) {
+	if _, err := contentVerdict("a.txt", iotest.TimeoutReader(strings.NewReader(strings.Repeat("abc\n", 1<<20)))); err == nil {
+		t.Error("a read error was taken for the end of the file")
+	}
+	// Readers that return little at a time give the same result.
+	hit, err := contentVerdict("a.txt", iotest.OneByteReader(strings.NewReader("a\nb "+fakeGitHubToken)))
+	if err != nil || hit == nil || hit.line != 2 {
+		t.Errorf("hit %v, err %v", hit, err)
+	}
+}
+
+func TestEntropyAcrossWindows(t *testing.T) {
+	value := randomText(rand.New(rand.NewSource(4)), base62, 40)
+	line := "id = \"" + value + "\"\n"
+	for _, lines := range []int{0, 1, 70_000, 140_000, 300_000} {
+		hit := scanText(t, "a.py", strings.Repeat("x = 1  \n", lines)+line)
+		if hit == nil || hit.line != lines+1 {
+			t.Errorf("after %d lines: %v", lines, hit)
+		}
+	}
+	if hit := scanText(t, "a.py", "x = '"+strings.Repeat("a", 3<<20)+"'\n"+line); hit == nil || hit.line != 2 {
+		t.Errorf("after a 3 MB line: %v", hit)
+	}
+}
+
+func TestSensitiveFileNames(t *testing.T) {
+	for name, want := range map[string]bool{
+		".env": true, "a/b/.env": true, ".ENV": true, ".env.local": true, ".env.production": true, ".envrc": true, "K.PEM": true,
+		"id_rsa": true, "Id_Ed25519_work": true, "work_id_rsa": true, "azureProfile.json": true, "service-account.json": true,
+		"service_account_prod.json": true, "serviceAccountKey.json": true, "client_secret_1.json": true, ".git-credentials": true, ".my.cnf": true,
+		"x.ppk": true, ".aws/credentials": true, "home/.aws/credentials": true, "syncalibur.env": true, "kubeconfig": true, "x.tfstate.backup": true,
+
+		".env.example": false, "app.environment.ts": false, "src/.environment/a.ts": false, "kubeconfig notes.md": false, "oauth.json": false,
+		"id_rsa.pub": false, "credentials": false, "keyboard.md": false, "monkey.png": false, "terraform.tf": false, "my_id_rsa_notes.md": false,
+	} {
+		if got := sensitiveNamePattern(name) != ""; got != want {
+			t.Errorf("%s: %v, want %v", name, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		name, content string
+		want          bool
+	}{
+		{"locales/en/auth.json", `{"password": "Password", "a": "b"}`, false},
+		{"locales/en/auth.json", `{"token_expired": "Your session has expired, please sign in"}`, false},
+		{"auth.json", `{"tokens": {"refresh_token": "` + strings.Repeat("ab1-", 8) + `"}}`, true},
+		{".docker/config.json", `{"auths": {"ghcr.io": {"auth": "` + base64.StdEncoding.EncodeToString([]byte("bob:hunter2")) + `"}}}`, true},
+		{".docker/config.json", `{"credsStore": "osxkeychain"}`, false},
+		{"wp-config.php", `<?php define( 'DB_PASSWORD', 'hunter2' );`, true},
+		{"wp-config.php", `<?php define( 'DB_PASSWORD', 'password_here' );`, false},
+		{"k8s/secrets.yaml", "stringData:\n  db_password: hunter2\n", true},
+		{"k8s/secrets.yaml", "stringData:\n  db_password: ENC[AES256_GCM,data:x]\n  api_key: ${API_KEY}\n  token: !vault |\n", false},
+		{"talk.key", "PK\x03\x04keynote", false},
+		{"server.key", "anything", true},
+	} {
+		if got := scanText(t, tc.name, tc.content) != nil; got != tc.want {
+			t.Errorf("%s %q: %v, want %v", tc.name, tc.content, got, tc.want)
+		}
+	}
+}
+
+func TestPreflightSymlinksAndUnreadableFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs symlinks and file modes")
+	}
+	r := newTestRepo(t)
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte(fakeGitHubToken), 0644); err != nil {
+		t.Fatal(err)
+	}
+	r.write(".gitignore", ".env\n")
+	r.write(".env", "K="+fakeGitHubToken+"\n")
+	r.write("..notes.md", "x\n")
+	r.write("...hm/..a.md", "x\n")
+	for name, target := range map[string]string{
+		"broken": "nowhere", "outside": outside, "to-env": ".env", "dir": filepath.Dir(outside), "leak": "x/" + fakeGitHubToken,
+	} {
+		if err := os.Symlink(target, filepath.Join(r.dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantNames(t, "working tree", r.preflight().quarantined, "leak")
+	r.git("add", "-A")
+	wantNames(t, "index", r.preflight("--staged-only").quarantined, "leak")
+
+	if os.Getuid() == 0 {
+		return // root reads everything
+	}
+	r.write("locked.txt", "x\n")
+	if err := os.Chmod(filepath.Join(r.dir, "locked.txt"), 0); err != nil {
+		t.Fatal(err)
+	}
+	wantNames(t, "unreadable", r.preflight().quarantined, "leak", "locked.txt")
+}
+
+func TestPreflightDevOpsExitCode(t *testing.T) {
+	r := newTestRepo(t)
+	t.Setenv("SYNCALIBUR_MODE", "devops")
+	r.write("cm.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  db_password: hunter2hunter2\n")
+	r.git("add", "-A")
+	r.write("cm.yaml", "a: 1\n")
+	res := r.preflight("--staged-only")
+	if res.code != exitDevOpsError || !strings.Contains(res.out, "CONFIGMAP_PLAINTEXT_SECRET") {
+		t.Errorf("index: code %d\n%s", res.code, res.out)
+	}
+	if res = r.preflight(); res.code != exitClean {
+		t.Errorf("working tree: code %d\n%s", res.code, res.out)
+	}
+	if res = r.preflight("--staged-only", "--secrets-only"); res.code != exitClean {
+		t.Errorf("--secrets-only: code %d\n%s", res.code, res.out)
+	}
+	r.write("Dockerfile", "FROM alpine\nCMD [\"sh\"]\n")
+	if res = r.preflight(); res.code != exitClean || !strings.Contains(res.out, "DOCKER_UNPINNED_BASE") {
+		t.Errorf("warnings only: code %d\n%s", res.code, res.out)
+	}
+}

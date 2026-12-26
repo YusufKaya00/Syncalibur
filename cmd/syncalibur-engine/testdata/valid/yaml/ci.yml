@@ -1,0 +1,27 @@
+name: it's fine
+on: [push, pull_request]
+env: { A: "x}", B: '[' }
+jobs:
+  build:
+    if: ${{ github.event_name == 'push' }}
+    strategy:
+      matrix: { os: [ubuntu-latest,
+        macos-latest], "go": ['1.22'] }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "it's (" {
+          	tab: here
+      - name: folded
+        run: >-
+          a [ b
+        env:
+          X: 1
+      - |
+        block item {
+      - "multi line
+        quoted {"
+      - plain text with { and [ and "quotes
+      - plain
+        "continued here
+	  
