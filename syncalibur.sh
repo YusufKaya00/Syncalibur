@@ -236,6 +236,7 @@ CONFIG_KEYS=" SYNCALIBUR_REPO_PATH SYNCALIBUR_REPO_DIR SYNCALIBUR_AUTO_CREATE_RE
   SYNCALIBUR_USE_FS_EVENTS SYNCALIBUR_FLEET_LIST
   SYNCALIBUR_SERVICE_NAME SYNCALIBUR_REMOTE SYNCALIBUR_POLL_INTERVAL
   SYNCALIBUR_DEBOUNCE_WAIT SYNCALIBUR_MAX_DEBOUNCE SYNCALIBUR_MAX_FILE_SIZE_MB SYNCALIBUR_SENSITIVE_PATTERNS
+  SYNCALIBUR_BINARY_PATTERNS SYNCALIBUR_SYNC_BINARY SYNCALIBUR_COMMIT_TIMEOUT
   SYNCALIBUR_PROTECT_SYNTAX SYNCALIBUR_SECRET_SHIELD SYNCALIBUR_DISABLE_SHIELDS SYNCALIBUR_SHIELD SYNCALIBUR_SMART_STAGING
   SYNCALIBUR_MODE SYNCALIBUR_BURST_COOLDOWN SYNCALIBUR_TIDY_THRESHOLD SYNCALIBUR_AUTO_TIDY SYNCALIBUR_AUTO_PR
   SYNCALIBUR_RETRY_BASE SYNCALIBUR_RETRY_MAX SYNCALIBUR_PUSH_TIMEOUT SYNCALIBUR_LOG_MAX_KB
@@ -712,6 +713,11 @@ read -r -a SENSITIVE_PATTERNS <<< "${EFFECTIVE_SENSITIVE}"
 DEFAULT_BINARY_PATTERNS='*.iso *.img *.vmdk *.qcow2 *.tar *.gz *.tgz *.bz2 *.xz *.zip *.7z *.rar *.jar *.war *.ear *.exe *.dll *.so *.dylib *.bin *.o *.a *.pyc *.pyo *.class *.parquet *.avro *.db *.sqlite *.sqlite3'
 EFFECTIVE_BINARY="${SYNCALIBUR_BINARY_PATTERNS-${DEFAULT_BINARY_PATTERNS}}"
 read -r -a BINARY_PATTERNS <<< "${EFFECTIVE_BINARY}"
+# "true": images, PDFs and other files with null bytes are synced too; the patterns above and the size limit still apply
+SYNC_BINARY="${SYNCALIBUR_SYNC_BINARY:-false}"
+# Seconds 'git commit' may take, with its hooks and signing; 0 = no limit
+COMMIT_TIMEOUT="${SYNCALIBUR_COMMIT_TIMEOUT:-300}"
+[[ "${COMMIT_TIMEOUT}" =~ ^[0-9]+$ ]] || COMMIT_TIMEOUT=300
 
 for var in POLL_INTERVAL DEBOUNCE_WAIT MAX_DEBOUNCE MAX_FILE_SIZE_MB RETRY_BASE RETRY_MAX PUSH_TIMEOUT LOG_MAX_KB BURST_COOLDOWN TIDY_THRESHOLD; do
   if ! [[ "${!var}" =~ ^[0-9]+$ ]]; then
@@ -2136,14 +2142,17 @@ notice() {
   log "$@"
 }
 
-WARNED_PATHS=""
+# warn_blocked <file>: "path NUL reason NUL" records of everything blocked right now; logs each file once while it stays blocked
 warn_blocked() {
-  local path="$1" reason="$2"
-  case $'\n'"${WARNED_PATHS}"$'\n' in
-    *$'\n'"${path}"$'\n'*) return 0 ;;
-  esac
-  WARNED_PATHS="${WARNED_PATHS}"$'\n'"${path}"
-  log "▲ Not committing '${path}': ${reason}. Add it to .gitignore to silence this warning."
+  local path reason now="" new=0
+  while IFS= read -r -d '' path && IFS= read -r -d '' reason; do
+    now="${now}"$'\002'"${path}"
+    [[ "${WARNED_PATHS}"$'\002' == *$'\002'"${path}"$'\002'* ]] && continue
+    new=$(( new + 1 ))
+    (( new <= 20 )) && log "▲ Not committing '$(printable "${path}")': ${reason}. Add it to .gitignore to silence this warning."
+  done < "$1"
+  (( new > 20 )) && log "▲ Not committing $(( new - 20 )) more file(s) for reasons like these; 'syncalibur status' lists them."
+  WARNED_PATHS="${now}"
 }
 
 trim_log() {
@@ -2156,85 +2165,6 @@ trim_log() {
     cat "${tmp}" > "${LOG_FILE}"
   fi
   rm -f "${tmp}"
-}
-
-# printable <name>: a file name as one harmless line
-printable() { printf '%s' "$1" | LC_ALL=C tr '\000-\037\177' '?'; }
-
-# git_subcommand <argv...>: which git command a process runs ("" if unclear)
-git_subcommand() {
-  local word seen=0 skip=0
-  for word in "$@"; do
-    if (( ! seen )); then
-      case "${word##*/}" in
-        git) seen=1 ;;
-        git-*) printf '%s\n' "${word##*/git-}"; return 0 ;;
-      esac
-      continue
-    fi
-    if (( skip )); then skip=0; continue; fi
-    case "${word}" in
-      -C | -c | --git-dir | --work-tree | --namespace | --config-env) skip=1 ;;
-      -*) ;;
-      *) printf '%s\n' "${word}"; return 0 ;;
-    esac
-  done
-}
-
-# git_process_matters <cwd> <subcommand> <roots...>: could this git process hold a lock in one of the roots?
-git_process_matters() {
-  local cwd="$1" root
-  case "$2" in
-    # Readers, often left open for hours in a pager or by an editor plugin
-    log | show | diff | blame | annotate | grep | shortlog | whatchanged | cat-file | ls-files | ls-tree | rev-list | help \
-      | daemon | fsmonitor--daemon | credential-cache--daemon | upload-pack | http-backend | instaweb) return 1 ;;
-  esac
-  shift 2
-  for root in "$@"; do
-    [[ "${cwd}" == "${root}" || "${cwd}" == "${root}/"* ]] && return 0
-  done
-  return 1
-}
-
-# Is a git command that may hold a lock working in this repository? 'git commit -a' closes index.lock while the editor
-# is open, so looking for a process that has the file open is not enough.
-git_process_in_repo() {
-  local dir pid="" comm cwd word
-  local -a roots=("${REPO_ROOT}" "${GIT_DIR}" "${GIT_COMMON_DIR:-${GIT_DIR}}") argv=()
-
-  case "${OS_KERNEL:-}" in
-    MINGW* | MSYS* | CYGWIN*)
-      # No way to ask for its directory: any running git counts
-      ps -W 2>/dev/null | grep -qiE '[\\/]git\.exe'
-      return $?
-      ;;
-  esac
-
-  while IFS= read -r dir; do
-    [[ "${dir}" == "worktree "* ]] && roots+=("${dir#worktree }")
-  done < <(git -C "${REPO_ROOT}" worktree list --porcelain 2>/dev/null)
-
-  if [[ -r /proc/self/comm ]]; then
-    for dir in /proc/[0-9]*; do
-      { IFS= read -r comm < "${dir}/comm"; } 2>/dev/null || continue
-      [[ "${comm}" == git || "${comm}" == git-* ]] || continue
-      cwd="$(readlink "${dir}/cwd" 2>/dev/null)" || continue
-      argv=()
-      { while IFS= read -r -d '' word; do argv+=("${word}"); done < "${dir}/cmdline"; } 2>/dev/null
-      git_process_matters "${cwd}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" "${roots[@]}" && return 0
-    done
-  elif command -v lsof >/dev/null 2>&1; then
-    while IFS= read -r word; do
-      case "${word}" in
-        p*) pid="${word#p}" ;;
-        n*)
-          read -r -a argv <<< "$(ps -o args= -p "${pid}" 2>/dev/null)"
-          git_process_matters "${word#n}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" "${roots[@]}" && return 0
-          ;;
-      esac
-    done < <(lsof -a -c git -d cwd -Fpn 2>/dev/null)
-  fi
-  return 1
 }
 
 # printable <name>: a file name as one harmless line
@@ -2595,19 +2525,31 @@ unpushed_count() {
 }
 
 has_changes_in_scope() {
-  [[ -n "$(git status --porcelain -uall -- "${SCOPE}" 2>/dev/null)" ]]
+  [[ -n "$(git --literal-pathspecs status --porcelain -uall -- "${SCOPE}" 2>/dev/null)" ]] && return 0
+  # Nothing changed also means that nothing is held back any more: the file was deleted, restored or ignored
+  end_holds
+  return 1
 }
 
+# stat_paths: reads NUL-separated paths, prints size and modification time of each, from one process
+stat_paths() {
+  local path
+  while IFS= read -r -d '' path; do
+    printf './%s\0' "${path}"
+  done | if [[ "${STAT_FLAVOR}" == "gnu" ]]; then
+    xargs -0 stat -c '%s %y %n' -- 2>/dev/null
+  else
+    xargs -0 stat -f '%z %Fm %N' -- 2>/dev/null
+  fi
+}
+
+# A fingerprint of everything that is not committed yet. It holds size and time of each file, because its status line
+# stays the same while a file is still being written and when it is edited again.
 snapshot() {
-  local q
   {
-    git -c core.quotePath=false status --porcelain -uall -- "${SCOPE}" 2>/dev/null
-    # The status line does not change when the secret is removed, so hash the content as well
-    if (( ${#QUARANTINED[@]} > 0 )); then
-      for q in "${QUARANTINED[@]}"; do
-        [[ -f "${q}" ]] && git hash-object -- "${q}" 2>/dev/null
-      done
-    fi
+    are_shields_disabled && echo "shields off" # held files may go once they are switched off
+    git --literal-pathspecs status --porcelain -z -uall -- "${SCOPE}" 2>/dev/null
+    changed_paths | stat_paths
   } | git hash-object --stdin
 }
 
@@ -2634,62 +2576,153 @@ changed_paths() {
     fi
     [[ "${xy}" == *D* ]] && continue
     printf '%s\0' "${entry:3}"
-  done < <(git status --porcelain -z -uall -- "${SCOPE}" 2>/dev/null)
+  done < <(git --literal-pathspecs status --porcelain -z -uall -- "${SCOPE}" 2>/dev/null)
 }
 
-block_reason() {
-  local path="$1" name="${1##*/}" pattern size
+# Is there a change that the last commit_changes of this process did not look at and leave behind on purpose?
+has_committable_changes() {
+  local entry xy
+  while IFS= read -r -d '' entry; do
+    xy="${entry:0:2}"
+    if [[ "${xy}" == R* || "${xy}" == C* ]]; then
+      IFS= read -r -d '' _
+    fi
+    [[ "${SKIPPED_PATHS}" == *$'\002'"${entry:3}"$'\002'* ]] || return 0
+  done < <(git --literal-pathspecs status --porcelain -z -uall --ignore-submodules=dirty -- "${SCOPE}" 2>/dev/null)
+  return 1
+}
+
+# blocked_by_name <path>: sets BLOCK_REASON if the name alone keeps a file out of git. A pattern means a whole name: the
+# file's own or, for sensitive ones, also that of a folder above it. With a slash it means a path. Never part of a name.
+BLOCK_REASON=""
+blocked_by_name() {
+  local path="$1" name="${1##*/}" pattern
+  BLOCK_REASON=""
   if [[ "${name}" == "syncalibur.env" || "${name}" == "repos.list" ]]; then
-    echo "personal Syncalibur config file (gitignored)"
+    BLOCK_REASON="personal Syncalibur config file (gitignored)"
     return 0
   fi
-  case "${name}" in
-    *.example | *.sample | *.template | *.dist | *.default | *.skel) ;;
-    *)
-      if ! are_shields_disabled && (( ${#SENSITIVE_PATTERNS[@]} > 0 )); then
+  if (( ${#SENSITIVE_PATTERNS[@]} > 0 )) && ! are_shields_disabled; then
+    case "${name}" in
+      *.example | *.sample | *.template | *.dist | *.default | *.skel) ;;
+      *)
         for pattern in "${SENSITIVE_PATTERNS[@]}"; do
-          [[ -z "${pattern}" ]] && continue
           # shellcheck disable=SC2053
-          if [[ "${name}" == ${pattern} || "${path}" == ${pattern} || "${path}" == *"${pattern}"* ]]; then
-            echo "looks sensitive (matches '${pattern}')"
-            return 0
-          fi
+          [[ "${name}" == ${pattern} ]] || { [[ "${pattern}" == */* ]] && [[ "${path}" == ${pattern} || "${path}" == ${pattern%/}/* ]]; } || continue
+          # The texts of a login page, not Composer's or a CLI's saved login
+          [[ "${name}" == "auth.json" && "/${path}" =~ /(locales?|i18n|langs?|languages|translations|messages)/ ]] && continue
+          BLOCK_REASON="looks sensitive (matches '${pattern}')"
+          return 0
         done
-      fi
-      ;;
-  esac
-
+        if [[ "${path}" == */* ]] && in_sensitive_folder "${path%/*}"; then
+          BLOCK_REASON="is in a folder that looks sensitive (matches '${SENSITIVE_FOLDER_PATTERN}')"
+          return 0
+        fi
+        ;;
+    esac
+  fi
   if (( ${#BINARY_PATTERNS[@]} > 0 )); then
-    for bin_pat in "${BINARY_PATTERNS[@]}"; do
-      [[ -z "${bin_pat}" ]] && continue
+    for pattern in "${BINARY_PATTERNS[@]}"; do
       # shellcheck disable=SC2053
-      if [[ "${name}" == ${bin_pat} || "${path}" == ${bin_pat} || "${path}" == *"${bin_pat}"* ]]; then
-        echo "binary/archive file (matches '${bin_pat}')"
+      if [[ "${name}" == ${pattern} || "${path}" == ${pattern} ]]; then
+        BLOCK_REASON="binary/archive file (matches '${pattern}')"
         return 0
       fi
     done
   fi
+  return 1
+}
 
-  if [[ -f "${path}" && ! -L "${path}" ]]; then
-    if [[ "$(head -c 8000 "${path}" 2>/dev/null | tr -d '\0' | wc -c)" -ne "$(head -c 8000 "${path}" 2>/dev/null | wc -c)" ]]; then
-      echo "binary file (contains null bytes)"
-      return 0
-    fi
+# in_sensitive_folder <folder>: files come sorted, so the answer for the last folder is usually the one for the next file
+SENSITIVE_FOLDER="" SENSITIVE_FOLDER_PATTERN=""
+in_sensitive_folder() {
+  local rest="$1/" segment pattern
+  if [[ "$1" != "${SENSITIVE_FOLDER}" ]]; then
+    SENSITIVE_FOLDER="$1" SENSITIVE_FOLDER_PATTERN=""
+    while [[ -n "${rest}" && -z "${SENSITIVE_FOLDER_PATTERN}" ]]; do
+      segment="${rest%%/*}"
+      rest="${rest#*/}"
+      for pattern in "${SENSITIVE_PATTERNS[@]}"; do
+        # shellcheck disable=SC2053
+        [[ "${segment}" == ${pattern} ]] && { SENSITIVE_FOLDER_PATTERN="${pattern}"; break; }
+      done
+    done
   fi
+  [[ -n "${SENSITIVE_FOLDER_PATTERN}" ]]
+}
 
-  if (( MAX_FILE_BYTES > 0 )) && [[ -f "${path}" && ! -L "${path}" ]]; then
+# Null bytes near the start of stdin? UTF-16 text has them too, and says so with its first two bytes.
+stdin_is_binary() {
+  local LC_ALL=C head_bytes=""
+  IFS= read -r -d '' -n 8000 head_bytes || return 1
+  (( ${#head_bytes} < 8000 )) || return 1
+  [[ "${head_bytes}" != $'\xff\xfe'* && "${head_bytes}" != $'\xfe\xff'* ]]
+}
+
+too_large_reason() {
+  printf 'too large (%s MiB > %s MiB limit)' "$(( ($1 + 1048575) / 1048576 ))" "${MAX_FILE_SIZE_MB}"
+}
+
+NULL_BYTES_REASON="binary file (contains null bytes; SYNCALIBUR_SYNC_BINARY=\"true\" syncs these)"
+
+block_reason() {
+  local path="$1" size
+  if blocked_by_name "${path}"; then
+    echo "${BLOCK_REASON}"
+    return 0
+  fi
+  [[ -f "${path}" && ! -L "${path}" ]] || return 1
+  if [[ "${SYNC_BINARY}" != "true" ]] && { stdin_is_binary < "${path}"; } 2>/dev/null; then
+    echo "${NULL_BYTES_REASON}"
+    return 0
+  fi
+  if (( MAX_FILE_BYTES > 0 )); then
     size="$(file_size_bytes "${path}")"
     if (( size > MAX_FILE_BYTES )); then
-      echo "too large ($(( size / 1024 / 1024 )) MiB > ${MAX_FILE_SIZE_MB} MiB limit)"
+      too_large_reason "${size}"
+      echo
       return 0
     fi
   fi
   return 1
 }
 
+# list_blocked <file with NUL-separated paths> <scratch file>: block_reason for many files of the working tree, with a
+# fixed number of processes. Prints "path NUL reason NUL" for each blocked one.
+list_blocked() {
+  local path
+  while IFS= read -r -d '' path; do
+    if blocked_by_name "${path}"; then
+      printf '%s\0%s\0' "${path}" "${BLOCK_REASON}"
+    elif [[ -f "${path}" && ! -L "${path}" ]]; then
+      printf './%s\0' "${path}" >&3
+    fi
+  done < "$1" 3> "$2"
+  [[ -s "$2" ]] || return 0
+
+  if (( MAX_FILE_BYTES > 0 )); then
+    # shellcheck disable=SC2016
+    xargs -0 sh -c 'max="$1"; shift; exec find "$@" -maxdepth 0 -type f -size "+${max}c" -print0' sh "${MAX_FILE_BYTES}" < "$2" 2>/dev/null |
+      while IFS= read -r -d '' path; do
+        printf '%s\0%s\0' "${path#./}" "$(too_large_reason "$(file_size_bytes "${path}")")"
+      done
+  fi
+
+  [[ "${SYNC_BINARY}" == "true" ]] && return 0
+  # grep only narrows it down (it looks at more than the first 8000 bytes, and lists empty files)
+  if [[ "$(LC_ALL=C grep -IL --null '' /dev/null 2>/dev/null | tr '\0' '!')" == "/dev/null!" ]]; then
+    LC_ALL=C xargs -0 grep -IL --null '' < "$2" 2>/dev/null
+  else
+    cat "$2"
+  fi | while IFS= read -r -d '' path; do
+    { stdin_is_binary < "${path}"; } 2>/dev/null && printf '%s\0%s\0' "${path#./}" "${NULL_BYTES_REASON}"
+  done
+  return 0
+}
+
 record_timeline_checkpoint() {
   local head_sha epoch_ts ref_name
-  head_sha="$(git rev-parse HEAD 2>/dev/null || echo "")"
+  head_sha="$(git rev-parse -q --verify HEAD 2>/dev/null)" || return 0
   local raw_ts
   raw_ts="$(date +%s%N 2>/dev/null || echo "")"
   if [[ "${raw_ts}" =~ ^[0-9]{10,}$ ]]; then
@@ -2714,205 +2747,591 @@ record_timeline_checkpoint() {
   fi
 }
 
-# Files the Secret Shield held back in the last commit_changes run
+# Globals that commit_changes leaves for its callers:
+#   QUARANTINED    secret files held back
+#   HELD           half-written files and files with conflict markers held back
+#   SKIPPED_PATHS  all of these plus the blocked ones (size, type, name), each between \002 characters
 QUARANTINED=()
+HELD=()
+SKIPPED_PATHS=""
+HOLDS_KNOWN=0     # 1 once this process has looked for itself
+ANNOUNCED_HOLD="" # the hold that is already logged, so that an unchanged one stays quiet
+WARNED_PATHS=""
+COMMIT_PROBLEM="" COMMIT_PROBLEM_TS=0
 
-# Fails if a quarantined file is still staged (lost lock race, or staged again meanwhile): the next commit would leak it.
-unstage_quarantined() {
-  (( ${#QUARANTINED[@]} == 0 )) && return 0
-  run_git_with_backoff git --literal-pathspecs reset -q -- "${QUARANTINED[@]}" 2>/dev/null
-  git --literal-pathspecs diff --cached --quiet -- "${QUARANTINED[@]}" && return 0
-  log "⛨ [SECRET SHIELD] Could not unstage a quarantined file; holding commit."
+hold_state() {
+  if (( ${#QUARANTINED[@]} > 0 )); then echo "BLOCKED_SHIELD"; else echo "BLOCKED_SYNTAX"; fi
+}
+
+# "2 file(s) held back, the rest syncs: a.conf, b.py"
+hold_details() {
+  local f names="" n=0 total=$(( ${#QUARANTINED[@]} + ${#HELD[@]} ))
+  for f in ${QUARANTINED[@]+"${QUARANTINED[@]}"} ${HELD[@]+"${HELD[@]}"}; do
+    n=$(( n + 1 ))
+    (( n > 3 )) && break
+    names="${names:+${names}, }$(printable "${f}")"
+  done
+  (( total > 3 )) && names="${names} (+$(( total - 3 )) more)"
+  printf '%s file(s) held back, the rest syncs: %s\n' "${total}" "${names}"
+}
+
+# Nothing is held back any more: take back the state and the report that say so
+end_holds() {
+  local state="" stage=""
+  QUARANTINED=()
+  HELD=()
+  ANNOUNCED_HOLD=""
+  if [[ -f "${PUSH_STATE_FILE}" ]]; then
+    IFS='|' read -r state _ < "${PUSH_STATE_FILE}" || true
+    case "${state}" in BLOCKED_SHIELD | BLOCKED_SYNTAX) rm -f "${PUSH_STATE_FILE:?}" ;; esac
+  fi
+  if [[ -f "${FAIL_REPORT_FILE}" ]]; then
+    { IFS= read -r _; IFS= read -r stage; } < "${FAIL_REPORT_FILE}" || true
+    case "${stage}" in "SECRET SHIELD"* | "SYNTAX HOLD"* | "SCAN UNAVAILABLE"*) clear_sync_failure ;; esac
+  fi
+  return 0
+}
+
+# announce_holds <scan output>: log, state file and alert, once per change of what is held back
+announce_holds() {
+  local f key detail state details previous=""
+  if (( ${#QUARANTINED[@]} + ${#HELD[@]} == 0 )); then
+    end_holds
+    return 0
+  fi
+  key="$(printf '%s\002' ${QUARANTINED[@]+"${QUARANTINED[@]}"} "|" ${HELD[@]+"${HELD[@]}"})"
+  [[ "${key}" == "${ANNOUNCED_HOLD}" ]] && return 0
+  ANNOUNCED_HOLD="${key}"
+
+  for f in ${QUARANTINED[@]+"${QUARANTINED[@]}"}; do
+    log "⛨ [SECRET SHIELD] Quarantined '$(printable "${f}")' (credential detected; excluded from commit, other files keep syncing)"
+  done
+  for f in ${HELD[@]+"${HELD[@]}"}; do
+    f="$(printable "${f}")"
+    detail="$(LC_ALL=C sed $'s/\x1b\\[[0-9;]*m//g' "$1" 2>/dev/null | grep -F -m 1 -- "${f}:")"
+    detail="${detail#*"${f}:"}"
+    log "▲ [SYNTAX HOLD] '${f}' looks unfinished${detail:+ (${detail# })}; holding it back, other files keep syncing"
+  done
+
+  state="$(hold_state)"
+  details="$(hold_details)"
+  [[ -f "${PUSH_STATE_FILE}" ]] && IFS= read -r previous < "${PUSH_STATE_FILE}"
+  record_push_state "${state}" "${details}"
+  # Same hold as before a restart, or as the daemon already reported
+  [[ "${previous%%|*}" == "${state}" && "${previous}" == *"|${details}" && -f "${FAIL_REPORT_FILE}" ]] && return 0
+  if [[ "${state}" == "BLOCKED_SHIELD" ]]; then
+    trigger_failure_alert "SECRET SHIELD (FILE QUARANTINED)" "Detected credentials: ${details}" "${details}"
+  else
+    trigger_failure_alert "SYNTAX HOLD (FILE HELD BACK)" "Incomplete syntax or conflict markers: ${details}" "${details}"
+  fi
+}
+
+# hold_everything <why> [output]: the scan did not run, so nothing at all may be committed
+hold_everything() {
+  local why="$1" output="${2:-}"
+  [[ "${ANNOUNCED_HOLD}" == "all:${why}" ]] && return 0
+  ANNOUNCED_HOLD="all:${why}"
+  log "⛨ [SECRET SHIELD] Nothing is committed: ${why}"
+  record_push_state "BLOCKED_SHIELD" "nothing is committed: ${why}"
+  trigger_failure_alert "SCAN UNAVAILABLE" "Nothing is committed: ${why}" "${output:-${why}}"
+}
+
+# commit_problem <stage> <reason> <output> [key]: a failed git add or git commit. The same problem again is only reported
+# after the alert cooldown.
+commit_problem() {
+  local stage="$1" reason="$2" output="$3" key="$1|${4:-$2}|$3" now
+  now="$(date +%s)"
+  [[ "${key}" == "${COMMIT_PROBLEM}" ]] && (( now - COMMIT_PROBLEM_TS < ALERT_COOLDOWN )) && return 0
+  COMMIT_PROBLEM="${key}" COMMIT_PROBLEM_TS="${now}"
+  output="$(mask_sensitive_text "${output}")"
+  log "✕ ${reason}"
+  [[ -n "${output}" ]] && log "  $(tail -n 5 <<< "${output}" | tr '\n' ' ')"
+  trigger_failure_alert "${stage}" "${reason}" "${output}"
+}
+
+# in_list <item> <items...>
+in_list() {
+  local item="$1" other
+  shift
+  for other in "$@"; do
+    [[ "${other}" == "${item}" ]] && return 0
+  done
   return 1
 }
 
-commit_changes() {
-  local path reason msg count line err_out
-  local -a excludes=() files=()
-  local quarantined_before="${QUARANTINED[*]-}"
-  QUARANTINED=()
-
-  # 1. Pre-flight Syntax Gate, Secret Shield & DevOps Lint Gate (Go Engine)
-  if ensure_go_engine; then
-    local -a pf_shield_args=()
-    if are_shields_disabled; then
-      pf_shield_args=("--no-shield")
+# Only one commit_changes at a time per repository ('save' in a terminal next to the daemon). The directory is both the
+# lock and the place for its scratch files.
+lock_commits() {
+  local dir="$1" waited=0 owner age
+  until mkdir "${dir}" 2>/dev/null; do
+    owner=""
+    [[ -f "${dir}/pid" ]] && IFS= read -r owner < "${dir}/pid"
+    age=$(( $(date +%s) - $(file_mtime_epoch "${dir}") ))
+    # No pid: its owner is just starting, or was killed right there
+    if { [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2>/dev/null && ! ps -p "${owner}" >/dev/null 2>&1; } || { [[ -z "${owner}" ]] && (( age > 60 )); } ||
+      (( age > COMMIT_TIMEOUT + 3600 )); then
+      if mv "${dir}" "${dir}.stale.$$" 2>/dev/null; then
+        rm -rf "${dir:?}.stale.$$"
+      fi
+      continue
     fi
-    local pf_out pf_code=0 syn_err=""
-    pf_out="$("${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" --json "${pf_shield_args[@]}" 2>/dev/null || true)"
-    if [[ -n "${pf_out}" ]] && command -v jq >/dev/null 2>&1; then
-      pf_code="$(jq -r '.exit_code // 0' <<< "${pf_out}")"
-      if ! are_shields_disabled && (( pf_code == 3 )); then
-        while IFS= read -r q_file; do
-          [[ -z "${q_file}" ]] && continue
-          excludes+=(":(exclude,literal)${q_file}")
-          QUARANTINED+=("${q_file}")
-        done < <(jq -r '.quarantined_files[]?' <<< "${pf_out}")
-        # Alert once per set of files, not on every commit made while they stay quarantined
-        if [[ "${QUARANTINED[*]-}" != "${quarantined_before}" ]]; then
-          for q_file in "${QUARANTINED[@]}"; do
-            log "⛨ [SECRET SHIELD] Quarantined '${q_file}' (credential detected; excluded from commit, other files keep syncing)"
-          done
-          record_push_state "BLOCKED_SHIELD" "${#QUARANTINED[@]} file(s) quarantined" "${REPO_ROOT}"
-          trigger_failure_alert "SECRET SHIELD (FILE QUARANTINED)" "Detected credentials in ${#QUARANTINED[@]} file(s): ${QUARANTINED[*]}" "${pf_out}"
-        fi
-        if (( ${#QUARANTINED[@]} == 0 )) || ! unstage_quarantined; then
-          return 1
-        fi
-        # Exit code 3 hides syntax errors in the files that would still be committed
-        syn_err="$(jq -r '((.syntax_errors // []) - .quarantined_files)[0] // empty' <<< "${pf_out}")"
-      elif ! are_shields_disabled && (( pf_code == 2 )); then
-        syn_err="$(jq -r '.details[0] // .syntax_errors[0] // "syntax error"' <<< "${pf_out}")"
-      elif (( pf_code == 4 )); then
-        local devops_err
-        devops_err="$(jq -r '.details[0] // .devops_errors[0] // "infrastructure lint failure"' <<< "${pf_out}")"
-        log "☸ [DEVOPS ADVISORY] Infrastructure lint warning: ${devops_err} (non-blocking)."
+    (( waited >= 300 )) && return 1
+    [[ -d "${GIT_DIR}" && -w "${GIT_DIR}" ]] || return 1
+    sleep 0.2
+    waited=$(( waited + 1 ))
+  done
+  echo "$$" > "${dir}/pid"
+}
+
+descendants_of() {
+  local table pid ppid parents=" $1 " found=1
+  table="$(ps -A -o pid= -o ppid= 2>/dev/null)" || return 0
+  while (( found )); do
+    found=0
+    while read -r pid ppid; do
+      if [[ "${parents}" == *" ${ppid} "* && "${parents}" != *" ${pid} "* ]]; then
+        parents="${parents}${pid} "
+        found=1
       fi
-      if [[ -n "${syn_err}" ]]; then
-        log "▲ [SYNTAX HOLD] Incomplete syntax in ${syn_err}; holding commit until write settles."
-        record_push_state "BLOCKED_SYNTAX" "${syn_err}" "${REPO_ROOT}"
-        trigger_failure_alert "SYNTAX HOLD (PUSH BLOCKED)" "Incomplete syntax in ${syn_err}" "${pf_out}"
-        return 1
-      fi
-    elif ensure_go_engine; then
-      local pf_raw pf_rc=0
-      pf_raw="$("${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" "${pf_shield_args[@]}" 2>&1)" || pf_rc=$?
-      if ! are_shields_disabled && (( pf_rc == 2 )); then
-        local first_err
-        first_err="$(head -n 2 <<< "${pf_raw}" | tr '\n' ' ')"
-        log "▲ [SYNTAX HOLD] ${first_err}; holding commit until write settles."
-        record_push_state "BLOCKED_SYNTAX" "${first_err}" "${REPO_ROOT}"
-        trigger_failure_alert "SYNTAX HOLD (PUSH BLOCKED)" "${first_err}" "${pf_raw}"
-        return 1
-      elif ! are_shields_disabled && (( pf_rc == 3 )); then
-        log "⛨ [SECRET SHIELD] Detected credential in working tree; holding commit."
-        record_push_state "BLOCKED_SHIELD" "credentials detected" "${REPO_ROOT}"
-        trigger_failure_alert "SECRET SHIELD (PUSH BLOCKED)" "Detected credentials in working tree" "${pf_raw}"
-        return 1
-      elif (( pf_rc == 4 )); then
-        local first_err
-        first_err="$(head -n 2 <<< "${pf_raw}" | tr '\n' ' ')"
-        log "☸ [DEVOPS ADVISORY] ${first_err} (non-blocking)."
-      fi
-    fi
-  fi
+    done <<< "${table}"
+  done
+  printf '%s\n' "${parents# "$1" }"
+}
 
-  # Smart Staging Partition: If multiple distinct file scopes exist, commit them atomically
-  local smart_groups=()
-  if [[ "${SMART_STAGING:-true}" == "true" ]] && ensure_go_engine; then
-    while IFS= read -r s_line; do
-      [[ "${s_line}" =~ ^GROUP\| ]] && smart_groups+=("${s_line}")
-    done < <("${GO_ENGINE_BIN}" smart-stage "${REPO_ROOT}" 2>/dev/null || true)
-  fi
-
-  if (( ${#smart_groups[@]} > 1 )); then
-    local g_line g_scope g_type g_files_csv g_files total_committed=0
-    for g_line in "${smart_groups[@]}"; do
-      IFS='|' read -r _ g_scope g_type g_files_csv <<< "${g_line}"
-      IFS=',' read -r -a g_files <<< "${g_files_csv}"
-
-      local g_valid_files=()
-      for f in "${g_files[@]}"; do
-        local is_quarantined=0
-        for q in "${QUARANTINED[@]}"; do
-          if [[ "${f}" == "${q}" ]]; then
-            is_quarantined=1
-            break
-          fi
-        done
-        (( is_quarantined )) && continue
-
-        if ! reason="$(block_reason "${f}")"; then
-          g_valid_files+=("${f}")
-        else
-          warn_blocked "${f}" "${reason}"
-        fi
-      done
-
-      (( ${#g_valid_files[@]} == 0 )) && continue
-
-      run_git_with_backoff git add -- "${g_valid_files[@]}" 2>/dev/null || true
-      unstage_quarantined || return 1
-      if git diff --cached --quiet; then
-        continue
-      fi
-
-      local g_msg=""
-      if [[ "${SEMANTIC_COMMITS}" == "true" ]] && ensure_go_engine; then
-        g_msg="$(SYNCALIBUR_AI_COMMIT="${AI_COMMIT}" SYNCALIBUR_OLLAMA_MODEL="${OLLAMA_MODEL}" "${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}" 2>/dev/null || true)"
-      fi
-      if [[ -z "${g_msg:-}" ]]; then
-        g_msg="${g_type}(${g_scope}): update ${g_valid_files[0]}"
-        (( ${#g_valid_files[@]} > 1 )) && g_msg+=", ${g_valid_files[1]}"
-        (( ${#g_valid_files[@]} > 2 )) && g_msg+=" (+$((${#g_valid_files[@]} - 2)) more)"
-      fi
-
-      if err_out="$(run_git_with_backoff git commit -m "${g_msg}" 2>&1)"; then
-        printf '%s\n' "${err_out}" >> "${LOG_FILE}"
-        log "✓ [Smart Stage: ${g_scope}] Committed ${#g_valid_files[@]} file(s): ${g_msg}"
-        record_timeline_checkpoint
-        total_committed=$(( total_committed + 1 ))
-      else
-        printf '%s\n' "${err_out}" >> "${LOG_FILE}"
-        log "✕ [Smart Stage] 'git commit' failed: ${g_msg}"
-      fi
+# git_commit <index file> <message> <output file>: 'git commit' of exactly that index. A hook or signing prompt that waits
+# for input gets none, and is stopped after COMMIT_TIMEOUT seconds (returns 124).
+git_commit() {
+  local index="$1" message="$2" out="$3" pid watchdog rc=0
+  GIT_INDEX_FILE="${index}" git commit -m "${message}" > "${out}" 2>&1 < /dev/null &
+  pid=$!
+  (
+    n=0
+    while (( COMMIT_TIMEOUT == 0 || n < COMMIT_TIMEOUT )); do
+      sleep 1
+      kill -0 "${pid}" 2>/dev/null || exit 0
+      n=$(( n + 1 ))
     done
+    : > "${out}.timeout"
+    victims="${pid} $(descendants_of "${pid}")"
+    # git removes its lock files on SIGTERM
+    # shellcheck disable=SC2086
+    kill -TERM ${victims}
+    sleep 2
+    # shellcheck disable=SC2086
+    kill -KILL ${victims}
+  ) > /dev/null 2>&1 < /dev/null &
+  watchdog=$!
+  { wait "${pid}"; } 2>/dev/null || rc=$?
+  if [[ -e "${out}.timeout" ]]; then
+    { wait "${watchdog}"; } 2>/dev/null
+    return 124
+  fi
+  kill "${watchdog}" 2>/dev/null
+  { wait "${watchdog}"; } 2>/dev/null
+  return "${rc}"
+}
 
-    if (( total_committed > 0 )); then
-      return 0
+# git_add_all <file with NUL-separated pathspecs>: stages every change they select. One unreadable file, or a folder that is
+# an empty git repository, must not keep the others out: hence --ignore-errors, which still reports failure.
+GIT_ADD_FROM_FILE=""
+git_add_all() {
+  local spec
+  local -a specs=()
+  if [[ -z "${GIT_ADD_FROM_FILE}" ]]; then # git >= 2.26
+    GIT_ADD_FROM_FILE=0
+    [[ "$(git --version)" =~ ([0-9]+)\.([0-9]+) ]] &&
+      (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 26) )) && GIT_ADD_FROM_FILE=1
+  fi
+  if (( GIT_ADD_FROM_FILE )); then
+    git add -A --ignore-errors --pathspec-from-file="$1" --pathspec-file-nul
+    return $?
+  fi
+  while IFS= read -r -d '' spec; do specs+=("${spec}"); done < "$1"
+  git add -A --ignore-errors -- "${specs[@]}"
+}
+
+# set_index_entries <file with 'git update-index -z --index-info' records> [index file]
+set_index_entries() {
+  [[ -s "$1" ]] || return 0
+  if [[ -n "${2:-}" ]]; then
+    GIT_INDEX_FILE="$2" git update-index -z --index-info < "$1"
+  else
+    git update-index -z --index-info < "$1"
+  fi
+}
+
+# A submodule commit that exists only here makes 'git push' refuse the whole repository. git pushes it along when it is on
+# a branch with a remote; otherwise only the user can, so the pointer waits.
+unpushable_submodule_commit() {
+  local path="$1" sha="$2"
+  [[ -e "${path}/.git" ]] || return 1
+  [[ -n "$(git -C "${path}" rev-list -n 1 "${sha}" --not --remotes 2>/dev/null)" ]] || return 1
+  if [[ -z "$(git -C "${path}" remote 2>/dev/null)" ]]; then
+    BLOCK_REASON="is a git repository of its own, without a remote"
+  elif ! git -C "${path}" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    BLOCK_REASON="submodule commit ${sha:0:7} is not on its remote; push it with 'git -C ${path} push origin HEAD:<branch>'"
+  else
+    return 1
+  fi
+}
+
+# commit_changes [message]: commits what changed in SCOPE, scanned, as smart groups or, with a message, as one commit.
+# Returns 0 = committed something, 2 = nothing to commit (what is left is held back or blocked; see the globals above),
+# 1 = nothing was committed because something went wrong or the scan could not run.
+# shellcheck disable=SC2120
+commit_changes() {
+  local rc=0 work="${GIT_DIR}/syncalibur.commit"
+  cd "${REPO_ROOT}" || return 1
+  if ! lock_commits "${work}"; then
+    log "▲ Another Syncalibur command is still committing in this repository; try again in a moment."
+    return 1
+  fi
+  commit_changes_locked "${work}" "${1:-}" || rc=$?
+  rm -rf "${work:?}"
+  return "${rc}"
+}
+
+commit_changes_locked() {
+  local work="$1" message="$2"
+  local path reason meta mode sha size err rc i n base_i base head engine=0 shield=1 add_failed=0
+  local -a flags=() fields=() outs=() paths=() news=() olds=()
+  QUARANTINED=()
+  HELD=()
+  SKIPPED_PATHS=$'\002'
+  HOLDS_KNOWN=1
+
+  # --- 1) Scan the working tree -----------------------------------------------------------------------------------------
+  ensure_go_engine && engine=1
+  are_shields_disabled && shield=0
+  if (( shield && ! engine )); then
+    hold_everything "the file scan needs the Go engine, which is missing. Install Go (https://go.dev/dl), or sync without the scan: 'syncalibur shield off'"
+    return 1
+  fi
+  : > "${work}/scan.out"
+  if (( shield )); then
+    [[ "${SCOPE}" == "." ]] || flags+=(--scope "${SCOPE}")
+    [[ "${SYNCALIBUR_PROTECT_SYNTAX:-true}" == "false" ]] && flags+=(--no-syntax)
+    rc=0
+    "${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" ${flags[@]+"${flags[@]}"} --quarantine-file "${work}/quarantined" --hold-file "${work}/held" \
+      > "${work}/scan.out" 2>&1 < /dev/null || rc=$?
+    # An engine that was killed, or is too old to know these options, has scanned nothing
+    if ! in_list "${rc}" 0 2 3 4 || [[ ! -f "${work}/quarantined" || ! -f "${work}/held" ]] ||
+      { (( rc == 3 )) && [[ ! -s "${work}/quarantined" ]]; } || { (( rc == 2 )) && [[ ! -s "${work}/held" ]]; }; then
+      hold_everything "the file scan failed (exit ${rc}). See 'syncalibur check'" "$(tail -n 20 "${work}/scan.out")"
+      return 1
+    fi
+    while IFS= read -r -d '' path; do QUARANTINED+=("${path}"); done < "${work}/quarantined"
+    while IFS= read -r -d '' path; do HELD+=("${path}"); done < "${work}/held"
+    if (( rc == 4 )); then
+      notice "☸ [DEVOPS ADVISORY] Infrastructure lint warnings (non-blocking); run 'syncalibur check' to see them."
     fi
   fi
 
-  while IFS= read -r -d '' path; do
-    if reason="$(block_reason "${path}")"; then
-      excludes+=(":(exclude,literal)${path}")
-      warn_blocked "${path}" "${reason}"
-    fi
-  done < <(changed_paths)
+  # --- 2) Stage everything else -----------------------------------------------------------------------------------------
+  # What stays out is named, not what goes in: a file that vanishes in the meantime would fail the whole 'git add'
+  changed_paths > "${work}/changed"
+  list_blocked "${work}/changed" "${work}/scratch" > "${work}/blocked"
+  if [[ "${SCOPE}" == "." ]]; then printf '.\0'; else printf ':(literal)%s\0' "${SCOPE}"; fi > "${work}/pathspecs"
+  for path in ${QUARANTINED[@]+"${QUARANTINED[@]}"} ${HELD[@]+"${HELD[@]}"}; do
+    printf ':(exclude,literal)%s\0' "${path}"
+  done >> "${work}/pathspecs"
+  while IFS= read -r -d '' path && IFS= read -r -d '' reason; do
+    printf ':(exclude,literal)%s\0' "${path}"
+  done < "${work}/blocked" >> "${work}/pathspecs"
+  if ! err="$(run_git_with_backoff git_add_all "${work}/pathspecs" 2>&1)"; then
+    add_failed=1
+    commit_problem "GIT STAGE (git add)" "'git add' failed for part of '${SCOPE}'" "${err}"
+    repo_busy >/dev/null && return 1
+  fi
 
-  if ! err_out="$(run_git_with_backoff git add -A -- "${SCOPE}" "${excludes[@]}" 2>&1)"; then
-    printf '%s\n' "${err_out}" >> "${LOG_FILE}"
-    log "✕ 'git add' failed (details in ${LOG_FILE})."
-    trigger_failure_alert "GIT STAGE (git add)" "git add failed while staging changes in '${SCOPE}'" "${err_out}"
+  # --- 3) Take a copy of the index; from here on only its content counts ------------------------------------------------
+  # Commits are made from copies. The real index keeps everything staged, so a crash loses nothing, and what somebody
+  # stages meanwhile can't slip in unscanned.
+  [[ -f "${GIT_DIR}/index" ]] || { announce_holds "${work}/scan.out"; return $(( add_failed ? 1 : 2 )); }
+  cp "${GIT_DIR}/index" "${work}/full" || return 1
+  if head="$(git rev-parse -q --verify HEAD 2>/dev/null)"; then base="${head}"; else base="$(git hash-object -t tree /dev/null)"; fi
+  if ! GIT_INDEX_FILE="${work}/full" git diff-index --cached --raw -z --no-renames --no-abbrev --ignore-submodules=none "${base}" -- > "${work}/raw" 2> "${work}/err"; then
+    commit_problem "GIT STAGE" "Could not read what is staged" "$(cat "${work}/err")"
     return 1
   fi
 
-  while IFS= read -r -d '' path; do
-    if reason="$(block_reason "${path}")"; then
-      git reset -q -- "${path}" 2>/dev/null || git rm -q --cached -- "${path}" >/dev/null 2>&1
-      warn_blocked "${path}" "${reason}"
+  # Sort out what must not go: files the user staged himself got past the checks above
+  : > "${work}/out"       # index records that take a path back to HEAD, for the copy
+  : > "${work}/out.real"  # the same for the real index: only files that are held back or blocked
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    # shellcheck disable=SC2206
+    fields=(${meta#:}) # old mode, new mode, old sha, new sha, status
+    if [[ "${SCOPE}" != "." && "${path}" != "${SCOPE}" && "${path}" != "${SCOPE}/"* ]]; then
+      printf '%s %s\t%s\0' "${fields[0]}" "${fields[2]}" "${path}" >> "${work}/out"
+      [[ "${fields[4]}" == U ]] && git --literal-pathspecs ls-tree -z "${base}" -- "${path}" >> "${work}/out"
+      continue
     fi
-  done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+    case "${fields[4]}" in
+      U) # an unresolved conflict
+        printf '0 %s\t%s\0' "${fields[2]}" "${path}" >> "${work}/out"
+        git --literal-pathspecs ls-tree -z "${base}" -- "${path}" >> "${work}/out"
+        SKIPPED_PATHS="${SKIPPED_PATHS}${path}"$'\002'
+        continue
+        ;;
+      D) ;; # always goes, also for a secret file that was taken out of git
+      *)
+        reason=""
+        if in_list "${path}" ${QUARANTINED[@]+"${QUARANTINED[@]}"} ${HELD[@]+"${HELD[@]}"}; then
+          reason="held"
+        elif blocked_by_name "${path}" || { [[ "${fields[1]}" == 160000 ]] && unpushable_submodule_commit "${path}" "${fields[3]}"; }; then
+          reason="blocked"
+          printf '%s\0%s\0' "${path}" "${BLOCK_REASON}" >> "${work}/blocked"
+        fi
+        if [[ -n "${reason}" ]]; then
+          printf '%s %s\t%s\0' "${fields[0]}" "${fields[2]}" "${path}" >> "${work}/out.real"
+          continue
+        fi
+        ;;
+    esac
+    paths+=("${path}")
+    olds+=("${fields[0]} ${fields[2]}")
+    news+=("${fields[1]} ${fields[3]}")
+  done < "${work}/raw"
+  n=${#paths[@]}
 
-  unstage_quarantined || return 1
-
-  # 2 = nothing committable (only blocked files / dirty submodules): not a hold, not a failure
-  git diff --cached --quiet && return 2
-
-  while IFS= read -r line; do
-    [[ -n "${line}" ]] && files+=("${line}")
-  done < <(git -c core.quotePath=false diff --cached --name-only)
-
-  count=${#files[@]}
-  if [[ "${SEMANTIC_COMMITS}" == "true" ]] && ensure_go_engine; then
-    msg="$(SYNCALIBUR_AI_COMMIT="${AI_COMMIT}" SYNCALIBUR_OLLAMA_MODEL="${OLLAMA_MODEL}" "${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}" 2>/dev/null || true)"
+  # Size and null bytes of the staged content itself
+  if (( n > 0 && MAX_FILE_BYTES > 0 )); then
+    i=0
+    while read -r size; do
+      if [[ "${size}" =~ ^[0-9]+$ ]] && (( size > MAX_FILE_BYTES )); then
+        printf '%s\0%s\0' "${paths[i]}" "$(too_large_reason "${size}")" >> "${work}/blocked"
+        outs[i]=1
+      fi
+      i=$(( i + 1 ))
+    done < <(for (( i = 0; i < n; i++ )); do printf '%s\n' "${news[i]#* }"; done | git cat-file --batch-check='%(objectsize)' 2>/dev/null)
   fi
-  if [[ -z "${msg:-}" ]]; then
-    msg="auto: ${files[0]}"
-    (( count > 1 )) && msg+=", ${files[1]}"
+  if (( n > 0 )) && [[ "${SYNC_BINARY}" != "true" ]]; then
+    GIT_INDEX_FILE="${work}/full" git diff-index --cached --numstat -z --no-renames --no-ext-diff --no-textconv "${base}" -- 2>/dev/null > "${work}/numstat"
+    base_i=0
+    while IFS= read -r -d '' meta; do
+      [[ "${meta}" == "-"* ]] || continue
+      path="${meta#*$'\t'}"
+      path="${path#*$'\t'}"
+      # Both listings are in the same order, so the search goes on where the last one ended
+      for (( i = base_i; i < n; i++ )); do [[ "${paths[i]}" == "${path}" ]] && break; done
+      (( i < n )) || continue
+      base_i="${i}" mode="${news[i]%% *}" sha="${news[i]#* }"
+      if [[ "${mode}" == 100* ]] && git cat-file blob "${sha}" 2>/dev/null | stdin_is_binary; then
+        printf '%s\0%s\0' "${path}" "${NULL_BYTES_REASON}" >> "${work}/blocked"
+        outs[i]=1
+      fi
+    done < "${work}/numstat"
+  fi
+  drop_outs
+
+  while IFS= read -r -d '' path && IFS= read -r -d '' reason; do
+    SKIPPED_PATHS="${SKIPPED_PATHS}${path}"$'\002'
+    # Said by the shield already
+    in_list "${path}" ${QUARANTINED[@]+"${QUARANTINED[@]}"} || printf '%s\0%s\0' "${path}" "${reason}"
+  done < "${work}/blocked" > "${work}/blocked.new"
+  warn_blocked "${work}/blocked.new"
+
+  if ! err="$({ set_index_entries "${work}/out" "${work}/full" && set_index_entries "${work}/out.real" "${work}/full"; } 2>&1)"; then
+    commit_problem "GIT STAGE" "Could not leave out the files that are held back" "${err}"
+    return 1
+  fi
+
+  # --- 4) Scan the copy until it is clean: this is what gets committed --------------------------------------------------
+  if (( shield && n > 0 )); then
+    local round=0 found
+    while true; do
+      round=$(( round + 1 ))
+      rc=0
+      GIT_INDEX_FILE="${work}/full" "${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" --staged-only --secrets-only ${flags[@]+"${flags[@]}"} \
+        --quarantine-file "${work}/quarantined" > "${work}/scan2.out" 2>&1 < /dev/null || rc=$?
+      (( rc == 0 )) && break
+      found=0
+      : > "${work}/out"
+      if (( rc == 3 && round <= 3 )); then
+        while IFS= read -r -d '' path; do
+          for (( i = 0; i < n; i++ )); do
+            [[ "${paths[i]}" == "${path}" ]] || continue
+            outs[i]=1
+            found=1
+            printf '%s\t%s\0' "${olds[i]}" "${path}" | tee -a "${work}/out" >> "${work}/out.real"
+            in_list "${path}" ${QUARANTINED[@]+"${QUARANTINED[@]}"} || QUARANTINED+=("${path}")
+          done
+        done < "${work}/quarantined"
+      fi
+      if (( ! found )) || ! set_index_entries "${work}/out" "${work}/full" 2>/dev/null; then
+        hold_everything "the scan of the staged files failed (exit ${rc}). See 'syncalibur check'" "$(tail -n 20 "${work}/scan2.out")"
+        return 1
+      fi
+      drop_outs
+    done
+  fi
+
+  # Take what is held back out of the real index too, so that a plain 'git commit' does not carry it along
+  if ! err="$(run_git_with_backoff set_index_entries "${work}/out.real" 2>&1)"; then
+    commit_problem "GIT STAGE" "Could not unstage the files that are held back" "${err}"
+  fi
+  for path in ${QUARANTINED[@]+"${QUARANTINED[@]}"} ${HELD[@]+"${HELD[@]}"}; do
+    SKIPPED_PATHS="${SKIPPED_PATHS}${path}"$'\002'
+  done
+  announce_holds "${work}/scan.out"
+  (( n == 0 )) && return $(( add_failed ? 1 : 2 ))
+
+  # --- 5) Commit the copy, group by group -------------------------------------------------------------------------------
+  local groups=0 planned=0 g committed=0 failed=0 scope="" label
+  if [[ -z "${message}" && "${SMART_STAGING}" == "true" ]] && (( engine )); then
+    if GIT_INDEX_FILE="${work}/full" "${GO_ENGINE_BIN}" smart-stage "${REPO_ROOT}" --staged -z > "${work}/plan" 2>/dev/null < /dev/null; then
+      while IFS= read -r -d '' path; do
+        [[ "${path}" == G ]] && IFS= read -r -d '' scope && IFS= read -r -d '' _ && IFS= read -r -d '' size && [[ "${size}" =~ ^[0-9]+$ ]] || { groups=0; break; }
+        (( size > 0 )) || continue
+        groups=$(( groups + 1 ))
+        planned=$(( planned + size ))
+        printf '%s' "${scope}" > "${work}/group.${groups}.scope"
+        for (( i = 0; i < size; i++ )); do
+          IFS= read -r -d '' path || break
+          printf '%s\0' "${path}"
+        done > "${work}/group.${groups}"
+      done < "${work}/plan"
+    fi
+  fi
+
+  # The copy without any of the changes; each group is added to it in turn
+  for (( i = 0; i < n; i++ )); do printf '%s\t%s\0' "${olds[i]}" "${paths[i]}"; done > "${work}/undo"
+  if (( groups > 1 )) && cp "${work}/full" "${work}/next" && set_index_entries "${work}/undo" "${work}/next" 2>/dev/null; then
+    if (( planned != n )); then
+      # Whatever no group has makes up the last one
+      cat "${work}/group."*[0-9] | tr '\0' '\002' > "${work}/planned"
+      reason=$'\002'"$(cat "${work}/planned")"
+      groups=$(( groups + 1 ))
+      for (( i = 0; i < n; i++ )); do
+        [[ "${reason}" == *$'\002'"${paths[i]}"$'\002'* ]] || printf '%s\0' "${paths[i]}"
+      done > "${work}/group.${groups}"
+      printf 'rest' > "${work}/group.${groups}.scope"
+    fi
+    for (( g = 1; g <= groups; g++ )); do
+      [[ -s "${work}/group.${g}" ]] || continue
+      cp "${work}/next" "${work}/before" || { failed=1; break; }
+      # A deleted path is in no index, so every path is removed first and then added back if it is still there
+      {
+        while IFS= read -r -d '' path; do printf '0 %s\t%s\0' "${olds[0]#* }" "${path}"; done < "${work}/group.${g}"
+        GIT_INDEX_FILE="${work}/full" xargs -0 git --literal-pathspecs ls-files -s -z -- < "${work}/group.${g}"
+      } > "${work}/records" 2>/dev/null
+      IFS= read -r label < "${work}/group.${g}.scope" || true
+      rc=1
+      if set_index_entries "${work}/records" "${work}/next" 2>/dev/null; then
+        rc=0
+        commit_index "${work}/next" "" "[Smart Stage: ${label}] " || rc=$?
+      fi
+      case "${rc}" in
+        0) committed=$(( committed + 1 )) ;;
+        2) ;;
+        3) failed=1; break ;;
+        *) failed=1; cp "${work}/before" "${work}/next" || break ;;
+      esac
+    done
+  else
+    rc=0
+    commit_index "${work}/full" "${message}" "" || rc=$?
+    case "${rc}" in
+      0) committed=1 ;;
+      2) ;;
+      *) failed=1 ;;
+    esac
+  fi
+
+  # A commit hook may have changed what was committed (a formatter). Where the index still has the version from before the
+  # hook, it would undo that.
+  if (( committed && ! failed )) && git diff-index --cached --raw -z --no-renames --no-abbrev HEAD -- > "${work}/raw" 2>/dev/null; then
+    while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+      # shellcheck disable=SC2206
+      fields=(${meta#:})
+      for (( i = 0; i < n; i++ )); do
+        if [[ "${paths[i]}" == "${path}" && "${news[i]}" == "${fields[1]} ${fields[3]}" ]]; then
+          printf '%s %s\t%s\0' "${fields[0]}" "${fields[2]}" "${path}"
+        fi
+      done
+    done < "${work}/raw" > "${work}/out"
+    set_index_entries "${work}/out" 2>/dev/null
+  fi
+
+  (( failed || add_failed )) || COMMIT_PROBLEM=""
+  (( committed )) && return 0
+  return $(( failed || add_failed ? 1 : 2 ))
+}
+
+# Removes the entries marked in 'outs' from paths/olds/news of commit_changes_locked, and lists them in out.real
+drop_outs() {
+  local i kept=0
+  for (( i = 0; i < n; i++ )); do
+    if [[ -n "${outs[i]:-}" ]]; then
+      printf '%s\t%s\0' "${olds[i]}" "${paths[i]}" >> "${work}/out.real"
+      continue
+    fi
+    if (( kept != i )); then
+      paths[kept]="${paths[i]}" olds[kept]="${olds[i]}" news[kept]="${news[i]}"
+    fi
+    kept=$(( kept + 1 ))
+  done
+  n="${kept}"
+  outs=()
+}
+
+# commit_index <index file> <message or ""> <log label>: one commit, made on top of the last one.
+# 0 = done, 2 = nothing in it, 1 = failed, 3 = failed and so would the next one. Uses the variables of commit_changes_locked.
+commit_index() {
+  local index="$1" msg="$2" label="$3" now count first="" second="" rc=0 attempt out="${work}/commit.out" busy="" why
+  # A lock is usually gone in a moment ('git status' takes one too)
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    busy="$(repo_busy)" || busy=""
+    [[ "${busy}" == *.lock ]] || break
+    sleep 0.5
+  done
+  now="$(git rev-parse -q --verify HEAD 2>/dev/null)"
+  if [[ -n "${busy}" || "${now}" != "${head}" ]]; then
+    # The copy was made for the old HEAD: committing it now would take back what somebody else just did
+    log "▲ Someone else is using git here (${busy:-new commit}); committing the rest in the next round."
+    return 3
+  fi
+  touch "${work}"
+  GIT_INDEX_FILE="${index}" git diff-index --cached --name-only -z --no-renames "${now:-${base}}" -- > "${work}/files" 2>/dev/null
+  [[ -s "${work}/files" ]] || return 2
+  count="$(tr -dc '\0' < "${work}/files" | wc -c)"
+  count=$(( count ))
+
+  if [[ -z "${msg}" && "${SEMANTIC_COMMITS}" == "true" ]] && (( engine )); then
+    msg="$(GIT_INDEX_FILE="${index}" SYNCALIBUR_AI_COMMIT="${AI_COMMIT}" SYNCALIBUR_OLLAMA_MODEL="${OLLAMA_MODEL}" "${GO_ENGINE_BIN}" commit-msg "${REPO_ROOT}" 2>/dev/null < /dev/null || true)"
+  fi
+  if [[ -z "${msg}" ]]; then
+    { IFS= read -r -d '' first; IFS= read -r -d '' second; } < "${work}/files"
+    msg="auto: $(printable "${first}")"
+    [[ -n "${second}" ]] && msg+=", $(printable "${second}")"
     (( count > 2 )) && msg+=" (+$(( count - 2 )) more)"
     msg+=" ($(date '+%H:%M:%S'))"
   fi
 
-  if err_out="$(run_git_with_backoff git commit -m "${msg}" 2>&1)"; then
-    printf '%s\n' "${err_out}" >> "${LOG_FILE}"
-    log "✓ Committed ${count} file(s): ${msg}"
+  for attempt in 1 2 3; do
+    rc=0
+    git_commit "${index}" "${msg}" "${out}" || rc=$?
+    (( rc == 0 || rc == 124 )) && break
+    is_lock_error "$(tail -n 20 "${out}")" || break
+    heal_stale_index_lock
+    heal_stale_ref_locks
+    sleep "${attempt}"
+  done
+  if (( rc == 0 )); then
+    head="$(git rev-parse -q --verify HEAD 2>/dev/null)"
+    log "✓ ${label}Committed ${count} file(s): ${msg%%$'\n'*}"
     record_timeline_checkpoint
     return 0
   fi
-  printf '%s\n' "${err_out}" >> "${LOG_FILE}"
-  log "✕ 'git commit' failed (details in ${LOG_FILE})."
-  trigger_failure_alert "GIT COMMIT" "git commit failed for '${msg}'" "${err_out}"
+
+  cat "${out}" >> "${LOG_FILE}" 2>/dev/null
+  if (( rc == 124 )); then
+    why="'git commit' was stopped after ${COMMIT_TIMEOUT}s: a commit hook or a signing prompt is waiting. Nothing is lost; it is tried again later"
+  else
+    why="'git commit' failed; a commit hook refused it, or git needs attention"
+  fi
+  commit_problem "GIT COMMIT" "${why}" "$(tail -n 20 "${out}")" "$(tr '\0' '\002' < "${work}/files")"
+  (( rc == 124 )) && return 3
   return 1
 }
 
