@@ -164,22 +164,12 @@ func main() {
 		fmt.Println(generateCommitMessage(repo))
 
 	case "preflight":
-		repo := "."
-		stagedOnly := false
-		jsonOut := false
-		noShield := false
-		for _, arg := range os.Args[2:] {
-			if arg == "--staged-only" {
-				stagedOnly = true
-			} else if arg == "--json" {
-				jsonOut = true
-			} else if arg == "--no-shield" || arg == "--skip-shield" || arg == "--noshield" {
-				noShield = true
-			} else if !strings.HasPrefix(arg, "-") {
-				repo = arg
-			}
+		opts, err := parsePreflightArgs(os.Args[2:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "preflight: %v\n", err)
+			os.Exit(exitScanFailed)
 		}
-		exitCode, output := runPreflight(repo, stagedOnly, jsonOut, noShield)
+		exitCode, output := runPreflightWith(opts)
 		if output != "" {
 			fmt.Println(output)
 		}
@@ -381,23 +371,9 @@ func main() {
 		runWatch(scriptPath, repoRoot, plain)
 
 	case "smart-stage":
-		repo := "."
-		jsonOut := false
-		for _, arg := range os.Args[2:] {
-			if arg == "--json" {
-				jsonOut = true
-			} else if !strings.HasPrefix(arg, "-") {
-				repo = arg
-			}
-		}
-		groups := planSmartStaging(repo)
-		if jsonOut {
-			data, _ := json.MarshalIndent(groups, "", "  ")
-			fmt.Println(string(data))
-		} else {
-			for _, g := range groups {
-				fmt.Printf("GROUP|%s|%s|%s\n", g.Scope, g.Type, strings.Join(g.Files, ","))
-			}
+		if err := runSmartStage(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "smart-stage: %v\n", err)
+			os.Exit(exitScanFailed)
 		}
 
 	case "version", "--version", "-v":
@@ -840,28 +816,20 @@ func generateCommitMessage(repoRoot string) string {
 		}
 	}
 
-	out, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "--name-status").Output()
-	if err != nil || len(bytes.TrimSpace(out)) == 0 {
+	changes, err := stagedChanges(repoRoot, "")
+	if err != nil || len(changes) == 0 {
 		return fmt.Sprintf("chore: auto-sync (%s)", time.Now().Format("15:04:05"))
 	}
-
-	var files, statuses []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		parts := strings.Split(line, "\t")
-		if len(parts) >= 2 {
-			statuses = append(statuses, parts[0])
-			files = append(files, parts[len(parts)-1])
-		}
-	}
-	if len(files) == 0 {
-		return fmt.Sprintf("chore: auto-sync (%s)", time.Now().Format("15:04:05"))
+	files := make([]string, len(changes))
+	statuses := make([]string, len(changes))
+	for i, c := range changes {
+		files[i], statuses[i] = c.path, string(c.status)
 	}
 
 	var totalAdd, totalDel int
-	numOut, _ := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "--numstat").Output()
-	for _, line := range strings.Split(strings.TrimSpace(string(numOut)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 {
+	numOut, _ := gitOutput(repoRoot, "diff", "--cached", "--numstat", "-z", "--no-renames", "--no-ext-diff")
+	for _, entry := range splitNUL(numOut) {
+		if fields := strings.SplitN(entry, "\t", 3); len(fields) == 3 {
 			a, _ := strconv.Atoi(fields[0])
 			d, _ := strconv.Atoi(fields[1])
 			totalAdd += a
@@ -1248,7 +1216,7 @@ func isBinaryFile(filePath string) (bool, error) {
 
 
 func isSafePath(repoRoot, relPath string) (bool, string) {
-	if filepath.IsAbs(relPath) || strings.HasPrefix(filepath.Clean(relPath), "..") {
+	if clean := filepath.ToSlash(filepath.Clean(relPath)); filepath.IsAbs(relPath) || clean == ".." || strings.HasPrefix(clean, "../") {
 		return false, "path targets location outside repository"
 	}
 	absPath := filepath.Join(repoRoot, relPath)
@@ -3201,6 +3169,7 @@ func areShieldsDisabled(repoRoot string) bool {
 type preflightJSONResult struct {
 	Passed          bool         `json:"passed"`
 	ExitCode        int          `json:"exit_code"`
+	Error           string       `json:"error,omitempty"`
 	ShieldsDisabled bool         `json:"shields_disabled,omitempty"`
 	Mode            string       `json:"mode,omitempty"`
 	SyntaxErrors    []string     `json:"syntax_errors"`
@@ -3209,95 +3178,210 @@ type preflightJSONResult struct {
 	Details         []string     `json:"details"`
 }
 
-// Staged deletions (--diff-filter=d) are skipped: untracking a secret file must not re-trigger the shield.
-func runPreflight(repoRoot string, stagedOnly, jsonOutput bool, noShield ...bool) (int, string) {
-	shieldsDisabled := areShieldsDisabled(repoRoot)
-	if len(noShield) > 0 && noShield[0] {
-		shieldsDisabled = true
+// Exit codes of preflight. Callers must treat anything else like exitScanFailed: do not commit.
+const (
+	exitClean       = 0
+	exitSyntaxHold  = 2
+	exitSecrets     = 3
+	exitDevOpsError = 4
+	exitScanFailed  = 5
+)
+
+type preflightOptions struct {
+	repo           string
+	stagedOnly     bool
+	jsonOutput     bool
+	secretsOnly    bool
+	noShield       bool
+	noSyntax       bool
+	scope          string
+	quarantineFile string
+	holdFile       string
+}
+
+func parsePreflightArgs(args []string) (preflightOptions, error) {
+	opts := preflightOptions{repo: "."}
+	for i := 0; i < len(args); i++ {
+		name, value, hasValue := strings.Cut(args[i], "=")
+		if !strings.HasPrefix(args[i], "--") {
+			name, hasValue = args[i], false
+		}
+		valueFor := func(dst *string) error {
+			if !hasValue {
+				if i++; i >= len(args) {
+					return fmt.Errorf("%s needs a value", name)
+				}
+				value = args[i]
+			}
+			*dst = value
+			return nil
+		}
+		var err error
+		switch name {
+		case "--staged-only":
+			opts.stagedOnly = true
+		case "--json":
+			opts.jsonOutput = true
+		case "--secrets-only":
+			opts.secretsOnly = true
+		case "--no-shield", "--skip-shield", "--noshield":
+			opts.noShield = true
+		case "--no-syntax":
+			opts.noSyntax = true
+		case "--scope":
+			err = valueFor(&opts.scope)
+		case "--quarantine-file":
+			err = valueFor(&opts.quarantineFile)
+		case "--hold-file":
+			err = valueFor(&opts.holdFile)
+		default:
+			if strings.HasPrefix(name, "-") {
+				err = fmt.Errorf("unknown option %s", name)
+			} else {
+				opts.repo = args[i]
+			}
+		}
+		if err != nil {
+			return opts, err
+		}
 	}
+	return opts, nil
+}
+
+func runPreflight(repoRoot string, stagedOnly, jsonOutput bool, noShield ...bool) (int, string) {
+	return runPreflightWith(preflightOptions{
+		repo: repoRoot, stagedOnly: stagedOnly, jsonOutput: jsonOutput,
+		noShield: len(noShield) > 0 && noShield[0],
+	})
+}
+
+func scanFailed(opts preflightOptions, err error) (int, string) {
+	msg := fmt.Sprintf("the scan could not run: %v", err)
+	if opts.jsonOutput {
+		b, _ := json.MarshalIndent(preflightJSONResult{ExitCode: exitScanFailed, Error: msg, Details: []string{msg}}, "", "  ")
+		return exitScanFailed, string(b)
+	}
+	return exitScanFailed, fmt.Sprintf("%s%s %sPre-flight: %s%s", cRed, iconCross, cWhite, msg, cReset)
+}
+
+func runPreflightWith(opts preflightOptions) (int, string) {
+	for _, f := range []string{opts.quarantineFile, opts.holdFile} {
+		if f != "" {
+			if err := writeNULList(f, nil); err != nil {
+				return scanFailed(opts, err)
+			}
+		}
+	}
+	repoRoot, err := gitTopLevel(opts.repo)
+	if err != nil {
+		return scanFailed(opts, err)
+	}
+	jsonOutput := opts.jsonOutput
+	shieldsDisabled := opts.noShield || areShieldsDisabled(repoRoot)
 
 	mode := resolveEffectiveRepoMode(repoRoot, "")
 	if env := os.Getenv("SYNCALIBUR_MODE"); env != "" {
 		mode = strings.ToLower(env)
 	}
 
-	var files []string
-	fileMap := make(map[string]bool)
-	addFiles := func(out []byte) {
-		for _, f := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if f = strings.TrimSpace(f); f != "" {
-				fileMap[f] = true
-			}
-		}
+	items, err := listChanges(repoRoot, opts.scope, opts.stagedOnly)
+	if err != nil {
+		return scanFailed(opts, err)
 	}
-
-	if stagedOnly {
-		out, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--diff-filter=d").Output()
-		if err == nil {
-			addFiles(out)
-		}
-	} else {
-		outStaged, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--diff-filter=d").Output()
-		if err == nil {
-			addFiles(outStaged)
-		}
-		outUnstaged, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "--name-only").Output()
-		if err == nil {
-			addFiles(outUnstaged)
-		}
-		outUntracked, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard").Output()
-		if err == nil {
-			addFiles(outUntracked)
-		}
-	}
-
-	for f := range fileMap {
-		files = append(files, f)
-	}
-	sort.Strings(files)
 
 	var syntaxErrors []string
 	var quarantinedFiles []string
 	var details []string
 
-	for _, rel := range files {
-		// 0. Path Traversal & Symlink Safety
-		if safe, reason := isSafePath(repoRoot, rel); !safe {
-			quarantinedFiles = append(quarantinedFiles, rel)
-			details = append(details, fmt.Sprintf("%s: %s", rel, reason))
-			continue
-		}
-
-		absPath := filepath.Join(repoRoot, rel)
-		if st, err := os.Stat(absPath); err != nil || st.IsDir() {
-			continue
-		}
-
-		// 1. Conflict Marker Gate
-		if hasMarker, markerMsg := detectConflictMarkers(absPath); hasMarker {
-			syntaxErrors = append(syntaxErrors, rel)
-			details = append(details, markerMsg)
-		}
-
-		if !shieldsDisabled {
-			// 2. Secret & Sensitive Pattern Check
-			if hasSecret, reason := detectSecretsInFile(absPath); hasSecret {
-				quarantinedFiles = append(quarantinedFiles, rel)
-				details = append(details, reason)
+	scanOne := func(rel, base, file string) {
+		if !opts.secretsOnly {
+			if hasMarker, markerMsg := detectConflictMarkers(file); hasMarker {
+				syntaxErrors = append(syntaxErrors, rel)
+				details = append(details, markerMsg)
 			}
-
-			// 3. Syntax Validation Check
-			if valid, errReason := validateFileSyntax(repoRoot, rel); !valid {
+		}
+		if shieldsDisabled {
+			return
+		}
+		if hasSecret, reason := detectSecretsInFile(file); hasSecret {
+			quarantinedFiles = append(quarantinedFiles, rel)
+			details = append(details, reason)
+		}
+		if !opts.secretsOnly && !opts.noSyntax {
+			if valid, errReason := validateFileSyntax(base, strings.TrimPrefix(file, base+string(filepath.Separator))); !valid {
 				syntaxErrors = append(syntaxErrors, rel)
 				details = append(details, errReason)
 			}
 		}
 	}
 
+	tmp, err := os.MkdirTemp("", "syncalibur-scan-*")
+	if err != nil {
+		return scanFailed(opts, err)
+	}
+	defer os.RemoveAll(tmp)
+	var staged []scanItem
+	var oids []string
+	for _, it := range items {
+		if it.oid != "" {
+			staged = append(staged, it)
+			oids = append(oids, it.oid)
+			continue
+		}
+		if opts.stagedOnly && it.unmerged {
+			syntaxErrors = append(syntaxErrors, it.path)
+			details = append(details, displayPath(it.path)+": unresolved merge conflict")
+			continue
+		}
+		if safe, reason := isSafePath(repoRoot, it.path); !safe {
+			quarantinedFiles = append(quarantinedFiles, it.path)
+			details = append(details, fmt.Sprintf("%s: %s", displayPath(it.path), reason))
+			continue
+		}
+		absPath := filepath.Join(repoRoot, it.path)
+		if st, err := os.Stat(absPath); err == nil && !st.IsDir() {
+			scanOne(it.path, repoRoot, absPath)
+		}
+	}
+	err = readBlobs(repoRoot, oids, func(i int, size int64, r io.Reader) error {
+		file := filepath.Join(tmp, filepath.Base(staged[i].path))
+		f, err := os.OpenFile(file, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(f, r); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		scanOne(staged[i].path, tmp, file)
+		return os.Remove(file)
+	})
+	if err != nil {
+		return scanFailed(opts, err)
+	}
+	sort.Strings(quarantinedFiles)
+	sort.Strings(syntaxErrors)
+	for file, list := range map[string][]string{opts.quarantineFile: quarantinedFiles, opts.holdFile: syntaxErrors} {
+		if file != "" {
+			if err := writeNULList(file, list); err != nil {
+				return scanFailed(opts, err)
+			}
+		}
+	}
+
+	files := make([]string, len(items))
+	for i, it := range items {
+		files[i] = it.path
+	}
+
 	// 4. DevOps Policy Gate (for devops mode or general devops files)
 	var devopsIssues []InfraIssue
 	hasDevOpsError := false
-	if mode == "devops" || mode == "infra" || mode == "k8s" {
+	if opts.secretsOnly {
+	} else if mode == "devops" || mode == "infra" || mode == "k8s" {
 		devopsIssues = validateDevOpsGate(repoRoot, files)
 		for _, iss := range devopsIssues {
 			if iss.Severity == "ERROR" {
@@ -3309,9 +3393,11 @@ func runPreflight(repoRoot string, stagedOnly, jsonOutput bool, noShield ...bool
 
 	exitCode := 0
 	if len(quarantinedFiles) > 0 {
-		exitCode = 3 // Secret detected
+		exitCode = exitSecrets
 	} else if len(syntaxErrors) > 0 {
-		exitCode = 2 // Syntax error or conflict marker
+		exitCode = exitSyntaxHold
+	} else if hasDevOpsError {
+		exitCode = exitDevOpsError
 	}
 
 	if jsonOutput {
@@ -3341,7 +3427,7 @@ func runPreflight(repoRoot string, stagedOnly, jsonOutput bool, noShield ...bool
 	if len(quarantinedFiles) > 0 {
 		sb.WriteString(fmt.Sprintf("%s%s %sQUARANTINED FILES (%d)%s\n", cRed, iconShield, cBold, len(quarantinedFiles), cReset))
 		for _, q := range quarantinedFiles {
-			sb.WriteString(fmt.Sprintf("  %s%s%s %s\n", cRed, iconCross, cReset, q))
+			sb.WriteString(fmt.Sprintf("  %s%s%s %s\n", cRed, iconCross, cReset, displayPath(q)))
 		}
 	}
 	if len(syntaxErrors) > 0 {
@@ -3350,7 +3436,7 @@ func runPreflight(repoRoot string, stagedOnly, jsonOutput bool, noShield ...bool
 		}
 		sb.WriteString(fmt.Sprintf("%s%s %sSYNTAX / CONFLICT ERRORS DETECTED (%d)%s\n", cAmber, iconWarn, cBold, len(syntaxErrors), cReset))
 		for _, s := range syntaxErrors {
-			sb.WriteString(fmt.Sprintf("  %s%s%s %s\n", cAmber, iconCross, cReset, s))
+			sb.WriteString(fmt.Sprintf("  %s%s%s %s\n", cAmber, iconCross, cReset, displayPath(s)))
 		}
 	}
 	if len(devopsIssues) > 0 {
@@ -3395,52 +3481,103 @@ type stagingGroup struct {
 	Files []string `json:"files"`
 }
 
-func planSmartStaging(repoRoot string) []stagingGroup {
-	var files []string
-	seen := make(map[string]bool)
-
-	out, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "diff", "HEAD", "--name-only").Output()
-	if err == nil {
-		for _, f := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			f = strings.TrimSpace(f)
-			if f != "" && !seen[f] {
-				seen[f] = true
-				files = append(files, f)
+func runSmartStage(args []string, w io.Writer) error {
+	repo, scope := ".", ""
+	jsonOut, staged, nul := false, false, false
+	for i := 0; i < len(args); i++ {
+		switch arg := args[i]; {
+		case arg == "--json":
+			jsonOut = true
+		case arg == "--staged":
+			staged = true
+		case arg == "-z":
+			nul = true
+		case strings.HasPrefix(arg, "--scope="):
+			scope = strings.TrimPrefix(arg, "--scope=")
+		case arg == "--scope" && i+1 < len(args):
+			i++
+			scope = args[i]
+		case strings.HasPrefix(arg, "-"):
+			return fmt.Errorf("unknown option %s", arg)
+		default:
+			repo = arg
+		}
+	}
+	groups, err := planStagingGroups(repo, scope, staged)
+	if err != nil {
+		return err
+	}
+	out := bufio.NewWriter(w)
+	switch {
+	case nul:
+		for _, g := range groups {
+			fmt.Fprintf(out, "G\x00%s\x00%s\x00%d\x00", g.Scope, g.Type, len(g.Files))
+			for _, f := range g.Files {
+				fmt.Fprintf(out, "%s\x00", f)
 			}
+		}
+	case jsonOut:
+		data, _ := json.MarshalIndent(groups, "", "  ")
+		fmt.Fprintln(out, string(data))
+	default:
+		for _, g := range groups {
+			fmt.Fprintf(out, "GROUP|%s|%s|%s\n", g.Scope, g.Type, strings.Join(g.Files, ","))
+		}
+	}
+	return out.Flush()
+}
+
+func planSmartStaging(repoRoot string) []stagingGroup {
+	groups, _ := planStagingGroups(repoRoot, "", false)
+	return groups
+}
+
+// planStagingGroups plans from the index (staged) or from everything that differs from HEAD.
+func planStagingGroups(repo, scope string, staged bool) ([]stagingGroup, error) {
+	root, err := gitTopLevel(repo)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	oldNames := make(map[string]string) // new path -> old path of a staged rename
+	if staged {
+		changes, err := stagedChanges(root, scope)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range changes {
+			files = append(files, c.path)
+			oldNames[c.path] = c.oldPath
 		}
 	} else {
-		out, _ = exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "status", "--porcelain").Output()
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if len(line) > 3 {
-				f := strings.TrimSpace(line[3:])
-				if f != "" && !seen[f] {
-					seen[f] = true
-					files = append(files, f)
-				}
+		for _, cached := range []bool{true, false} {
+			entries, err := gitDiffRaw(root, scope, cached)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range entries {
+				files = append(files, e.path)
 			}
 		}
-	}
-
-	untracked, err := exec.Command("git", "-C", repoRoot, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard").Output()
-	if err == nil {
-		for _, f := range strings.Split(strings.TrimSpace(string(untracked)), "\n") {
-			f = strings.TrimSpace(f)
-			if f != "" && !seen[f] {
-				seen[f] = true
-				files = append(files, f)
-			}
+		untracked, err := gitUntracked(root, scope)
+		if err != nil {
+			return nil, err
 		}
+		files = append(files, untracked...)
 	}
+	return groupFiles(files, oldNames), nil
+}
 
-	if len(files) == 0 {
-		return nil
-	}
-
+func groupFiles(files []string, oldNames map[string]string) []stagingGroup {
+	seen := make(map[string]bool)
 	groupMap := make(map[string]*stagingGroup)
 	var groupKeys []string
 
 	for _, f := range files {
-		f = filepath.ToSlash(f)
+		if seen[f] {
+			continue
+		}
+		seen[f] = true
 		lower := strings.ToLower(f)
 		base := filepath.Base(f)
 		ext := strings.ToLower(filepath.Ext(f))
@@ -3504,17 +3641,17 @@ func planSmartStaging(repoRoot string) []stagingGroup {
 			gType = "feat"
 		}
 
-		if grp, exists := groupMap[key]; exists {
-			grp.Files = append(grp.Files, f)
-		} else {
-			grp := &stagingGroup{
-				Scope: scope,
-				Type:  gType,
-				Files: []string{f},
-			}
+		grp, exists := groupMap[key]
+		if !exists {
+			grp = &stagingGroup{Scope: scope, Type: gType}
 			groupMap[key] = grp
 			groupKeys = append(groupKeys, key)
 		}
+		if old := oldNames[f]; old != "" && !seen[old] {
+			seen[old] = true
+			grp.Files = append(grp.Files, old)
+		}
+		grp.Files = append(grp.Files, f)
 	}
 
 	sort.Slice(groupKeys, func(i, j int) bool {
