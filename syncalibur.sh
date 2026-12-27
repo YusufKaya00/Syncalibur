@@ -1,18 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Syncalibur (syncalibur.sh) - Cross-Platform Autonomous Git Auto-Sync Platform
+# Syncalibur (syncalibur.sh) - keeps git repositories in sync, one way or both
 # ------------------------------------------------------------------------------
-# Powered by a hybrid Bash + Go Engine (`cmd/syncalibur-engine/main.go`):
-#   - High-Definition TrueColor Terminal Emblem & Live Dashboard
-#   - Bidirectional Git Sync (`auto-pull --rebase`) with Safe Conflict Abort
-#   - Semantic Conventional Commit Generator (`feat(scope): ... (+X/-Y)`) + AI Hook
-#   - Native Filesystem Event Watcher (`inotifywait` / `fswatch` + Polling Fallback)
-#   - Multi-Repository Fleet Supervisor (`syncalibur fleet add|scan|status|start`)
-#   - Interactive Live TUI Cockpit (`syncalibur status`) with 7-Day Commit Sparkline
-#   - First-Class Telegram Bot & Multi-Channel Webhooks (Discord, Slack, Telegram)
-#   - Self-Watching & Upstream Hot-Reload Auto-Updater + 10-Point `doctor` Suite
+# This script is the 'syncalibur' command and the daemon. It is helped by a Go program (cmd/syncalibur-engine) that
+# scans for secrets and half-written files, writes commit messages and draws the dashboards.
 #
-# Usage : syncalibur {install [path]|uninstall|start|stop|restart|status|watch|logs|fleet|doctor|notify|pull|alert|run}
+# Usage : syncalibur --help
 # Docs  : ./README.md
 # ==============================================================================
 
@@ -8250,7 +8243,7 @@ usage() {
     ${C_CYAN}hook [install|uninstall]${C_RESET}  Run the same check on every 'git commit'
 
   ${C_GOLD}${C_BOLD}Go back:${C_RESET}
-    ${C_CYAN}undo [N]${C_RESET}                  Take the last N commits off this branch; your files stay as they are
+    ${C_CYAN}undo [N]${C_RESET}                  Take the last N commits off this branch and pause auto-sync; your files stay as they are
     ${C_CYAN}undo --revert [N]${C_RESET}         Take the last N commits back with a new commit, also on the other machines
     ${C_CYAN}redo [N|--list]${C_RESET}           Bring undone commits back
     ${C_CYAN}resolve${C_RESET}                   Show conflicting files; --ours keeps your version, --theirs the remote's
@@ -8267,13 +8260,13 @@ usage() {
     ${C_CYAN}watch [--plain]${C_RESET}           Live list of pushes, pulls and conflicts
     ${C_CYAN}logs${C_RESET}                      Follow the log
     ${C_CYAN}prompt${C_RESET}                    Short status for a shell prompt (--format=zsh|bash|tmux|raw, --short)
-    ${C_CYAN}doctor${C_RESET}                    Check the installation
+    ${C_CYAN}doctor${C_RESET}                    Check the installation (exit code 1 when something is broken)
     ${C_CYAN}alert [--test]${C_RESET}            Show the last failure, or try the alert out
     ${C_CYAN}notify [msg]${C_RESET}              Send a test notification to Telegram or a webhook
 
   ${C_GOLD}${C_BOLD}Service:${C_RESET}
     ${C_CYAN}install [path]${C_RESET}            Watch a repository and start with the system
-    ${C_CYAN}start | stop | restart${C_RESET}    Control the daemon
+    ${C_CYAN}start | stop | restart${C_RESET}    Control the daemon of the installed repository
     ${C_CYAN}fleet <command>${C_RESET}           Several repositories: status, add <path>, remove <path>, scan [dir], start, stop
     ${C_CYAN}uninstall${C_RESET}                 Stop and remove the service
     ${C_CYAN}version${C_RESET}                   Print the version
