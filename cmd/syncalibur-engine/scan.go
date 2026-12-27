@@ -65,7 +65,7 @@ func (s *repoScan) run() error {
 	}
 
 	for len(files) > 0 {
-		n := min(len(files), 64)
+		n := min(len(files), 256)
 		eachParallel(n, func(k int) { s.scanFile(files[k]) })
 		files = files[n:]
 		if err := s.checkSyntax(false); err != nil {
