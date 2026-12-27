@@ -10,7 +10,7 @@ func TestConfigValue(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "c.env")
 	cases := map[string]string{
 		"MODE=manual # note\n":             "manual",
-		"MODE=autopilot\nMODE=manual\n":    "manual",
+		"MODE=manual\nMODE=autopilot\n":    "manual",
 		"export MODE = \"manual\"   # x\n": "manual",
 		"SYNCALIBUR_MODE='manual'\r\n":     "manual",
 		"#MODE=manual\n":                   "",
@@ -47,7 +47,7 @@ func TestModePrecedence(t *testing.T) {
 	writeT(t, fleet, repo+" [mode=manual]\n")
 	t.Setenv("SYNCALIBUR_FLEET_LIST", fleet)
 	expect("fleet list", "manual")
-	writeT(t, filepath.Join(repo, ".syncalibur"), "MODE=autopilot\n")
+	writeT(t, filepath.Join(repo, ".syncalibur"), "MODE=manual\nMODE=autopilot\n")
 	expect(".syncalibur", "autopilot")
 	if got := resolveEffectiveRepoMode(repo, "manual"); got != "autopilot" {
 		t.Errorf("the daemon reads .syncalibur before the fleet entry, the table shows %s", got)

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -129,5 +130,48 @@ func TestNotifyErrorsHideTheAddress(t *testing.T) {
 	}
 	if err := sendWebhook("http://127.0.0.1:1/very-private-path", "test", "r", "main", "t", "m", ""); err == nil || strings.Contains(err.Error(), "very-private") {
 		t.Errorf("webhook error: %v", err)
+	}
+}
+
+func TestWebhookHosts(t *testing.T) {
+	for address, want := range map[string]string{
+		"https://discord.com/api/webhooks/1/x":        "discord",
+		"https://ptb.discord.com/api/webhooks/1/x":    "discord",
+		"https://canary.discord.com/api/webhooks/1/x": "discord",
+		"https://discordapp.com/api/webhooks/1/x":     "discord",
+		"https://notdiscord.com/api/webhooks/1/x":     "generic",
+		"https://discord.com.example/api/webhooks/1":  "generic",
+		"https://hooks.slack.com/services/x":          "slack",
+	} {
+		u, err := url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := webhookProvider(u); got != want {
+			t.Errorf("%s: %s, want %s", address, got, want)
+		}
+	}
+}
+
+func TestWebhookRedirects(t *testing.T) {
+	var delivered string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/new", func(_ http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		delivered = r.Method + " " + string(b)
+	})
+	for path, code := range map[string]int{"/307": 307, "/308": 308, "/301": 301, "/302": 302, "/303": 303} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/new", code) })
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	for path, want := range map[string]string{"/307": `POST {"k":"v"}`, "/308": `POST {"k":"v"}`, "/302": "", "/303": ""} {
+		delivered = ""
+		if err := postJSON("webhook", srv.URL+path, map[string]string{"k": "v"}); err != nil || delivered != want {
+			t.Errorf("%s: %v, delivered %q, want %q", path, err, delivered, want)
+		}
+	}
+	if err := postJSON("webhook", srv.URL+"/301", map[string]string{"k": "v"}); err == nil || !strings.Contains(err.Error(), "moved") {
+		t.Errorf("/301: %v", err)
 	}
 }

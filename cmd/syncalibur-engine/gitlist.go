@@ -22,10 +22,15 @@ import (
 // Paths are raw bytes as git stores them: always read listings with -z, never trim or unquote them.
 
 const (
-	modeSymlink    = "120000"
-	modeSubmodule  = "160000"
-	gitCmdTimeout  = 60 * time.Second
-	gitBlobTimeout = 5 * time.Minute
+	modeSymlink   = "120000"
+	modeSubmodule = "160000"
+)
+
+// Only against a git that hangs (a dead network drive, a clean filter that waits): a large repository on a slow disk may
+// take minutes, and giving up there would mean that it is never committed.
+var (
+	gitCmdTimeout  = 30 * time.Minute
+	gitBlobSilence = 5 * time.Minute // without any answer
 )
 
 // scanItem is one path that a commit would add or change.
@@ -56,6 +61,9 @@ func gitOutput(root string, args ...string) ([]byte, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("git %s: timed out after %s", args[0], gitCmdTimeout)
+		}
 		return nil, gitError(args[0], stderr.String(), err)
 	}
 	return stdout.Bytes(), nil
@@ -224,13 +232,19 @@ func listChanges(root, scope string, stagedOnly bool) ([]scanItem, error) {
 	return list, nil
 }
 
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 // readBlobs streams the given objects, in order, through one `git cat-file --batch`.
 func readBlobs(root string, oids []string, fn func(i int, size int64, r io.Reader) error) error {
 	if len(oids) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), gitBlobTimeout)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	silence := time.AfterFunc(gitBlobSilence, cancel)
+	defer silence.Stop()
 	cmd := gitCommandContext(ctx, root, "cat-file", "--batch")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -261,7 +275,12 @@ func readBlobs(root string, oids []string, fn func(i int, size int64, r io.Reade
 
 	var wrapStderr bool
 	err = func() error {
-		r := bufio.NewReaderSize(stdout, 256*1024)
+		r := bufio.NewReaderSize(readerFunc(func(p []byte) (int, error) {
+			silence.Reset(gitBlobSilence)
+			n, err := stdout.Read(p)
+			silence.Stop() // scanning what has arrived is not git's time
+			return n, err
+		}), 256*1024)
 		for i, oid := range oids {
 			header, err := r.ReadString('\n')
 			if err != nil {
@@ -294,8 +313,12 @@ func readBlobs(root string, oids []string, fn func(i int, size int64, r io.Reade
 		return nil
 	}()
 	if err != nil {
+		timedOut := ctx.Err() != nil
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		if timedOut {
+			return fmt.Errorf("git cat-file: no answer for %s", gitBlobSilence)
+		}
 		if wrapStderr {
 			return gitError("cat-file", stderr.String(), err)
 		}

@@ -154,10 +154,9 @@ func valueFollows(text []byte, at int) bool {
 	for i := at; i < len(text) && i < at+90; i++ {
 		start := i
 		for i < len(text) && (isTokenByte(text[i]) || text[i] == '~') && text[i] != '=' {
-			i++
-		}
-		if start > at && i-start >= 20 {
-			return true
+			if i++; i-start >= 20 && (start > at || i-start > 90) {
+				return start > at // the rest of a long token doesn't matter
+			}
 		}
 		if i >= len(text) || strings.IndexByte(" \t:=\"'`\\>,", text[i]) < 0 {
 			return false

@@ -196,8 +196,16 @@ func (n notification) genericPayload() map[string]any {
 	}
 }
 
+// Follows only what a reverse proxy does with a POST: the same host, or from http to https. The answer to a 302 or 303
+// would be a page to look at; the message has been taken by then.
 var webhookHTTPClient = &http.Client{
-	CheckRedirect: func(*http.Request, []*http.Request) error {
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		from, code := via[len(via)-1].URL, req.Response.StatusCode
+		sameHost := req.URL.Scheme == from.Scheme && req.URL.Host == from.Host
+		toHTTPS := from.Scheme == "http" && req.URL.Scheme == "https" && from.Port() == "" && req.URL.Port() == "" && req.URL.Hostname() == from.Hostname()
+		if (code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect) && len(via) < 5 && (sameHost || toHTTPS) {
+			return nil
+		}
 		return http.ErrUseLastResponse
 	},
 }
@@ -231,7 +239,10 @@ func postJSON(service, address string, payload any) error {
 		return withoutURL(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusSeeOther {
+		if to, err := resp.Location(); err == nil {
+			return fmt.Errorf("%s answered HTTP %d: it has moved to another address, on %s", service, resp.StatusCode, displayPath(to.Host))
+		}
 		answer, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("%s answered HTTP %d: %s", service, resp.StatusCode, redactSecrets(strings.TrimSpace(string(answer))))
 	}
@@ -258,7 +269,7 @@ func webhookProvider(u *url.URL) string {
 	host := strings.ToLower(u.Hostname())
 	p := strings.ToLower(u.Path)
 	switch {
-	case (host == "discord.com" || host == "discordapp.com") && strings.HasPrefix(p, "/api/webhooks/"):
+	case (strings.HasSuffix("."+host, ".discord.com") || strings.HasSuffix("."+host, ".discordapp.com")) && strings.HasPrefix(p, "/api/webhooks/"):
 		return "discord"
 	case host == "hooks.slack.com" && strings.HasPrefix(p, "/services/"):
 		return "slack"

@@ -2157,7 +2157,10 @@ func planStagingGroups(repo, scope string, staged bool) ([]stagingGroup, error) 
 				return nil, err
 			}
 			for _, e := range entries {
-				files = append(files, e.path)
+				// Gone from the index and from the disk: there is nothing left to 'git add'
+				if !cached || e.status != 'D' {
+					files = append(files, e.path)
+				}
 			}
 		}
 		untracked, err := gitUntracked(root, scope)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Built at runtime so that no credential-shaped text is in the source.
@@ -283,4 +285,75 @@ func TestSmartStageNULRecords(t *testing.T) {
 	if err := runSmartStage([]string{t.TempDir(), "--staged", "-z"}, &bytes.Buffer{}); err == nil {
 		t.Error("no error outside a repository")
 	}
+}
+
+// A daemon that still runs an older script passes every path of a group to 'git add', which fails for all of them if one
+// is neither on disk nor in the index.
+func TestSmartStageListsOnlyWhatCanBeAdded(t *testing.T) {
+	repo := newRepo(t)
+	writeT(t, filepath.Join(repo, "old.md"), "text\n")
+	writeT(t, filepath.Join(repo, "gone.md"), "other\n")
+	gitT(t, repo, "add", "-A")
+	gitT(t, repo, "commit", "-qm", "x")
+	gitT(t, repo, "mv", "old.md", "new.md")
+	if err := os.Remove(filepath.Join(repo, "gone.md")); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	if err := runSmartStage([]string{repo}, &b); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := b.String(), "GROUP|docs|docs|new.md,gone.md\n"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+}
+
+// fakeGit puts a script in front of git that runs code first.
+func fakeGit(t *testing.T, code string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\n"+code+"\nexec "+real+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestSlowGitIsNotHangingGit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	repo := newRepo(t)
+	var oids []string
+	for _, name := range []string{"a", "b", "c", "d"} {
+		writeT(t, filepath.Join(repo, name), name)
+		oids = append(oids, gitT(t, repo, "hash-object", "-w", name))
+	}
+	oldSilence, oldLimit := gitBlobSilence, gitCmdTimeout
+	defer func() { gitBlobSilence, gitCmdTimeout = oldSilence, oldLimit }()
+	gitBlobSilence, gitCmdTimeout = time.Second, time.Second
+
+	read := func() (int, error) {
+		n := 0
+		return n, readBlobs(repo, oids, func(int, int64, io.Reader) error { n++; return nil })
+	}
+	real, _ := exec.LookPath("git")
+	t.Run("steady", func(t *testing.T) {
+		fakeGit(t, `case " $* " in *" cat-file "*) while read -r oid; do sleep 0.4; echo "$oid" | `+real+` -C "`+repo+`" cat-file --batch; done; exit 0 ;; esac`)
+		if _, err := read(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("silent", func(t *testing.T) {
+		fakeGit(t, "exec sleep 20")
+		if _, err := read(); err == nil || !strings.Contains(err.Error(), "no answer") {
+			t.Errorf("blobs: %v", err)
+		}
+		if _, err := gitUntracked(repo, ""); err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Errorf("listing: %v", err)
+		}
+	})
 }

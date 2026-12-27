@@ -9,9 +9,13 @@ import (
 	"time"
 )
 
-// configValue returns the last value given to one of keys in a syncalibur.env / .syncalibur file, read the way
-// load_config in syncalibur.sh reads it: optional "export", quotes, trailing comments.
+// configValue returns the value given to one of keys in a syncalibur.env / .syncalibur file, read the way load_config in
+// syncalibur.sh reads it: optional "export", quotes, trailing comments. When a key is there twice, the first line counts.
 func configValue(file string, keys ...string) (string, bool) {
+	return findConfigValue(file, false, keys)
+}
+
+func findConfigValue(file string, lastCounts bool, keys []string) (string, bool) {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return "", false
@@ -30,6 +34,9 @@ func configValue(file string, keys ...string) (string, bool) {
 		for _, key := range keys {
 			if strings.EqualFold(k, key) {
 				value, found = unquoteConfigValue(v), true
+				if !lastCounts {
+					return value, true
+				}
 			}
 		}
 	}
@@ -51,10 +58,11 @@ func unquoteConfigValue(v string) string {
 	return strings.TrimSpace(v)
 }
 
-// localConfigValue looks a setting up in the repository's own config files, most specific first.
+// localConfigValue looks a setting up in the repository's own config files, most specific first. There the last line of
+// a key counts.
 func localConfigValue(repoRoot string, keys ...string) string {
 	for _, name := range []string{".syncalibur", ".syncalibur.env", "syncalibur.env"} {
-		if v, _ := configValue(filepath.Join(repoRoot, name), keys...); v != "" {
+		if v, _ := findConfigValue(filepath.Join(repoRoot, name), true, keys); v != "" {
 			return v
 		}
 	}

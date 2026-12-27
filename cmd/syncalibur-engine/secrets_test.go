@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 	"unicode/utf16"
 )
 
@@ -414,5 +415,15 @@ func TestPreflightDevOpsExitCode(t *testing.T) {
 	r.write("Dockerfile", "FROM alpine\nCMD [\"sh\"]\n")
 	if res = r.preflight(); res.code != exitClean || !strings.Contains(res.out, "DOCKER_UNPINNED_BASE") {
 		t.Errorf("warnings only: code %d\n%s", res.code, res.out)
+	}
+}
+
+func TestScanTimeOfRepeatedKeyword(t *testing.T) {
+	start := time.Now()
+	if _, err := scanContent("a.txt", strings.NewReader(strings.Repeat("key", 200_000))); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("took %s", d)
 	}
 }
