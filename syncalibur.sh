@@ -2767,7 +2767,7 @@ replay_commits() {
 
 # put_back <commit> <current HEAD> <branch>: takes the branch back to a commit that somebody made while we moved it
 put_back() {
-  local commit="$1" now="$2" ref
+  local commit="$1" now="$2" ref unlocked=0
   ref="refs/syncalibur/rescue/$(date +%s)"
   git update-ref "${ref}" "${commit}"
   for _ in {1..20}; do
@@ -2777,8 +2777,8 @@ put_back() {
       git update-ref -d "${ref}"
       return 0
     fi
-    # Only a lock goes away by itself
-    [[ -e "${GIT_DIR}/index.lock" ]] || break
+    # Only a lock goes away by itself; it may have done so since
+    [[ -e "${GIT_DIR}/index.lock" ]] || (( ++unlocked < 3 )) || break
     sleep 0.5
   done
   log "✕ A commit made during the pull could not be put back; it is saved in ${ref}. To take it over: git cherry-pick ${commit:0:12}"
