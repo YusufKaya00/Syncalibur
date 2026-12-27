@@ -354,27 +354,48 @@ test_first_commit_in_the_last_moment() {
   commit_in_the_last_moment
 }
 
-# A hook that commits something itself: with the same message, with another one, or nothing at all
+# A hook that commits something itself: with the same message, with another one, or nothing at all, and with git's
+# environment (our index) or without
 test_post_commit_hook_that_commits() {
-  local kind n=0
-  for kind in '-C HEAD -- log.txt' '-m log -- log.txt' '--allow-empty -m log'; do
-    n=$(( n + 1 ))
-    printf '#!/bin/sh
+  local kind env n=0
+  for kind in '-C HEAD -- log.txt' '-m log' '--allow-empty -m log'; do
+    for env in 'unset GIT_INDEX_FILE' :; do
+      n=$(( n + 1 ))
+      printf '#!/bin/sh
+[ -z "$IN_HOOK" ] || exit 0
+IN_HOOK=1; export IN_HOOK; %s
+echo x >> log.txt; git add log.txt; git commit %s
+' "${env}" "${kind}" > .git/hooks/post-commit
+      chmod +x .git/hooks/post-commit
+      # Two groups
+      echo x > "n${n}.md"
+      echo "int x${n};" > "m${n}.c"
+      # shellcheck disable=SC2016
+      app 'for i in 1 2 3 4 5; do commit_changes; rc=$?; (( rc == 2 )) && break; done; echo "last=${rc}"' > "${S}/out" 2>&1
+      expect "'${kind}', '${env}': it never ends" grep -qx "last=2" "${S}/out"
+      expect "'${kind}', '${env}': a file is missing" in_head "n${n}.md"
+      expect "'${kind}', '${env}': a file is missing" in_head "m${n}.c"
+      expect "'${kind}', '${env}': the hook's change was taken back" clean
+    done
+  done
+}
+
+# 'syncalibur save' has no next round
+test_save_with_a_hook_that_commits() {
+  printf '#!/bin/sh
 [ -z "$IN_HOOK" ] || exit 0
 IN_HOOK=1; export IN_HOOK; unset GIT_INDEX_FILE
-echo x >> log.txt; git add log.txt; git commit -q %s
-' "${kind}" > .git/hooks/post-commit
-    chmod +x .git/hooks/post-commit
-    # Two groups
-    echo x > "n${n}.md"
-    echo "int x${n};" > "m${n}.c"
-    # shellcheck disable=SC2016
-    app 'for i in 1 2 3 4 5; do commit_changes; rc=$?; (( rc == 2 )) && break; done; echo "last=${rc}"' > "${S}/out" 2>&1
-    expect "'${kind}': it never ends" grep -qx "last=2" "${S}/out"
-    expect "'${kind}': a file is missing" in_head "n${n}.md"
-    expect "'${kind}': a file is missing" in_head "m${n}.c"
-    [[ "${kind}" == --allow-empty* ]] || expect "'${kind}': the hook's change was taken back" test "$(git show HEAD:log.txt | wc -l)" -eq "$(wc -l < log.txt)"
-  done
+echo x >> log.txt; git add log.txt; git commit -qm log
+' > .git/hooks/post-commit
+  chmod +x .git/hooks/post-commit
+  mkdir k8s
+  echo x > n.md
+  echo 'int x;' > m.c
+  echo 'x: 1' > k8s/v.yaml
+  # shellcheck disable=SC2016
+  app 'commit_for_user; echo "${COMMIT_RESULT}"' > "${S}/out" 2>&1
+  expect "result" grep -qx committed "${S}/out"
+  expect "something was left behind: $(git status --short)" clean
 }
 
 # Between two groups of ours

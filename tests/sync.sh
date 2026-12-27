@@ -353,7 +353,7 @@ test_commit_during_reset_is_saved() {
   G a reset -q --hard HEAD~1
   now="$(head_of "${DIR[a]}")"
   touch "${DIR[a]}/.git/index.lock"
-  (cd "${DIR[a]}" && bash -c "log() { echo \"\$1\"; }; trigger_failure_alert() { echo ALERT; }; sleep() { :; }; ${put_back}"'; put_back "$1" "$2"' _ "${commit}" "${now}") > "${S}/out" 2>&1 || rc=$?
+  (cd "${DIR[a]}" && bash -c "log() { echo \"\$1\"; }; trigger_failure_alert() { echo ALERT; }; sleep() { :; }; on_branch() { :; }; GIT_DIR=.git; ${put_back}"'; put_back "$1" "$2" main' _ "${commit}" "${now}") > "${S}/out" 2>&1 || rc=$?
   expect "it says that it worked" test "${rc}" = 1
   expect "no alert" grep -qx ALERT "${S}/out"
   expect "the commit is not saved" test "$(G a for-each-ref --format='%(objectname)' refs/syncalibur/rescue)" = "${commit}"

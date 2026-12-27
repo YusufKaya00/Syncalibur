@@ -2765,17 +2765,22 @@ replay_commits() {
   REPLAY_TIP="${tip}"
 }
 
-# put_back <commit> <current HEAD>: takes the branch back to a commit that somebody made while we moved it
+# put_back <commit> <current HEAD> <branch>: takes the branch back to a commit that somebody made while we moved it
 put_back() {
-  local commit="$1" now="$2" ref _
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    # Whoever commits at that rate may hold a lock, or be one commit further
-    [[ "$(git rev-parse HEAD)" == "${now}" ]] || break
-    git reset -q --keep "${commit}" 2>/dev/null && return 0
-    sleep 0.5
-  done
+  local commit="$1" now="$2" ref
   ref="refs/syncalibur/rescue/$(date +%s)"
   git update-ref "${ref}" "${commit}"
+  for _ in {1..20}; do
+    # Or is somebody further already?
+    on_branch "$3" && [[ "$(git rev-parse HEAD)" == "${now}" ]] || break
+    if git reset -q --keep "${commit}" 2>/dev/null; then
+      git update-ref -d "${ref}"
+      return 0
+    fi
+    # Only a lock goes away by itself
+    [[ -e "${GIT_DIR}/index.lock" ]] || break
+    sleep 0.5
+  done
   log "✕ A commit made during the pull could not be put back; it is saved in ${ref}. To take it over: git cherry-pick ${commit:0:12}"
   trigger_failure_alert "BIDIRECTIONAL SYNC" "A commit made during the pull could not be put back; it is saved in ${ref}" "git cherry-pick ${commit:0:12}"
   return 1
@@ -2797,7 +2802,7 @@ move_branch_to() {
     # Somebody committed between our last look and the reset: put that commit back, the next round takes it along
     theirs="$(git rev-parse -q --verify ORIG_HEAD)"
     if (( rc == 0 )) && [[ "${theirs}" != "${before}" ]]; then
-      put_back "${theirs}" "$(git rev-parse HEAD)"
+      put_back "${theirs}" "$(git rev-parse HEAD)" "${branch}"
       RUN_OUTPUT="error: a new commit appeared meanwhile"
       rc=1
     fi
@@ -4468,7 +4473,10 @@ unpushable_submodule_commit() {
 # Returns 0 = committed something, 2 = nothing to commit (what is left is held back or blocked; see the globals above),
 # 1 = nothing was committed because something went wrong or the scan could not run.
 # shellcheck disable=SC2120
+# COMMIT_AGAIN = 1: something is left only because somebody else committed in between.
+COMMIT_AGAIN=0
 commit_changes() {
+  COMMIT_AGAIN=0
   local rc=0 work="${GIT_DIR}/syncalibur.commit"
   cd "${REPO_ROOT}" || return 1
   lock_commits "${work}" || rc=$?
@@ -4799,12 +4807,13 @@ made_from_index() {
 # Between that look and git's own there are still some milliseconds. Is our commit on top of somebody else's, it undoes
 # theirs: take ours off again. Only the commit goes, the files and the index stay as they are.
 took_back_another() {
-  local ours theirs
+  local ours theirs made
   ours="$(git rev-parse HEAD)"
   theirs="$(git rev-parse -q --verify HEAD^ 2>/dev/null)" || return 1
-  [[ "${theirs}" != "${head}" ]] && made_from_index HEAD || return 1
-  # A hook has added an empty commit to ours
-  made_from_index "${theirs}" && return 1
+  [[ "${theirs}" != "${head}" ]] || return 1
+  # A hook may have committed something on top of ours. git names our commit after the hooks: "[main 1a2b3c4] message"
+  made="$(LC_ALL=C sed -n 's/^\[[^]]* \([0-9a-f]\{4,\}\)\] .*/\1/p' "${out}" | tail -n 1)"
+  [[ -n "${made}" && "${ours}" == "${made}"* ]] || return 1
   git update-ref -m "syncalibur: commit again on top of the new one" HEAD "${theirs}" "${ours}" 2>/dev/null
 }
 
@@ -4816,7 +4825,8 @@ commit_index() {
     [[ "${busy}" == *.lock ]] || break
     sleep 0.5
   done
-  if [[ -n "${busy}" ]] || head_moved; then
+  head_moved && COMMIT_AGAIN=1
+  if [[ -n "${busy}" ]] || (( COMMIT_AGAIN )); then
     log "▲ Someone else is using git here (${busy:-new commit}); committing the rest in the next round."
     return 3
   fi
@@ -4840,6 +4850,7 @@ commit_index() {
   for attempt in 1 2 3; do
     # Again: writing the message (with AI) and waiting for a lock take seconds
     if head_moved; then
+      COMMIT_AGAIN=1
       log "▲ Someone else is using git here (new commit); committing the rest in the next round."
       return 3
     fi
@@ -4852,6 +4863,7 @@ commit_index() {
     sleep "${attempt}"
   done
   if (( rc == 0 )) && took_back_another; then
+    COMMIT_AGAIN=1
     log "▲ Someone else is using git here (new commit); committing the rest in the next round."
     return 3
   fi
@@ -5298,7 +5310,7 @@ report_held_files() {
 #   failed     git add or git commit failed
 COMMIT_RESULT=""
 commit_for_user() {
-  local rc=0 changes
+  local rc=0 changes committed=0
   HELD_BACK=0
   if ! changes="$(git status --porcelain -uall -- "${SCOPE}")"; then
     COMMIT_RESULT="failed"
@@ -5308,9 +5320,15 @@ commit_for_user() {
     COMMIT_RESULT="clean"
     return 0
   fi
-  commit_changes "$@" || rc=$?
+  # There is no next round here
+  for _ in {1..20}; do
+    rc=0
+    commit_changes "$@" || rc=$?
+    (( rc )) || committed=1
+    (( COMMIT_AGAIN )) || break
+  done
   report_held_files
-  if (( rc == 0 )); then
+  if (( committed )); then
     COMMIT_RESULT="committed"
   elif (( HELD_BACK > 0 )) && (( rc == 2 || HELD_LEFT == 0 )); then
     COMMIT_RESULT="held"
