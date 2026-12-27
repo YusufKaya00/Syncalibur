@@ -316,6 +316,49 @@ test_commit_while_the_message_is_written() {
   expect "their commit was taken back later" head_is other.txt theirs
 }
 
+# The same between our last look at HEAD and git's own
+test_commit_in_the_last_moment() {
+  local real
+  real="$(command -v git)"
+  printf '#!/bin/bash
+if [[ "$1" == commit && ! -e "%s/once" ]]; then
+  : > "%s/once"
+  (unset GIT_INDEX_FILE; echo theirs > other.txt; %q add other.txt; %q commit -qm "by somebody else" -- other.txt)
+fi
+exec %q "$@"
+' "${S}" "${S}" "${real}" "${real}" "${real}" > "${HOME}/.local/bin/git"
+  chmod +x "${HOME}/.local/bin/git"
+  echo x > a.md
+  commits 1
+  expect "test setup: nothing was committed in between" test -e "${S}/once"
+  expect "their commit was taken back" head_is other.txt theirs
+  commits 0
+  expect "a.md is missing" in_head a.md
+  expect "their commit was taken back later" head_is other.txt theirs
+  expect "$(git rev-list --count HEAD) commits instead of 3" test "$(git rev-list --count HEAD)" = 3
+}
+
+# 'git commit -- file' moves HEAD first and then the new index into place
+test_commit_between_head_and_index() {
+  echo x > a.md
+  # shellcheck disable=SC2016
+  app 'git_add_all() {
+      git add -A
+      echo theirs > other.txt
+      local new=.git/index.new commit
+      commit="$(export GIT_INDEX_FILE="${new}"; git read-tree HEAD; git add other.txt; git commit-tree -p HEAD -m theirs "$(git write-tree)")"
+      cp .git/index "${new}"
+      GIT_INDEX_FILE="${new}" git add other.txt
+      mv "${new}" .git/index.lock
+      git update-ref HEAD "${commit}"
+      (sleep 1; mv .git/index.lock .git/index) > /dev/null 2>&1 &
+    }
+    commit_changes' > "${S}/out" 2>&1 || { cat "${S}/out"; die "not committed"; }
+  expect "test setup: no other commit" test "$(git log --format=%s HEAD~1 -1)" = theirs
+  expect "their commit was taken back" head_is other.txt theirs
+  expect "a.md is missing" in_head a.md
+}
+
 test_branch_switch_while_the_message_is_written() {
   engine_wrapper '[[ "$1" == commit-msg ]] && (unset GIT_INDEX_FILE; cd "${S}/a" && git checkout -q -b topic)
   exec "$REAL" "$@"'

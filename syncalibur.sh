@@ -4525,9 +4525,19 @@ commit_changes_locked() {
   # Commits are made from copies. The real index keeps everything staged, so a crash loses nothing, and what somebody
   # stages meanwhile can't slip in unscanned.
   [[ -f "${GIT_DIR}/index" ]] || { announce_holds "${work}/scan.out"; return $(( add_failed ? 1 : 2 )); }
-  cp "${GIT_DIR}/index" "${work}/full" || return 1
+  # HEAD first: a commit made after this is noticed (head_moved). One that is just being made has moved HEAD already but
+  # not the index, which is locked until then; that copy would take it back.
   head_ref="$(git symbolic-ref -q HEAD || true)"
   if head="$(git rev-parse -q --verify HEAD 2>/dev/null)"; then base="${head}"; else base="$(git hash-object -t tree /dev/null)"; fi
+  for (( i = 0; i < 50; i++ )); do
+    [[ -e "${GIT_DIR}/index.lock" ]] || break
+    sleep 0.1
+  done
+  if (( i == 50 )); then
+    log "▲ Someone else is using git here (index.lock); committing in the next round."
+    return 1
+  fi
+  cp "${GIT_DIR}/index" "${work}/full" || return 1
   if ! GIT_INDEX_FILE="${work}/full" git diff-index --cached --raw -z --no-renames --no-abbrev --ignore-submodules=none "${base}" -- > "${work}/raw" 2> "${work}/err"; then
     commit_problem "GIT STAGE" "Could not read what is staged" "$(cat "${work}/err")"
     return 1
@@ -4760,6 +4770,19 @@ head_moved() {
   [[ "$(git rev-parse -q --verify HEAD 2>/dev/null)" != "${head}" || "$(git symbolic-ref -q HEAD || true)" != "${head_ref}" ]]
 }
 
+# Between that look and git's own there are still some milliseconds. Is our commit on top of somebody else's, it undoes
+# theirs: take ours off again. Only the commit goes, the files and the index stay as they are.
+took_back_another() {
+  local ours theirs text
+  [[ -n "${head}" ]] || return 1
+  ours="$(git rev-parse HEAD)"
+  theirs="$(git rev-parse -q --verify HEAD^ 2>/dev/null)"
+  text="$(git log -1 --format=%B "${ours}")"
+  # A hook of the user may have added a commit after ours
+  [[ -n "${theirs}" && "${theirs}" != "${head}" && "${text%%$'\n'*}" == "${msg%%$'\n'*}" ]] || return 1
+  git update-ref -m "syncalibur: commit again on top of the new one" HEAD "${theirs}" "${ours}" 2>/dev/null
+}
+
 commit_index() {
   local index="$1" msg="$2" label="$3" count first="" second="" rc=0 attempt out="${work}/commit.out" busy="" why
   # A lock is usually gone in a moment ('git status' takes one too)
@@ -4803,6 +4826,10 @@ commit_index() {
     heal_stale_ref_locks
     sleep "${attempt}"
   done
+  if (( rc == 0 )) && took_back_another; then
+    log "▲ Someone else is using git here (new commit); committing the rest in the next round."
+    return 3
+  fi
   if (( rc == 0 )); then
     head="$(git rev-parse -q --verify HEAD 2>/dev/null)"
     log "✓ ${label}Committed ${count} file(s): ${msg%%$'\n'*}"
@@ -5972,7 +5999,7 @@ cmd_pull() {
   auto_resolve_config_conflicts "${REPO_ROOT}" >/dev/null 2>&1 || true
   assert_git_operable "${REPO_ROOT}" || return 1
 
-  local remote source branch before rc=0 upstream got=0
+  local remote source branch before started_at rc=0 upstream got=0
   remote="$(get_remote)"
   branch="$(get_branch)" || return 1
   echo -e "${C_CYAN}◈ Syncalibur Safe Pull${C_RESET} [$(basename "${REPO_ROOT}") @ ${branch}]"
@@ -5989,7 +6016,13 @@ cmd_pull() {
 
   # One-way mode is about the background sync; this was asked for
   BIDIRECTIONAL_SYNC="true"
-  safe_bidirectional_sync "${remote}" "${branch}" 1 || rc=$?
+  # Again when a commit was made meanwhile
+  for _ in 1 2 3; do
+    rc=0
+    started_at="$(git rev-parse HEAD)"
+    safe_bidirectional_sync "${remote}" "${branch}" 1 || rc=$?
+    (( rc == 3 )) && [[ "$(git rev-parse HEAD)" != "${started_at}" ]] || break
+  done
   if (( rc == 1 )) && auto_resolve_config_conflicts "${REPO_ROOT}"; then
     rc=0
   fi
