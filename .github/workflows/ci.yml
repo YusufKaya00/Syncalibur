@@ -41,8 +41,7 @@ jobs:
 
       - name: ShellCheck
         run: |
-          shellcheck -S warning install.sh tests/*.sh
-          shellcheck -S error syncalibur.sh
+          shellcheck -S warning syncalibur.sh install.sh tests/*.sh
 
       - name: Go Vet for Linux, macOS and Windows
         run: |

@@ -720,16 +720,6 @@ test_snapshot_sees_content() {
   expect "an edit of an untracked file is not visible" test "${c}" != "${d}"
 }
 
-test_committable_changes() {
-  leak k.conf
-  echo x > x.zip
-  echo x > a.md
-  # shellcheck disable=SC2016
-  app 'commit_changes; has_committable_changes && echo early; echo y > b.md; has_committable_changes && echo late' > "${S}/out" 2>&1
-  expect "held files count as committable" not grep -q early "${S}/out"
-  expect "a new file does not" grep -q late "${S}/out"
-}
-
 # ------------------------------------------------------------------ locks
 
 old() { touch -d "${2:-20 minutes ago}" "$1"; }

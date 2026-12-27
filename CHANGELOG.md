@@ -41,7 +41,10 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - New: `undo --revert`, `mode --local`, `save --no-shield` for one run, `fleet add --mode` and `--remote`.
 - `save` names every file it held back, and reports success only when it pushed.
 - Unknown options and typos such as `mode manuel` are refused instead of doing something else.
-- `release` pushes commit and tag together or takes both back.
+- `start`, `stop` and `restart` also take the path of a repository.
+- `status` says when a repository has no remote, instead of IN SYNC.
+- `AUTO_TIDY` works without setting a threshold: it squashes from 3 unpushed commits on.
+- `release` pushes commit and tag together or takes both back, and moves the notes under "Unreleased" into the new version.
 
 ### Cockpit
 - Prompt, dashboard, `watch` and the fleet table show the same, real state of the repository you are looking at.

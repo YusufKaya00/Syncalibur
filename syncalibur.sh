@@ -714,7 +714,9 @@ case "${1:-}" in
         echo "✕ '${arg}' is not a git repository." >&2
         exit 2
       fi
-      SYNCALIBUR_REPO_PATH="${service_repo}" exec "${BASH}" "${SCRIPT_PATH}" "$1"
+      export SYNCALIBUR_REPO_PATH="${service_repo}"
+      # shellcheck disable=SC2093
+      exec "${BASH}" "${SCRIPT_PATH}" "$1"
     done
     ;;
 esac
@@ -768,6 +770,7 @@ resolve_command_repo() {
       skip_next=0
       continue
     fi
+    # shellcheck disable=SC2088 # a literal ~
     case "${arg}" in
       --) break ;;
       -m | --message) skip_next=1; continue ;;
@@ -960,7 +963,6 @@ PAUSE_FILE="${GIT_DIR}/syncalibur.pause"
 SHIELD_DISABLE_FILE="${GIT_DIR}/syncalibur.noshield"
 SYNC_TRIGGER_FILE="${GIT_DIR}/syncalibur.sync"
 UPD_TRIGGER_FILE="${GIT_DIR}/syncalibur.upd"
-LAST_PUSH_FILE="${GIT_DIR}/syncalibur.last_push"
 PUSH_STATE_FILE="${GIT_DIR}/syncalibur.push_state"
 
 # launchd services installed by older versions send the output to the log, which log() writes as well; systemd keeps
@@ -1018,7 +1020,7 @@ record_push_state() {
 
 get_push_status_summary() {
   local target_repo="${1:-${REPO_ROOT}}"
-  local g_dir remote branch unpushed=0 queued="" s_state="" s_epoch="" s_time="" s_details=""
+  local g_dir remote branch unpushed=0 queued="" s_state="" s_epoch="" s_details=""
   g_dir="$(git_dir_of "${target_repo}")"
   local state_file="${g_dir}/syncalibur.push_state"
   local last_push_file="${g_dir}/syncalibur.last_push"
@@ -1028,7 +1030,7 @@ get_push_status_summary() {
   (( unpushed > 0 )) && queued=" • ${unpushed} unpushed commit(s)"
 
   if [[ -f "${state_file}" ]]; then
-    IFS='|' read -r s_state s_epoch s_time s_details < "${state_file}" || true
+    IFS='|' read -r s_state s_epoch _ s_details < "${state_file}" || true
     [[ "${s_epoch}" =~ ^[0-9]+$ ]] || s_epoch=0
     case "${s_state}" in
       BLOCKED_SHIELD)
@@ -1076,8 +1078,8 @@ get_push_status_summary() {
   fi
 
   if [[ -f "${last_push_file}" ]]; then
-    local lp_epoch lp_time lp_sha lp_targets
-    IFS='|' read -r lp_epoch lp_time lp_sha lp_targets < "${last_push_file}"
+    local lp_time lp_sha lp_targets
+    IFS='|' read -r _ lp_time lp_sha lp_targets < "${last_push_file}"
     echo -e "${C_GREEN}✓ IN SYNC${C_RESET} ${C_SLATE}(Pushed at ${lp_time} • ${lp_sha} → ${lp_targets})${C_RESET}"
     return 0
   fi
@@ -1514,20 +1516,20 @@ syncalibur_color_depth() {
 syncalibur_color_depth
 case "${SYNCALIBUR_COLOR_DEPTH}" in
   24)
-    C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+    C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'
     C_GOLD=$'\033[38;2;245;194;66m'; C_CYAN=$'\033[38;2;56;189;248m'
     C_GREEN=$'\033[38;2;52;211;153m'; C_RED=$'\033[38;2;248;113;113m'
     C_AMBER=$'\033[38;2;251;191;36m'; C_SLATE=$'\033[38;2;148;163;184m'
     C_WHITE=$'\033[38;2;241;245;249m' ;;
   8)
     # Nearest xterm-256 cells to the truecolor palette above
-    C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+    C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'
     C_GOLD=$'\033[38;5;221m'; C_CYAN=$'\033[38;5;75m'
     C_GREEN=$'\033[38;5;79m'; C_RED=$'\033[38;5;210m'
     C_AMBER=$'\033[38;5;214m'; C_SLATE=$'\033[38;5;103m'
     C_WHITE=$'\033[38;5;255m' ;;
   *)
-    C_RESET=''; C_BOLD=''; C_DIM=''; C_GOLD=''; C_CYAN=''
+    C_RESET=''; C_BOLD=''; C_GOLD=''; C_CYAN=''
     C_GREEN=''; C_RED=''; C_AMBER=''; C_SLATE=''; C_WHITE='' ;;
 esac
 export SYNCALIBUR_COLOR_DEPTH
@@ -1693,10 +1695,10 @@ describe_notify_channels() {
 daemon_resource_badge() {
   local pid="$1"
   [[ -n "${pid}" ]] || return 0
-  local ps_line cpu_pct mem_pct rss_kb rss_mb comm_name
+  local ps_line cpu_pct rss_kb rss_mb comm_name
   ps_line="$(ps -p "${pid}" -o %cpu=,%mem=,rss=,comm= 2>/dev/null | head -n 1 || true)"
   if [[ -n "${ps_line}" ]]; then
-    read -r cpu_pct mem_pct rss_kb comm_name <<< "${ps_line}"
+    read -r cpu_pct _ rss_kb comm_name <<< "${ps_line}"
     if [[ "${rss_kb:-0}" =~ ^[0-9]+$ ]] && (( rss_kb > 0 )); then
       rss_mb="$(awk -v kb="${rss_kb}" 'BEGIN { printf "%.1f", kb / 1024.0 }')"
       printf '%s[%s • CPU %s%% • RAM %s MB]%s' "${C_SLATE}" "${comm_name:-syncalibur}" "${cpu_pct:-0.0}" "${rss_mb}" "${C_RESET}"
