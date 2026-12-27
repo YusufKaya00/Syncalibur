@@ -304,7 +304,7 @@ test_status_leaves_config_alone() {
 # The engine is replaced by one that writes down what it is asked to send
 record_webhooks() {
   mv "${APP}/bin/syncalibur" "${APP}/bin/real"
-  printf '#!/bin/bash\nif [[ "$1" == webhook ]]; then shift; line="$(printf "%%q " "$@")"; printf "%%s\\n" "${line}" >> "%s/sent"; exit 0; fi\nexec "%s/bin/real" "$@"\n' \
+  printf '#!/bin/bash\nif [[ "$1" == webhook ]]; then shift; line="$(printf "%%s" "$*" | tr "\\n" " ")"; printf "%%s\\n" "${line}" >> "%s/sent"; exit 0; fi\nexec "%s/bin/real" "$@"\n' \
     "${S}" "${APP}" > "${APP}/bin/syncalibur"
   chmod +x "${APP}/bin/syncalibur"
 }
