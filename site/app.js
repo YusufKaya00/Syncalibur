@@ -17,18 +17,27 @@ document.querySelectorAll("[data-tabs]").forEach((box) => {
     });
   });
 });
-document.querySelectorAll(".copy").forEach((btn) =>
+document.querySelectorAll(".copy").forEach((btn) => {
+  const origLabel = btn.getAttribute("aria-label") || "Copy";
+  let timer = 0;
   btn.addEventListener("click", async () => {
+    clearTimeout(timer);
     try {
       await navigator.clipboard.writeText(btn.previousElementSibling.textContent);
       btn.textContent = "Copied";
+      btn.setAttribute("aria-label", "Copied");
       btn.classList.add("done");
     } catch {
       btn.textContent = "Select and copy";
+      btn.setAttribute("aria-label", "Select and copy");
     }
-    setTimeout(() => { btn.textContent = "Copy"; btn.classList.remove("done"); }, 1600);
-  })
-);
+    timer = setTimeout(() => {
+      btn.textContent = "Copy";
+      btn.setAttribute("aria-label", origLabel);
+      btn.classList.remove("done");
+    }, 1600);
+  });
+});
 
 // Plate I: scripted sync between two machines. The log lines are the ones syncalibur.sh writes; 'demo' lines are ours
 const stage = document.querySelector(".stage");

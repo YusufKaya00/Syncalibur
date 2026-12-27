@@ -5,14 +5,18 @@ if (plate) {
   const VERSION = "v2.28.2"; // only shown by `syncalibur status`
   const TARGET = "GitHub: you/api";
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const narrow = matchMedia("(max-width: 640px)").matches;
-  const COLS = narrow ? 60 : 78, ROWS_LOG = 12, TRACK = 30;
+  const narrowQuery = matchMedia("(max-width: 640px)");
+  let narrow = narrowQuery.matches;
+  let COLS = narrow ? 60 : 78;
+  const ROWS_LOG = 12, TRACK = 30;
   const screen = plate.querySelector(".term-screen");
   const scroller = plate.querySelector(".term-scroll");
   const promptRow = plate.querySelector(".term-prompt");
   const input = plate.querySelector(".term-input");
   const keyBtns = plate.querySelectorAll("[data-key]");
+  const pauseKeyBtn = plate.querySelector('[data-key="p"]');
   const live = plate.querySelector("[aria-live]");
+  narrowQuery.addEventListener("change", (e) => { narrow = e.matches; COLS = narrow ? 60 : 78; paint(); });
 
   const wordmark = [
     " ████  █   █  █   █   ████   ███   █      ███  ████   █   █  ████ ",
@@ -119,19 +123,30 @@ if (plate) {
     screen.innerHTML = watching ? monitor() : scroll.join("\n");
     promptRow.hidden = watching;
     keyBtns.forEach((b) => { b.hidden = (b.dataset.key === "watch") === watching; });
+    if (pauseKeyBtn) {
+      pauseKeyBtn.textContent = st.paused ? "Resume" : "Pause";
+      pauseKeyBtn.setAttribute("aria-pressed", String(st.paused));
+    }
     scroller.scrollTop = watching ? 0 : scroller.scrollHeight;
   }
-  const print = (...lines) => { scroll.push(...lines); if (scroll.length > 400) scroll = scroll.slice(-400); paint(); };
+  let captureBuf = null;
+  const stripHTML = (html) => { const d = document.createElement("div"); d.innerHTML = html; return d.textContent; };
+  const print = (...lines) => {
+    scroll.push(...lines);
+    if (scroll.length > 400) scroll = scroll.slice(-400);
+    if (captureBuf) captureBuf.push(...lines);
+    paint();
+  };
 
   // ---- the replay
   function add(kind, text, after = 0) {
     const last = st.events[st.events.length - 1];
     if (kind === "settle" && last && last.kind === "settle") { last.count++; last.time = time(after); }
     else st.events.push({ kind, text, time: time(after), count: 1 });
-    if (kind === "clash" || kind === "error") { st.errUntil = performance.now() + 1000; setTimeout(paint, 1050); }
+    if (kind === "clash" || kind === "error") { st.errUntil = performance.now() + 1000; setTimeout(() => { if (watching) paint(); }, 1050); }
     paint();
   }
-  function notify(text) { st.notice = text; st.noticeUntil = performance.now() + 3000; setTimeout(paint, 3050); paint(); }
+  function notify(text) { st.notice = text; st.noticeUntil = performance.now() + 3000; setTimeout(() => { if (watching) paint(); }, 3050); paint(); }
   const sleep = (ms, id) => new Promise((res, rej) => {
     const tick = () => {
       if (id !== run) return rej(new Error("cancel"));
@@ -210,18 +225,22 @@ if (plate) {
   }
   function stopWatch() {
     run++; watching = false;
-    if (st.pushing || (st.ahead && !st.conflict)) { st.pushing = false; st.ahead = 0; st.lastPush = time(6); } // the daemon goes on
+    if (!st.paused && (st.pushing || (st.ahead && !st.conflict))) { st.pushing = false; st.ahead = 0; st.lastPush = time(6); } // the daemon goes on
     st.behind = st.conflict ? 1 : 0;
     if (scroll.length) paint(); else print(greeting());
   }
   function key(k) {
-    if (k === "q") return stopWatch();
-    if (k === "s") return notify(st.paused ? "paused: press p to resume first" : "✦  Asked the daemon to sync api now.");
+    if (k === "q") { stopWatch(); live.textContent = "Monitor closed. Back in shell."; return; }
+    if (k === "s") {
+      const msg = st.paused ? "paused: press p to resume first" : "✦  Asked the daemon to sync api now.";
+      notify(msg); live.textContent = msg; return;
+    }
     if (k === "p") {
-      if (st.paused) { resume(); return notify("▶  Syncalibur resumed for api."); }
+      if (st.paused) { resume(); const msg = "▶  Syncalibur resumed for api."; notify(msg); live.textContent = msg; return; }
       st.paused = true;
       add("warn", "▲  Paused by user. Run 'syncalibur resume' or press [p] in 'syncalibur status' to resume.", 1);
-      notify("▲  Syncalibur paused for api. Run 'syncalibur resume' to continue.");
+      const msg = "▲  Syncalibur paused for api. Run 'syncalibur resume' to continue.";
+      notify(msg); live.textContent = msg;
     }
   }
 
@@ -407,6 +426,7 @@ if (plate) {
     pause: () => { st.paused = true; print(span("warn", "▲  Syncalibur paused for api. Run 'syncalibur resume' to continue.")); },
     resume: () => print(...resume(), span("ok", "▶  Syncalibur resumed for api.")),
     mode: ([m, ...rest]) => {
+      if (m === "status") m = "";
       if (m && !["autopilot", "manual"].includes(m)) return print(span("err", `✕ '${m}' is not a mode. Use: syncalibur mode autopilot | manual | status`), "  See 'syncalibur --help'.");
       if (rest.length) return print(note("(--local and --global are not part of this demo)"));
       if (m) {
@@ -457,7 +477,13 @@ if (plate) {
         ...(st.undone.length ? ["  There is an earlier undo as well; 'syncalibur redo' brings that back too.", "  ⏸ Auto-sync stays paused. 'syncalibur resume' turns it on."]
           : ["  ▶ Auto-sync is on again (it was paused by 'undo')."]));
     },
-    resolve: (a) => (!a[0] || a[0] === "--ours" || a[0] === "--theirs" ? resolve(a[0]) : wrongArg("resolve", a[0], "--ours, --theirs, --abort")),
+    resolve: (a) => {
+      if (a[0] === "--abort" || a[0] === "abort") return sub.abort();
+      if (!a[0]) return resolve("");
+      if (a[0] === "--ours" || a[0] === "ours") return resolve("--ours");
+      if (a[0] === "--theirs" || a[0] === "theirs") return resolve("--theirs");
+      return wrongArg("resolve", a[0], "--ours, --theirs, --abort");
+    },
     abort: () => (st.conflict
       ? print(span("sync", "ℹ Nothing to abort in api: a sync stops before it changes your files."), "  Your branch and the remote both have new commits. 'syncalibur resolve' shows what is in the way.")
       : print(span("sync", "ℹ Nothing to abort: no merge or rebase is in progress in api."))),
@@ -508,6 +534,7 @@ if (plate) {
     },
     syncalibur: ([name = "help", ...rest]) => {
       if (name === "-h" || name === "--help") name = "help";
+      if (name === "-v" || name === "--version" || name === "version") return print(`Syncalibur ${VERSION}`);
       if (Object.hasOwn(sub, name)) return sub[name](rest);
       if (elsewhere.includes(name)) return print(note(`('syncalibur ${name}' exists, but not in this demo)`));
       print(span("err", `✕ Unknown command '${name}'. Run 'syncalibur --help' for the list.`));
@@ -519,13 +546,15 @@ if (plate) {
   function exec(line, byUser = true) {
     byHand = byUser;
     print(PS1 + esc(line));
-    const before = screen.textContent.length;
     const words = (line.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
     if (!words.length) return;
     history.push(line); hpos = history.length;
+    captureBuf = [];
     Object.hasOwn(cmds, words[0]) ? cmds[words[0]](words.slice(1)) : print(`bash: ${esc(words[0])}: command not found`);
+    const captured = captureBuf;
+    captureBuf = null;
     // Screen readers hear the answer, not the whole scrollback
-    if (byUser) live.textContent = watching ? "Monitor open. q quits, s syncs, p pauses." : screen.textContent.slice(before);
+    if (byUser) live.textContent = watching ? "Monitor open. q quits, s syncs, p pauses." : stripHTML(captured.join("\n"));
   }
 
   input.addEventListener("keydown", (e) => {
@@ -551,7 +580,7 @@ if (plate) {
   keyBtns.forEach((b) => b.addEventListener("click", () => {
     typed = true;
     const hadFocus = document.activeElement === b;
-    if (b.dataset.key === "watch") { input.value = ""; exec("syncalibur watch", false); }
+    if (b.dataset.key === "watch") { input.value = ""; exec("syncalibur watch", true); }
     else key(b.dataset.key);
     // The pressed button may be hidden now
     if (hadFocus && b.hidden) plate.querySelector("[data-key]:not([hidden])").focus({ preventScroll: true });
@@ -562,6 +591,7 @@ if (plate) {
     if (!st.twoWay) st.conflict = null;
     st.ahead = 0; st.paused = false; st.undone = [];
     plate.querySelectorAll("[data-watch-dir]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    live.textContent = st.twoWay ? "Two-way sync selected." : "One-way sync selected.";
     if (watching) startWatch(false); else paint();
   }));
 

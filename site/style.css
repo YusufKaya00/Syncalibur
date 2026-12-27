@@ -307,12 +307,12 @@ thead th.us { color: var(--gold-ink); }
   .foot nav { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
+  *, *::before, *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; transition-duration: 1ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important; }
 }
 
 /* Plate II: a working shell */
 .term-scroll:focus-visible, .log:focus-visible, .term:focus-visible { outline-offset: -2px; }
-.term-prompt:focus-within { box-shadow: 0 1px 0 var(--gold); }
+.term-prompt:focus-within { box-shadow: 0 1px 0 var(--gold); outline: 2px solid transparent; }
 .term-head { margin: 0; padding: 20px 24px 0; overflow-x: auto; font: 400 13px/1.55 var(--mono); color: var(--text-2); white-space: pre; }
 .term-scroll { height: 440px; overflow: auto; padding: 20px 24px; cursor: text; font: 400 13px/1.55 var(--mono); color: var(--text-2); }
 .term-screen { margin: 0; min-width: max-content; font: inherit; white-space: pre; }

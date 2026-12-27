@@ -125,7 +125,7 @@ if (canvas) {
     hero.addEventListener("pointerleave", () => { mouse = { x: -1e4, y: -1e4 }; });
     new IntersectionObserver((en) => {
       cancelAnimationFrame(raf);
-      if (en[0].isIntersecting) raf = requestAnimationFrame(frame);
+      if (en[en.length - 1].isIntersecting) raf = requestAnimationFrame(frame);
     }).observe(hero);
   }
 }
