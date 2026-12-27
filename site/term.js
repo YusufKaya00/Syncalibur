@@ -249,7 +249,7 @@ if (plate) {
     row("check", "What would be committed, and what is held back (exit code 2: syntax, 3: secrets)"),
     "",
     "  Go back:",
-    row("undo [N]", "Take the last N commits off this branch; your files stay as they are"),
+    row("undo [N]", "Take the last N commits off this branch and pause auto-sync; your files stay as they are"),
     row("undo --revert [N]", "Take the last N commits back with a new commit, also on the other machines"),
     row("redo [N|--list]", "Bring undone commits back"),
     row("resolve", "Show conflicting files; --ours keeps your version, --theirs the remote's"),
