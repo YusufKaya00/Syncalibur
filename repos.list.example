@@ -1,21 +1,12 @@
-# ==============================================================================
-# Syncalibur Multi-Repository Fleet List (repos.list.example)
-# ==============================================================================
-# Copy this file to `repos.list` (gitignored) or manage it via CLI:
-#   syncalibur fleet add ~/projects/my-app
-#   syncalibur fleet scan ~/projects
-#   syncalibur fleet status
-#   syncalibur fleet start
-# ==============================================================================
+# Repositories for 'syncalibur fleet', one per line. Copy this file to repos.list, or let these commands write it:
 #
-# Supported formats:
-# 1. Standard path (uses unified Autopilot default):
-# /home/username/projects/Syncalibur
+#   syncalibur fleet scan ~/code
+#   syncalibur fleet add ~/notes --mode=autopilot --remote=origin
 #
-# 2. Bracketed attributes (autopilot or manual per repo):
-# /home/username/projects/k8sfundamentals [mode=autopilot] [remote=origin]
-# /home/username/projects/production-api [mode=manual] [remote=upstream]
-#
-# 3. Inline key-value format:
-# /home/username/projects/devops-odyssey mode=autopilot
+# A line is a path, with the mode and the remote behind it if you want to set them. Paths may contain spaces; ~ is
+# your home folder. mode is autopilot or manual, remote is the name of a remote of that repository.
+# A repository's own .syncalibur wins over this list.
 
+# ~/code/api
+# ~/notes [mode=autopilot]
+# ~/code/shared service [mode=manual] [remote=upstream]
