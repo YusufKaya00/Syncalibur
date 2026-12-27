@@ -14,6 +14,7 @@ import (
 type fullScreen struct {
 	saved string
 	on    bool
+	rawOn bool
 }
 
 func stty(args ...string) string {
@@ -29,6 +30,7 @@ func (s *fullScreen) raw() {
 	}
 	// -isig: Ctrl+Z or Ctrl+\ would leave the shell in raw mode on the alternate screen
 	stty("-icanon", "-echo", "-isig", "min", "1", "time", "0")
+	s.rawOn = true
 }
 
 func (s *fullScreen) enter() {
@@ -38,15 +40,20 @@ func (s *fullScreen) enter() {
 }
 
 func (s *fullScreen) leave() {
-	if !s.on {
+	if !s.on && !s.rawOn {
 		return
 	}
-	s.on = false
-	fmt.Print("\033[?2004l\033[?1049l\033[?25h")
-	if s.saved != "" {
-		stty(s.saved)
-	} else {
-		stty("sane")
+	if s.on {
+		s.on = false
+		fmt.Print("\033[?2004l\033[?1049l\033[?25h")
+	}
+	if s.rawOn {
+		s.rawOn = false
+		if s.saved != "" {
+			stty(s.saved)
+		} else {
+			stty("sane")
+		}
 	}
 }
 
@@ -97,7 +104,7 @@ func endSignals() chan os.Signal {
 
 // repoCommand runs syncalibur.sh for the repository on screen, whatever the current directory or the global config say.
 func repoCommand(scriptPath, repoRoot string, args ...string) *exec.Cmd {
-	cmd := exec.Command("bash", append([]string{scriptPath}, args...)...)
+	cmd := exec.Command(findBash(), append([]string{"--", scriptPath}, args...)...)
 	cmd.Dir = repoRoot
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")

@@ -297,7 +297,7 @@ func acceptAssignment(text []byte, m []int) bool {
 }
 
 var dummyPasswordRegex = regexp.MustCompile(`(?i)^(?:[a-z_-]*(?:pass|pwd|secret|token|user|admin|example)[a-z_-]*\d{0,4}|postgres|changeme|x-oauth-basic|x-access-token|[*.x]+)$`)
-var dummyHostRegex = regexp.MustCompile(`(?i)^(?:localhost|127\.[\d.]+|0\.0\.0\.0|host(?:name)?|server|ip|domain|.*\.?example(?:\.\w+)?|.*\.(?:local|localhost|test|invalid|example)|.*(?:your|my)[-.]?(?:host|domain|server|db).*)$`)
+var dummyHostRegex = regexp.MustCompile(`(?i)^(?:localhost|127\.[\d.]+|0\.0\.0\.0|host(?:name)?|server|ip|domain|.*\.?example(?:\.\w+)?|.*\.(?:local|localhost|test|invalid|example)|(?:your|my)[-.]?(?:host|domain|server|db)(?:\.\w+)?)$`)
 
 func acceptURLPassword(text []byte, m []int) bool {
 	pass, host := string(text[m[2]:m[3]]), string(text[m[4]:m[5]])
@@ -340,6 +340,8 @@ func looksBase64(b []byte) bool {
 	return lower >= 2 && upper >= 2 && !isPlaceholder(b)
 }
 
+var anonJWTRoleRegex = regexp.MustCompile(`"role"\s*:\s*"anon"`)
+
 func acceptJWT(text []byte, m []int) bool {
 	parts := strings.Split(string(text[m[0]:m[1]]), ".")
 	header, err := base64.RawURLEncoding.DecodeString(parts[0])
@@ -348,7 +350,7 @@ func acceptJWT(text []byte, m []int) bool {
 	}
 	payload, _ := base64.RawURLEncoding.DecodeString(parts[1])
 	// jwt.io's sample token, and the Supabase key that is meant to be public
-	return !bytes.Contains(payload, []byte(`"1234567890"`)) && !regexp.MustCompile(`"role"\s*:\s*"anon"`).Match(payload)
+	return !bytes.Contains(payload, []byte(`"1234567890"`)) && !anonJWTRoleRegex.Match(payload)
 }
 
 var placeholderRegex = regexp.MustCompile(`(?i)example|xxxx|\*{3}|\.{3}|<[^>]*>|\$\{|\{\{|%\(|your[_-]|[_-]here\b|yourtoken|yourkey|yourapi|yoursecret|yourpassword|placeholder|changeme|change[_-]me|replace[_-]?(?:me|with|this)|redacted|insert[_-]`)
@@ -588,9 +590,12 @@ func isDocFile(name string) bool {
 	return false
 }
 
+var nonSecretPEMBegin = regexp.MustCompile(`^-----BEGIN (?:(?:X509 |TRUSTED |ATTRIBUTE )?CERTIFICATE|CERTIFICATE REQUEST|NEW CERTIFICATE REQUEST|(?:RSA |EC |SSH2 )?PUBLIC KEY|PKCS7|CMS|PGP (?:PUBLIC KEY BLOCK|SIGNATURE|SIGNED MESSAGE|MESSAGE))-----$`)
+
 type entropyScanner struct {
-	doc     bool
-	inBlock bool // inside a certificate, public key or signature
+	doc        bool
+	inBlock    bool // inside a certificate, public key or signature
+	blockLines int
 }
 
 func isTokenByte(c byte) bool {
@@ -602,23 +607,33 @@ func (e *entropyScanner) scanLine(line, lower []byte) string {
 	if len(line) > entropyMaxLine {
 		return ""
 	}
-	if bytes.Contains(line, []byte("-----")) {
-		if bytes.Contains(line, []byte("-----BEGIN ")) {
-			e.inBlock = !bytes.Contains(line, []byte("-----END "))
+	trimmed := bytes.TrimSpace(line)
+	if bytes.HasPrefix(trimmed, []byte("-----")) {
+		if nonSecretPEMBegin.Match(trimmed) {
+			e.inBlock = true
+			e.blockLines = 0
 			return ""
 		}
-		if bytes.Contains(line, []byte("-----END ")) {
+		if bytes.HasPrefix(trimmed, []byte("-----END ")) {
 			e.inBlock = false
+			e.blockLines = 0
 			return ""
 		}
 	}
-	if len(line) < 24 || e.inBlock {
+	if e.inBlock {
+		e.blockLines++
+		if e.blockLines > 256 {
+			e.inBlock = false
+		} else {
+			return ""
+		}
+	}
+	if len(line) < 24 {
 		return ""
 	}
 	if e.doc {
 		return e.scanDocLine(line, lower)
 	}
-	trimmed := bytes.TrimSpace(line)
 	if bytes.HasPrefix(trimmed, []byte("//")) || bytes.HasPrefix(trimmed, []byte("#")) {
 		return ""
 	}
@@ -889,6 +904,14 @@ func scanContent(name string, r io.Reader) (*secretHit, error) {
 	if enc == encodingUTF16 {
 		src = nulStripper{br}
 	}
+	var contentRule *regexp.Regexp
+	lowerName := strings.ToLower(filepath.ToSlash(name))
+	for _, rule := range sensitiveContentRules {
+		if rule.name.MatchString(lowerName) {
+			contentRule = rule.value
+			break
+		}
+	}
 	var entropy *entropyScanner
 	if enc != encodingBinary && !skipsEntropy(name) {
 		entropy = &entropyScanner{doc: isDocFile(name)}
@@ -910,12 +933,18 @@ func scanContent(name string, r io.Reader) (*secretHit, error) {
 			return nil, err
 		}
 
+		if contentRule != nil && sensitiveContentMatch(contentRule, win) {
+			return &secretHit{kind: "credential in " + path.Base(filepath.ToSlash(name))}, nil
+		}
 		lower = lowerASCII(lower, win)
 		if hit := signatureHit(win, lower, line); hit != nil {
 			return hit, nil
 		}
 		if bytes.IndexByte(win, 0) >= 0 {
 			stripped = narrowUTF16(stripped, win)
+			if contentRule != nil && sensitiveContentMatch(contentRule, stripped) {
+				return &secretHit{kind: "credential in " + path.Base(filepath.ToSlash(name))}, nil
+			}
 			strippedLower = lowerASCII(strippedLower, stripped)
 			if hit := signatureHit(stripped, strippedLower, line); hit != nil {
 				return hit, nil
@@ -954,6 +983,16 @@ func scanContent(name string, r io.Reader) (*secretHit, error) {
 	}
 }
 
+func sensitiveContentMatch(re *regexp.Regexp, data []byte) bool {
+	for _, m := range re.FindAllSubmatch(data, -1) {
+		v := m[1]
+		if !isPlaceholder(v) && !bytes.HasPrefix(v, []byte("ENC[")) && !bytes.HasPrefix(v, []byte("password_here")) && !benignPlaceholderRegex.Match(v) {
+			return true
+		}
+	}
+	return false
+}
+
 // contentVerdict is the whole secret check for one file: name, then content.
 func contentVerdict(name string, r io.Reader) (*secretHit, error) {
 	if pattern := sensitiveNamePattern(name); pattern != "" {
@@ -963,20 +1002,6 @@ func contentVerdict(name string, r io.Reader) (*secretHit, error) {
 			return &secretHit{kind: "sensitive file name (" + pattern + ")"}, nil
 		}
 		r = br
-	}
-	lowerName := strings.ToLower(filepath.ToSlash(name))
-	for _, rule := range sensitiveContentRules {
-		if rule.name.MatchString(lowerName) {
-			var head bytes.Buffer
-			if _, err := io.Copy(&head, io.LimitReader(r, scanWindow)); err != nil {
-				return nil, err
-			}
-			if sensitiveContent(name, head.Bytes()) {
-				return &secretHit{kind: "credential in " + path.Base(filepath.ToSlash(name))}, nil
-			}
-			r = io.MultiReader(&head, r)
-			break
-		}
 	}
 	return scanContent(filepath.ToSlash(name), r)
 }

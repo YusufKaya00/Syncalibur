@@ -73,10 +73,13 @@ type bracket struct {
 	outer *bracket
 }
 
+const maxLexDepth = 256
+
 type lexer struct {
 	src     []byte
 	rules   *lexRules
 	steps   int
+	depth   int
 	gaveUp  bool
 	prev    int // offset behind the last byte that was neither space nor comment
 	problem string
@@ -124,6 +127,12 @@ type conditional struct {
 // code reads from i to the end of the file, or to the bracket that closes an interpolation, and returns the offset
 // behind it. It returns -1 when something is left open or closed wrongly.
 func (l *lexer) code(i int, until byte) int {
+	l.depth++
+	defer func() { l.depth-- }()
+	if l.depth > maxLexDepth {
+		l.gaveUp = true
+		return -1
+	}
 	var stack *bracket
 	var conds []conditional
 	src := l.src

@@ -254,7 +254,15 @@ func insertChangelogSection(old, section string) string {
 
 // getLatestSemVerTag ignores pre-releases (v1.2.0-rc1) and other tags that only start with a v.
 func getLatestSemVerTag(repoRoot string) string {
-	out, err := exec.Command("git", "-C", repoRoot, "tag", "-l", "v[0-9]*", "--sort=-v:refname").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return getLatestSemVerTagContext(ctx, repoRoot)
+}
+
+func getLatestSemVerTagContext(ctx context.Context, repoRoot string) string {
+	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", repoRoot, "tag", "-l", "v[0-9]*", "--sort=-v:refname")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -402,7 +410,7 @@ func (r *releaser) findRemote() {
 	if r.remote != "" {
 		// The address as written first: url.<base>.insteadOf may turn it into a mirror or a path
 		if r.hosted = describeRemote(r.query("config", "remote."+r.remote+".url"), r.root); r.hosted.Web == "" {
-			r.hosted = describeRemote(r.query("remote", "get-url", r.remote), r.root)
+			r.hosted = describeRemote(r.query("remote", "get-url", "--", r.remote), r.root)
 		}
 	} else {
 		r.hosted = describeRemote("", r.root)
@@ -417,7 +425,7 @@ func (r *releaser) checkReady(dryRun bool) error {
 		return errors.New("HEAD is detached; check out the branch you want to release first")
 	}
 	if r.remote != "" {
-		if _, err := r.git(60*time.Second, "fetch", "--tags", r.remote); err != nil {
+		if _, err := r.git(60*time.Second, "fetch", "--tags", "--", r.remote); err != nil {
 			if !dryRun {
 				return fmt.Errorf("can't compare with '%s': %w", r.remote, err)
 			}
@@ -439,7 +447,11 @@ func (r *releaser) commitsSince(tag string) ([]CommitInfo, error) {
 	if tag != "" {
 		rangeArg = tag + "..HEAD"
 	}
-	out, err := exec.Command("git", "-C", r.root, "log", "--date=short", "--pretty=format:%H%x1f%an%x1f%ad%x1f%s%x1f%b%x1e", rangeArg).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", r.root, "log", "--date=short", "--pretty=format:%H%x1f%an%x1f%ad%x1f%s%x1f%b%x1e", rangeArg)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("can't read the history since %s: %w", tag, err)
 	}
@@ -498,9 +510,47 @@ func (r *releaser) versionEdits(next string) (edits []fileEdit, current string, 
 	return edits, current, nil
 }
 
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if fi, err := os.Stat(path); err == nil {
+		perm = fi.Mode().Perm()
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".syncalibur-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func (r *releaser) write(edits []fileEdit) error {
 	for _, e := range edits {
-		if err := os.WriteFile(filepath.Join(r.root, e.path), e.new, 0o644); err != nil {
+		if err := writeFileAtomic(filepath.Join(r.root, e.path), e.new, 0o644); err != nil {
 			return err
 		}
 	}
@@ -510,7 +560,7 @@ func (r *releaser) write(edits []fileEdit) error {
 func (r *releaser) restore(edits []fileEdit) {
 	for _, e := range edits {
 		if path := filepath.Join(r.root, e.path); e.existed {
-			_ = os.WriteFile(path, e.old, 0o644)
+			_ = writeFileAtomic(path, e.old, 0o644)
 		} else {
 			_ = os.Remove(path)
 		}
@@ -640,22 +690,58 @@ func runRelease(repoRoot string, opt releaseOptions) error {
 	return errors.Join(r.pushOthers(next), r.publishOnGitHub(next, section, opt.Draft))
 }
 
+// lsRemoteMatchesRelease returns true only when ls-remote confirms both the target branch and tag point to released.
+func lsRemoteMatchesRelease(lsRemote, remoteRef, tag, released string) bool {
+	if released == "" {
+		return false
+	}
+	tagRef := "refs/tags/" + tag
+	peeledTagRef := tagRef + "^{}"
+	var branchOK, tagMatch, peeledSeen, peeledOK bool
+	for _, line := range strings.Split(lsRemote, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		oid, ref := fields[0], fields[1]
+		switch ref {
+		case remoteRef:
+			if oid == released {
+				branchOK = true
+			}
+		case tagRef:
+			if oid == released {
+				tagMatch = true
+			}
+		case peeledTagRef:
+			peeledSeen = true
+			if oid == released {
+				peeledOK = true
+			}
+		}
+	}
+	if peeledSeen {
+		return branchOK && peeledOK
+	}
+	return branchOK && tagMatch
+}
+
 // push sends branch and tag together or not at all. After a refusal the local commit and tag are taken back, so that
 // the next try starts clean; when it is unclear what arrived, nothing is undone.
 func (r *releaser) push(tag, before, released string) error {
-	_, pushErr := r.git(3*time.Minute, "push", "--atomic", "--recurse-submodules=on-demand", r.remote, released+":"+r.remoteRef, "refs/tags/"+tag)
+	_, pushErr := r.git(3*time.Minute, "push", "--atomic", "--recurse-submodules=on-demand", "--", r.remote, released+":"+r.remoteRef, "refs/tags/"+tag)
 	if pushErr == nil {
 		return nil
 	}
-	there, err := r.git(30*time.Second, "ls-remote", r.remote, "refs/tags/"+tag, r.remoteRef)
+	there, err := r.git(30*time.Second, "ls-remote", "--", r.remote, "refs/tags/"+tag, "refs/tags/"+tag+"^{}", r.remoteRef)
 	if err != nil {
-		return fmt.Errorf("%w\nThe commit and the tag %s exist only here as far as is known. When '%s' answers again: git push --atomic %s %s %s",
+		return fmt.Errorf("%w\nThe commit and the tag %s exist only here as far as is known. When '%s' answers again: git push --atomic -- %s %s %s",
 			pushErr, tag, r.remote, r.remote, r.branch, tag)
 	}
-	if strings.Contains(there, "refs/tags/"+tag) {
+	if lsRemoteMatchesRelease(there, r.remoteRef, tag, released) {
 		return nil // it did arrive, only the answer got lost
 	}
-	if _, err := r.git(30*time.Second, "tag", "-d", tag); err != nil {
+	if _, err := r.git(30*time.Second, "tag", "-d", "--", tag); err != nil {
 		return errors.Join(pushErr, err)
 	}
 	if strings.Contains(there, released) || r.query("rev-parse", "HEAD") != released {
@@ -670,10 +756,10 @@ func (r *releaser) push(tag, before, released string) error {
 func (r *releaser) pushOthers(tag string) error {
 	var errs []error
 	for _, remote := range strings.Fields(r.query("remote")) {
-		if remote == r.remote || r.query("remote", "get-url", "--push", remote) == r.query("remote", "get-url", "--push", r.remote) {
+		if remote == r.remote || r.query("remote", "get-url", "--push", "--", remote) == r.query("remote", "get-url", "--push", "--", r.remote) {
 			continue
 		}
-		if _, err := r.git(3*time.Minute, "push", "--atomic", remote, r.branch, "refs/tags/"+tag); err != nil {
+		if _, err := r.git(3*time.Minute, "push", "--atomic", "--", remote, r.branch, "refs/tags/"+tag); err != nil {
 			errs = append(errs, fmt.Errorf("%s is released, but not on '%s': %w", tag, remote, err))
 			continue
 		}
@@ -695,8 +781,11 @@ func (r *releaser) publishOnGitHub(tag, notes string, draft bool) error {
 	if draft {
 		args = append(args, "--draft")
 	}
-	cmd := exec.Command("gh", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "gh", args...)
 	cmd.Dir, cmd.Stdin = r.root, strings.NewReader(notes)
+	cmd.WaitDelay = time.Second
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s is tagged and pushed, but the GitHub release failed: %s", tag, redactSecrets(strings.TrimSpace(string(out))))
 	}

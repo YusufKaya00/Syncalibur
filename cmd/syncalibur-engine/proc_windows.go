@@ -15,7 +15,9 @@ func setupProcessGroup(cmd *exec.Cmd) {
 
 func killProcessGroup(cmd *exec.Cmd, sig os.Signal) {
 	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(sig)
+		if err := cmd.Process.Signal(sig); err != nil {
+			_ = cmd.Process.Kill()
+		}
 	}
 }
 

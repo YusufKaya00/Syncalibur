@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -745,25 +746,37 @@ func runInteractiveTUI(scriptPath, repoRoot string) {
 	st.T.Root = repoRoot
 
 	signals := endSignals()
+	defer signal.Stop(signals)
 	var screen fullScreen
 	screen.enter()
 	defer screen.leave()
 	resized := make(chan os.Signal, 1)
 	notifyResize(resized)
+	defer signal.Stop(resized)
 	keys := readKeys()
 
+	done := make(chan struct{})
+	defer close(done)
 	refresh := make(chan struct{}, 1)
 	telemetries := make(chan telemetry)
 	go func() {
 		c := collector{root: repoRoot}
 		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
 		for force := false; ; {
-			telemetries <- c.collect(time.Now(), force)
+			t := c.collect(time.Now(), force)
+			select {
+			case telemetries <- t:
+			case <-done:
+				return
+			}
 			select {
 			case <-tick.C:
 				force = false
 			case <-refresh:
 				force = true
+			case <-done:
+				return
 			}
 		}
 	}()
@@ -839,6 +852,7 @@ func runInteractiveTUI(scriptPath, repoRoot string) {
 				case command == "doctor":
 					screen.leave()
 					runDoctor(cmd)
+					drainKeys(keys)
 					screen.raw() // stay on the normal screen until a key is pressed
 					fmt.Print("\nPress any key to return to the cockpit ")
 					drainSignals(signals)
@@ -861,6 +875,19 @@ func runInteractiveTUI(scriptPath, repoRoot string) {
 	}
 }
 
+func drainKeys(ch <-chan []byte) {
+	for {
+		select {
+		case _, open := <-ch:
+			if !open {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
 func runDoctor(cmd *exec.Cmd) {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -877,7 +904,10 @@ func drainSignals(ch chan os.Signal) {
 		select {
 		case s := <-ch:
 			if s != os.Interrupt && s != syscall.SIGQUIT {
-				ch <- s
+				select {
+				case ch <- s:
+				default:
+				}
 				return
 			}
 		default:

@@ -102,10 +102,15 @@ func (st *repoState) loadRefs(ctx context.Context) {
 	if !symbolic {
 		st.Head = ref
 	} else if ref == "refs/heads/.invalid" { // reftable keeps the real HEAD elsewhere
-		out, _ := st.git(ctx, "symbolic-ref", "HEAD")
-		ref = out
+		out, err := st.git(ctx, "symbolic-ref", "HEAD")
+		if err != nil || out == "" {
+			symbolic = false
+			st.Head, _ = st.git(ctx, "rev-parse", "--verify", "HEAD")
+		} else {
+			ref = out
+		}
 	}
-	args := []string{"for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/*/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"}
+	args := []string{"for-each-ref", "--format=%(refname) %(objectname)", "--", "refs/remotes/*/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"}
 	if symbolic {
 		st.Branch = strings.TrimPrefix(ref, "refs/heads/")
 		args = append(args, ref, "refs/remotes/*/"+st.Branch)

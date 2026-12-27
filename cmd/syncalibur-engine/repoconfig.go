@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // configValue returns the last value given to one of keys in a syncalibur.env / .syncalibur file, read the way
@@ -161,7 +163,11 @@ func gitConfigMode(repoRoot string) string {
 			continue
 		}
 		if text := strings.ToLower(string(data)); strings.Contains(text, "[syncalibur") || strings.Contains(text, "[include") {
-			out, err := exec.Command("git", "-C", repoRoot, "config", "--get", "syncalibur.mode").Output()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", repoRoot, "config", "--get", "syncalibur.mode")
+			cmd.WaitDelay = 500 * time.Millisecond
+			out, err := cmd.Output()
+			cancel()
 			if err != nil {
 				return ""
 			}

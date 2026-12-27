@@ -65,7 +65,7 @@ func (s *repoScan) run() error {
 	}
 
 	for len(files) > 0 {
-		n := min(len(files), 500)
+		n := min(len(files), 64)
 		eachParallel(n, func(k int) { s.scanFile(files[k]) })
 		files = files[n:]
 		if err := s.checkSyntax(false); err != nil {
@@ -147,15 +147,29 @@ func (s *repoScan) scanFile(i int) {
 		return
 	}
 	defer f.Close()
-	if st.Size() > scanInMemory {
+	fi, err := f.Stat()
+	if err != nil {
+		unreadable(err)
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		return
+	}
+	if fi.Size() > scanInMemory {
 		if err := s.scanStream(i, f); err != nil {
 			unreadable(err)
 		}
 		return
 	}
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, scanInMemory+1))
 	if err != nil {
 		unreadable(err)
+		return
+	}
+	if int64(len(data)) > scanInMemory {
+		if err := s.scanStream(i, io.MultiReader(bytes.NewReader(data), f)); err != nil {
+			unreadable(err)
+		}
 		return
 	}
 	s.scanData(i, data)

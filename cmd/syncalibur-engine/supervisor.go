@@ -92,6 +92,7 @@ func runDaemonSupervisor(scriptPath string, extraArgs ...string) int {
 func superviseDaemon(policy *restartPolicy, scriptPath string, extraArgs ...string) int {
 	// dieWithParent is tied to the thread that starts the daemon
 	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	self, _ := os.Executable() // before an update can replace the file
 
 	wanted := []os.Signal{os.Interrupt, syscall.SIGTERM}
@@ -181,7 +182,7 @@ func daemonCommand(scriptPath string, extraArgs []string) *exec.Cmd {
 		name = bash
 	}
 	cmd := &exec.Cmd{
-		Path: bash, Args: append([]string{name, scriptPath}, extraArgs...),
+		Path: bash, Args: append([]string{name, "--", scriptPath}, extraArgs...),
 		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Env: append(os.Environ(), fmt.Sprintf("SYNCALIBUR_SUPERVISOR_PID=%d", os.Getpid()), "SYNCALIBUR_WRAPPED=1", supervisorProtocolEnv+"=1"),
 	}

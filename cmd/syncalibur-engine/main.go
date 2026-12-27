@@ -37,6 +37,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // ANSI colour palette, chosen once at startup by colorDepth():
@@ -184,21 +185,37 @@ func main() {
 				repo = arg
 			}
 		}
-		gitDir := resolveGitDir(repo)
+		gitDir := resolveGitDirFast(repo)
+		if gitDir == "" {
+			fmt.Fprintf(os.Stderr, "%s%s Not a git repository: %s%s\n", cRed, iconCross, repo, cReset)
+			os.Exit(1)
+		}
 		shieldFile := filepath.Join(gitDir, "syncalibur.noshield")
 		switch action {
 		case "on":
-			_ = os.Remove(shieldFile)
+			if err := os.Remove(shieldFile); err != nil && !os.IsNotExist(err) {
+				fmt.Fprintf(os.Stderr, "%s%s Failed to arm shields: %v%s\n", cRed, iconCross, err, cReset)
+				os.Exit(1)
+			}
 			fmt.Printf("%s%s Syncalibur Shields ARMED%s (Shannon entropy guard & AST syntax pre-flight active)\n", cGreen, iconCheck, cReset)
 		case "off":
-			_ = os.WriteFile(shieldFile, []byte("1\n"), 0644)
+			if err := os.WriteFile(shieldFile, []byte("1\n"), 0644); err != nil {
+				fmt.Fprintf(os.Stderr, "%s%s Failed to disable shields: %v%s\n", cRed, iconCross, err, cReset)
+				os.Exit(1)
+			}
 			fmt.Printf("%s%s Syncalibur Shields DISABLED%s (Test mode: credentials & fake passwords allowed)\n", cAmber, iconAlert, cReset)
 		case "toggle":
 			if _, err := os.Stat(shieldFile); err == nil {
-				_ = os.Remove(shieldFile)
+				if err := os.Remove(shieldFile); err != nil && !os.IsNotExist(err) {
+					fmt.Fprintf(os.Stderr, "%s%s Failed to arm shields: %v%s\n", cRed, iconCross, err, cReset)
+					os.Exit(1)
+				}
 				fmt.Printf("%s%s Syncalibur Shields ARMED%s (Shannon entropy guard & AST syntax pre-flight active)\n", cGreen, iconCheck, cReset)
 			} else {
-				_ = os.WriteFile(shieldFile, []byte("1\n"), 0644)
+				if err := os.WriteFile(shieldFile, []byte("1\n"), 0644); err != nil {
+					fmt.Fprintf(os.Stderr, "%s%s Failed to disable shields: %v%s\n", cRed, iconCross, err, cReset)
+					os.Exit(1)
+				}
 				fmt.Printf("%s%s Syncalibur Shields DISABLED%s (Test mode: credentials & fake passwords allowed)\n", cAmber, iconAlert, cReset)
 			}
 		case "status":
@@ -869,15 +886,50 @@ func generateCommitMessage(repoRoot string) string {
 	return fmt.Sprintf("%s: %s %s", cType, subject, statBadge)
 }
 
+var localOllamaClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: nil,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func truncateUTF8Bytes(b []byte, maxBytes int) []byte {
+	if len(b) <= maxBytes {
+		return b
+	}
+	b = b[:maxBytes]
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
 func tryAICommitMessage(repoRoot string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	statOut, _ := exec.CommandContext(ctx, "git", "-C", repoRoot, "diff", "--cached", "--shortstat").Output()
-	diffOut, _ := exec.CommandContext(ctx, "git", "-C", repoRoot, "diff", "--cached", "-U1").Output()
-	if len(diffOut) > 1600 {
-		diffOut = diffOut[:1600]
+	statCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", repoRoot, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--shortstat")
+	statCmd.WaitDelay = 500 * time.Millisecond
+	statOut, _ := statCmd.Output()
+
+	diffCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", repoRoot, "diff", "--cached", "--no-ext-diff", "--no-textconv", "-U1")
+	diffCmd.WaitDelay = 500 * time.Millisecond
+	var diffOut []byte
+	if stdout, err := diffCmd.StdoutPipe(); err == nil {
+		if err := diffCmd.Start(); err == nil {
+			diffOut, _ = io.ReadAll(io.LimitReader(stdout, 1600))
+			_ = stdout.Close()
+			if diffCmd.Process != nil {
+				_ = diffCmd.Process.Kill()
+			}
+			_ = diffCmd.Wait()
+		} else {
+			_ = stdout.Close()
+		}
 	}
+	diffOut = truncateUTF8Bytes(diffOut, 1600)
 
 	model := strings.TrimSpace(os.Getenv("SYNCALIBUR_OLLAMA_MODEL"))
 	if model == "" {
@@ -897,7 +949,7 @@ func tryAICommitMessage(repoRoot string) string {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := localOllamaClient.Do(req)
 	if err != nil {
 		return ""
 	}
@@ -910,7 +962,7 @@ func tryAICommitMessage(repoRoot string) string {
 	var res struct {
 		Response string `json:"response"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&res); err != nil {
 		return ""
 	}
 
@@ -976,15 +1028,15 @@ func isSafePath(repoRoot, relPath string) (bool, string) {
 }
 
 func cleanProcessEnv() []string {
-	allowedPrefixes := []string{
-		"PATH=", "TMPDIR=", "TEMP=", "TMP=", "SYSTEMROOT=", "WINDIR=",
-		"USER=", "USERNAME=", "LOGNAME=", "HOME=", "USERPROFILE=",
-		"LANG=", "LC_", "TERM=", "SHELL=", "COMSPEC=", "PATHEXT=",
-		"NODE_PATH=", "PYTHONPATH=", "JAVA_HOME=", "GOROOT=", "GOPATH=",
+	allowedExact := map[string]bool{
+		"PATH": true, "TMPDIR": true, "TEMP": true, "TMP": true, "SYSTEMROOT": true, "WINDIR": true,
+		"USER": true, "USERNAME": true, "LOGNAME": true, "HOME": true, "USERPROFILE": true,
+		"LANG": true, "TERM": true, "SHELL": true, "COMSPEC": true, "PATHEXT": true,
+		"NODE_PATH": true, "PYTHONPATH": true, "JAVA_HOME": true, "GOROOT": true, "GOPATH": true,
 	}
 	sensitiveSubstrings := []string{
 		"TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "AUTH", "CREDENTIAL",
-		"PRIVATE", "API", "BEARER", "WEBHOOK", "PAT", "CERT", "SIGNATURE",
+		"PRIVATE", "API", "BEARER", "WEBHOOK", "CERT", "SIGNATURE",
 	}
 
 	var cleaned []string
@@ -995,25 +1047,24 @@ func cleanProcessEnv() []string {
 		}
 		key := strings.ToUpper(parts[0])
 
-		isSensitive := false
-		for _, s := range sensitiveSubstrings {
-			if strings.Contains(key, s) {
-				isSensitive = true
-				break
-			}
+		if allowedExact[key] {
+			cleaned = append(cleaned, env)
+			continue
 		}
-		if isSensitive {
+		if !strings.HasPrefix(key, "LC_") {
 			continue
 		}
 
-		isAllowed := false
-		for _, p := range allowedPrefixes {
-			if strings.HasPrefix(strings.ToUpper(env), p) {
-				isAllowed = true
-				break
+		isSensitive := key == "LC_PAT" || strings.HasSuffix(key, "_PAT") || strings.Contains(key, "_PAT_")
+		if !isSensitive {
+			for _, s := range sensitiveSubstrings {
+				if strings.Contains(key, s) {
+					isSensitive = true
+					break
+				}
 			}
 		}
-		if isAllowed {
+		if !isSensitive {
 			cleaned = append(cleaned, env)
 		}
 	}
@@ -1111,10 +1162,9 @@ type InfraIssue struct {
 
 func splitYAMLDocuments(data []byte) []string {
 	var docs []string
-	scanner := bufio.NewScanner(bytes.NewReader(data))
 	var buf strings.Builder
-	for scanner.Scan() {
-		line := scanner.Text()
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "---" || strings.HasPrefix(trimmed, "--- ") {
 			if buf.Len() > 0 {
@@ -2273,6 +2323,12 @@ type CommitVelocity struct {
 func getCommitVelocity(repoRoot string) CommitVelocity { return commitVelocityAt(repoRoot, time.Now()) }
 
 func commitVelocityAt(repoRoot string, now time.Time) CommitVelocity {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return commitVelocityAtContext(ctx, repoRoot, now)
+}
+
+func commitVelocityAtContext(ctx context.Context, repoRoot string, now time.Time) CommitVelocity {
 	glyphs := [8]string{" ", "▂", "▃", "▄", "▅", "▆", "▇", "█"}
 	loc := now.Location()
 
@@ -2289,10 +2345,12 @@ func commitVelocityAt(repoRoot string, now time.Time) CommitVelocity {
 
 	sinceParam := windowStart.AddDate(0, 0, -1).Format("2006-01-02")
 
-	out, err := exec.Command("git", "-C", repoRoot, "log",
+	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", repoRoot, "log",
 		"--since="+sinceParam,
 		"--format=%ct",
-		"HEAD").Output()
+		"HEAD")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 
 	if err == nil && len(out) > 0 {
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
@@ -2412,7 +2470,7 @@ func runScript(scriptPath string, args ...string) int {
 		fmt.Fprintf(os.Stderr, "syncalibur-engine: cannot run '%s': %v. Install Syncalibur with install.sh.\n", args[0], err)
 		return 1
 	}
-	cmd := exec.Command("bash", append([]string{scriptPath}, args...)...)
+	cmd := exec.Command(findBash(), append([]string{"--", scriptPath}, args...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {

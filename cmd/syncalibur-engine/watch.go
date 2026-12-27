@@ -136,15 +136,20 @@ func (t *logTail) readNew() ([]string, error) {
 		return nil, err
 	}
 	if fi.Size() < t.off || t.lost > 0 {
-		return t.findPlace(f)
+		return t.findPlace(f, fi.Size())
 	}
 	if fi.Size() == t.off {
 		return nil, nil
 	}
+	const maxLogTailRead = 2 << 20
+	if fi.Size()-t.off > maxLogTailRead {
+		t.off = fi.Size() - maxLogTailRead
+		t.partial = ""
+	}
 	if _, err := f.Seek(t.off, io.SeekStart); err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxLogTailRead))
 	if err != nil {
 		return nil, err
 	}
@@ -165,8 +170,16 @@ func (t *logTail) complete(text string) []string {
 	return lines
 }
 
-func (t *logTail) findPlace(f *os.File) ([]string, error) {
-	data, err := io.ReadAll(f)
+func (t *logTail) findPlace(f *os.File, size int64) ([]string, error) {
+	const maxLogTailRead = 2 << 20
+	startOff := int64(0)
+	if size > maxLogTailRead {
+		startOff = size - maxLogTailRead
+		if _, err := f.Seek(startOff, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxLogTailRead))
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +199,7 @@ func (t *logTail) findPlace(f *os.File) ([]string, error) {
 		after = len(text)
 	}
 	t.lost, t.partial = 0, ""
-	t.off = int64(len(data))
+	t.off = startOff + int64(len(data))
 	return t.complete(text[after:]), nil
 }
 
@@ -458,6 +471,7 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 	st.PacketFrame, st.ErrUntil = -1, time.Time{} // history does not animate
 
 	sigCh := endSignals()
+	defer signal.Stop(sigCh)
 
 	if plain || !stdoutIsTerminal() {
 		signal.Ignore(syscall.SIGPIPE) // writes to a closed pipe return EPIPE instead of killing us
@@ -481,6 +495,7 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 			lastErr = err.Error()
 		}
 		poll := time.NewTicker(250 * time.Millisecond)
+		defer poll.Stop()
 		for {
 			select {
 			case <-sigCh:
@@ -511,6 +526,7 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 
 	winchCh := make(chan os.Signal, 1)
 	notifyResize(winchCh)
+	defer signal.Stop(winchCh)
 	keyCh := readKeys()
 	var decoder keyDecoder
 
@@ -555,8 +571,11 @@ func runWatch(scriptPath, repoRoot string, plain bool) {
 	draw()
 
 	frame := time.NewTicker(50 * time.Millisecond)
+	defer frame.Stop()
 	poll := time.NewTicker(250 * time.Millisecond)
+	defer poll.Stop()
 	refresh := time.NewTicker(5 * time.Second)
+	defer refresh.Stop()
 	for {
 		dirty := false
 		select {

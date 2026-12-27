@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -20,8 +22,10 @@ import (
 // Paths are raw bytes as git stores them: always read listings with -z, never trim or unquote them.
 
 const (
-	modeSymlink   = "120000"
-	modeSubmodule = "160000"
+	modeSymlink    = "120000"
+	modeSubmodule  = "160000"
+	gitCmdTimeout  = 60 * time.Second
+	gitBlobTimeout = 5 * time.Minute
 )
 
 // scanItem is one path that a commit would add or change.
@@ -33,19 +37,22 @@ type scanItem struct {
 	unmerged bool
 }
 
-func gitCommand(root string, args ...string) *exec.Cmd {
-	full := []string{"--literal-pathspecs", "-c", "diff.relative=false", "-c", "core.quotePath=false"}
+func gitCommandContext(ctx context.Context, root string, args ...string) *exec.Cmd {
+	full := []string{"--literal-pathspecs", "-c", "diff.relative=false", "-c", "core.quotePath=false", "-c", "color.ui=false"}
 	if root != "" {
 		full = append([]string{"-C", root}, full...)
 	}
-	cmd := exec.Command("git", append(full, args...)...)
+	cmd := exec.CommandContext(ctx, "git", append(full, args...)...)
 	// Reading must not take index.lock away from the user's own git commands.
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	cmd.WaitDelay = time.Second
 	return cmd
 }
 
 func gitOutput(root string, args ...string) ([]byte, error) {
-	cmd := gitCommand(root, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer cancel()
+	cmd := gitCommandContext(ctx, root, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -222,42 +229,51 @@ func readBlobs(root string, oids []string, fn func(i int, size int64, r io.Reade
 	if len(oids) == 0 {
 		return nil
 	}
-	cmd := gitCommand(root, "cat-file", "--batch")
+	ctx, cancel := context.WithTimeout(context.Background(), gitBlobTimeout)
+	defer cancel()
+	cmd := gitCommandContext(ctx, root, "cat-file", "--batch")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return err
 	}
 	go func() {
 		w := bufio.NewWriter(stdin)
 		for _, oid := range oids {
-			_, _ = w.WriteString(oid + "\n")
+			if _, err := w.WriteString(oid + "\n"); err != nil {
+				break
+			}
 		}
 		_ = w.Flush()
 		_ = stdin.Close()
 	}()
 
+	var wrapStderr bool
 	err = func() error {
 		r := bufio.NewReaderSize(stdout, 256*1024)
 		for i, oid := range oids {
 			header, err := r.ReadString('\n')
 			if err != nil {
-				return gitError("cat-file", stderr.String(), err)
+				wrapStderr = true
+				return err
 			}
 			f := strings.Fields(header)
 			if len(f) != 3 || f[1] != "blob" {
 				return fmt.Errorf("cannot read object %s", oid)
 			}
 			size, err := strconv.ParseInt(f[2], 10, 64)
-			if err != nil {
+			if err != nil || size < 0 {
 				return fmt.Errorf("cannot read object %s", oid)
 			}
 			body := &io.LimitedReader{R: r, N: size}
@@ -271,7 +287,8 @@ func readBlobs(root string, oids []string, fn func(i int, size int64, r io.Reade
 				return fmt.Errorf("object %s ended early", oid)
 			}
 			if _, err := r.Discard(1); err != nil {
-				return gitError("cat-file", stderr.String(), err)
+				wrapStderr = true
+				return err
 			}
 		}
 		return nil
@@ -279,9 +296,15 @@ func readBlobs(root string, oids []string, fn func(i int, size int64, r io.Reade
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		if wrapStderr {
+			return gitError("cat-file", stderr.String(), err)
+		}
 		return err
 	}
-	return cmd.Wait()
+	if err := cmd.Wait(); err != nil {
+		return gitError("cat-file", stderr.String(), err)
+	}
+	return nil
 }
 
 // displayPath makes a file name safe for a terminal, a log line and JSON.

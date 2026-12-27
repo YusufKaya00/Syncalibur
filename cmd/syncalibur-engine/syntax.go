@@ -184,12 +184,34 @@ func (g *syntaxGate) tool(name string) string {
 	return p
 }
 
+func canonicalRoot(root string) string {
+	if root == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	if realRoot, err := filepath.EvalSymlinks(root); err == nil {
+		return realRoot
+	}
+	return root
+}
+
+func isWithinRoot(realRoot, target string) bool {
+	if realRoot == "" {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, target)
+	if err != nil {
+		// Different Windows volumes cannot be inside realRoot; on the same volume, fail closed.
+		return filepath.VolumeName(realRoot) == filepath.VolumeName(target)
+	}
+	return !leavesRoot(rel)
+}
+
 // safePathDirsOutside returns absolute PATH directories that resolve outside root.
 func safePathDirsOutside(root string) []string {
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		realRoot = root
-	}
+	realRoot := canonicalRoot(root)
 	var dirs []string
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if !filepath.IsAbs(dir) {
@@ -199,7 +221,7 @@ func safePathDirsOutside(root string) []string {
 		if err != nil {
 			continue
 		}
-		if rel, err := filepath.Rel(realRoot, realDir); err == nil && !leavesRoot(rel) {
+		if isWithinRoot(realRoot, realDir) {
 			continue
 		}
 		dirs = append(dirs, dir)
@@ -209,17 +231,14 @@ func safePathDirsOutside(root string) []string {
 
 // findToolOutside is exec.LookPath without directories inside root (node_modules/.bin, .venv/bin put on PATH by direnv).
 func findToolOutside(name, root string) string {
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		realRoot = root
-	}
+	realRoot := canonicalRoot(root)
 	for _, dir := range safePathDirsOutside(root) {
 		p, err := exec.LookPath(filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}
 		if realP, err := filepath.EvalSymlinks(p); err == nil {
-			if rel, err := filepath.Rel(realRoot, realP); err == nil && !leavesRoot(rel) {
+			if isWithinRoot(realRoot, realP) {
 				continue
 			}
 		}
@@ -252,7 +271,7 @@ func (g *syntaxGate) check(jobs []syntaxJob) []syntaxVerdict {
 	byLang := make(map[syntaxLanguage][]int)
 	var single []int
 	for i, job := range jobs {
-		if len(bytes.TrimSpace(job.data)) == 0 || bytes.IndexByte(job.data, 0) >= 0 {
+		if int64(len(job.data)) > syntaxMaxSize || len(bytes.TrimSpace(job.data)) == 0 || bytes.IndexByte(job.data, 0) >= 0 {
 			continue
 		}
 		switch lang := languageOf(job.path); lang {
@@ -529,16 +548,23 @@ func (g *syntaxGate) runInterpreter(bin string, in interpreter, jobs []syntaxJob
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return -1
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		return -1
 	}
 	go func() {
 		w := bufio.NewWriterSize(stdin, 256*1024)
 		for _, i := range idx {
-			_, _ = w.WriteString(strconv.Itoa(len(jobs[i].data)) + "\n")
-			_, _ = w.Write(jobs[i].data)
+			if _, err := w.WriteString(strconv.Itoa(len(jobs[i].data)) + "\n"); err != nil {
+				break
+			}
+			if _, err := w.Write(jobs[i].data); err != nil {
+				break
+			}
 		}
 		_ = w.Flush()
 		_ = stdin.Close()
@@ -583,6 +609,9 @@ var shellShebangRegex = regexp.MustCompile(`^#!.*[/ ](?:ba|da|a|k)?sh(?:\s|$)`)
 var shellErrorRegex = regexp.MustCompile(`line (\d+): (.*)`)
 
 func (g *syntaxGate) checkShell(data []byte) syntaxVerdict {
+	if bytes.Contains(data, []byte("\r\n")) {
+		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	}
 	firstLine, _, _ := bytes.Cut(data, []byte("\n"))
 	if bytes.HasPrefix(data, []byte("#!")) && !shellShebangRegex.Match(firstLine) {
 		return syntaxVerdict{} // zsh, fish, ...

@@ -32,8 +32,39 @@ func (w workTree) String() string {
 	return strings.Join(parts, ", ")
 }
 
+// parsePorcelainZ counts `git status --porcelain -z` entries safely even when filenames contain newlines.
+func parsePorcelainZ(out string) workTree {
+	var w workTree
+	entries := strings.Split(out, "\x00")
+	for i := 0; i < len(entries); i++ {
+		l := entries[i]
+		if len(l) < 3 {
+			continue
+		}
+		x, y := l[0], l[1]
+		switch {
+		case x == '?':
+			w.Untracked++
+		case x == 'U' || y == 'U' || x == 'A' && y == 'A' || x == 'D' && y == 'D':
+			w.Conflicted++
+		case x != ' ' && x != '!':
+			w.Staged++ // counted once, even if it was edited again after staging
+		case y != ' ' && y != '!':
+			w.Unstaged++
+		}
+		// Rename/copy entries carry an extra NUL-terminated source path immediately following.
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++
+		}
+	}
+	return w
+}
+
 // parsePorcelain counts `git status --porcelain` entries. The first column may be a blank, so lines must not be trimmed.
 func parsePorcelain(out string) workTree {
+	if strings.IndexByte(out, 0) >= 0 {
+		return parsePorcelainZ(out)
+	}
 	var w workTree
 	for _, l := range strings.Split(out, "\n") {
 		if len(l) < 3 {
@@ -55,8 +86,8 @@ func parsePorcelain(out string) workTree {
 }
 
 func readWorkTree(ctx context.Context, st repoState) (workTree, error) {
-	out, err := st.git(ctx, "status", "--porcelain")
-	return parsePorcelain(out), err
+	out, err := st.git(ctx, "status", "--porcelain", "-z")
+	return parsePorcelainZ(out), err
 }
 
 // telemetry is everything the cockpit shows about the repository.
@@ -111,21 +142,25 @@ func (c *collector) collect(now time.Time, force bool) telemetry {
 	}
 	c.cur.repoState = st
 
-	if key := fingerprint(filepath.Join(common, "packed-refs"), filepath.Join(common, "refs", "tags"), filepath.Join(common, "reftable")); key != c.tagsKey {
+	if key := fingerprint(filepath.Join(common, "packed-refs"), filepath.Join(common, "refs", "tags"), filepath.Join(common, "reftable")); force || key != c.tagsKey {
 		c.gitRuns++
-		c.tagsKey, c.cur.Tag = key, getLatestSemVerTag(c.root)
+		c.tagsKey, c.cur.Tag = key, getLatestSemVerTagContext(ctx, c.root)
 	}
 
-	if key := st.Head + now.Format(" 2006-01-02"); key != c.headKey {
-		c.headKey = key
+	if key := st.Head + now.Format(" 2006-01-02"); force || key != c.headKey {
 		c.cur.Subject, c.cur.TotalCommits, c.cur.Velocity = "", 0, CommitVelocity{}
 		if st.Head != "" {
 			c.gitRuns += 3
-			c.cur.Subject, _ = st.git(ctx, "log", "-1", "--format=%h %s", st.Head)
-			c.cur.Subject = cleanText(c.cur.Subject)
-			n, _ := st.git(ctx, "rev-list", "--count", st.Head)
-			c.cur.TotalCommits, _ = strconv.Atoi(n)
-			c.cur.Velocity = commitVelocityAt(c.root, now)
+			subj, err1 := st.git(ctx, "log", "-1", "--format=%h %s", st.Head)
+			c.cur.Subject = cleanText(subj)
+			n, err2 := st.git(ctx, "rev-list", "--count", st.Head)
+			c.cur.TotalCommits, _ = strconv.Atoi(strings.TrimSpace(n))
+			c.cur.Velocity = commitVelocityAtContext(ctx, c.root, now)
+			if err1 == nil && err2 == nil && ctx.Err() == nil {
+				c.headKey = key
+			}
+		} else {
+			c.headKey = key
 		}
 	}
 

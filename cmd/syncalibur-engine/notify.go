@@ -196,8 +196,18 @@ func (n notification) genericPayload() map[string]any {
 	}
 }
 
+var webhookHTTPClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // postJSON never puts the address into an error: webhook and bot URLs contain the credential.
 func postJSON(service, address string, payload any) error {
+	u, err := url.Parse(address)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s: invalid webhook URL", service)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	body, err := json.Marshal(payload)
@@ -216,32 +226,64 @@ func postJSON(service, address string, payload any) error {
 		return withoutURL(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := webhookHTTPClient.Do(req)
 	if err != nil {
 		return withoutURL(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		answer, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("%s answered HTTP %d: %s", service, resp.StatusCode, redactSecrets(strings.TrimSpace(string(answer))))
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }
 
 func (n notification) sendTelegram(botToken, chatID string) error {
-	return postJSON("telegram", telegramAPI+"/bot"+strings.TrimPrefix(botToken, "bot")+"/sendMessage", n.telegramPayload(chatID))
+	cleanToken := strings.TrimPrefix(strings.TrimSpace(botToken), "bot")
+	if cleanToken == "" || strings.ContainsAny(cleanToken, "/?# \t\r\n") {
+		return errors.New("telegram: invalid bot token")
+	}
+	return postJSON("telegram", telegramAPI+"/bot"+cleanToken+"/sendMessage", n.telegramPayload(chatID))
 }
 
 func sendTelegramMessage(botToken, chatID, eventType, repoName, branchName, title, message, details string) error {
 	return newNotification(eventType, repoName, branchName, title, message, details).sendTelegram(botToken, chatID)
 }
 
+func webhookProvider(u *url.URL) string {
+	if u == nil {
+		return "generic"
+	}
+	host := strings.ToLower(u.Hostname())
+	p := strings.ToLower(u.Path)
+	switch {
+	case (host == "discord.com" || host == "discordapp.com") && strings.HasPrefix(p, "/api/webhooks/"):
+		return "discord"
+	case host == "hooks.slack.com" && strings.HasPrefix(p, "/services/"):
+		return "slack"
+	case host == "api.telegram.org" && strings.HasPrefix(p, "/bot"):
+		return "telegram"
+	case host == "127.0.0.1" || host == "localhost" || host == "::1":
+		switch {
+		case strings.HasPrefix(p, "/discord.com/api/webhooks/"), strings.HasPrefix(p, "/discordapp.com/api/webhooks/"):
+			return "discord"
+		case strings.HasPrefix(p, "/hooks.slack.com/services/"):
+			return "slack"
+		case strings.HasPrefix(p, "/api.telegram.org/bot"):
+			return "telegram"
+		}
+	}
+	return "generic"
+}
+
 // sendWebhook reports a failure of either channel; one broken channel doesn't keep the other from being tried.
 func sendWebhook(webhookURL, eventType, repoName, branchName, title, message, details string) error {
 	n := newNotification(eventType, repoName, branchName, title, message, details)
 	webhookURL = strings.TrimSpace(webhookURL)
-	lower := strings.ToLower(webhookURL)
-	isTelegram := strings.Contains(lower, "api.telegram.org/bot")
+	parsedURL, _ := url.Parse(webhookURL)
+	provider := webhookProvider(parsedURL)
+	isTelegram := provider == "telegram"
 
 	var telegramErr error
 	token := strings.TrimSpace(os.Getenv("SYNCALIBUR_TELEGRAM_BOT_TOKEN"))
@@ -254,14 +296,14 @@ func sendWebhook(webhookURL, eventType, repoName, branchName, title, message, de
 	}
 
 	var payload map[string]any
-	switch {
-	case strings.Contains(lower, "discord.com/api/webhooks/"), strings.Contains(lower, "discordapp.com/api/webhooks/"):
+	switch provider {
+	case "discord":
 		payload = n.discordPayload()
-	case strings.Contains(lower, "hooks.slack.com/services/"):
+	case "slack":
 		payload = n.slackPayload()
-	case isTelegram:
-		if u, err := url.Parse(webhookURL); err == nil && u.Query().Get("chat_id") != "" {
-			chat = u.Query().Get("chat_id")
+	case "telegram":
+		if parsedURL != nil && parsedURL.Query().Get("chat_id") != "" {
+			chat = parsedURL.Query().Get("chat_id")
 		}
 		payload = n.telegramPayload(chat)
 	default:

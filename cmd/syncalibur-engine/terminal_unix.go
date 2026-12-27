@@ -21,11 +21,11 @@ type winsize struct {
 
 func getTerminalSize() (int, int) {
 	ws := &winsize{}
-	retCode, _, _ := syscall.Syscall(syscall.SYS_IOCTL,
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL,
 		uintptr(syscall.Stdin),
 		uintptr(syscall.TIOCGWINSZ),
 		uintptr(unsafe.Pointer(ws)))
-	if int(retCode) >= 0 && ws.Row > 0 && ws.Col > 0 {
+	if errno == 0 && ws.Row > 0 && ws.Col > 0 {
 		return int(ws.Row), int(ws.Col)
 	}
 
