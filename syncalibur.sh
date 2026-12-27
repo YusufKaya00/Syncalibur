@@ -2801,7 +2801,7 @@ git_operation() {
 
 # 0 = a git process works in this repository, or we can't tell
 git_is_running_here() {
-  local dir exe
+  local dir exe line sub
   if [[ -e /proc/self/cwd ]]; then
     for dir in /proc/[0-9]*; do
       exe="$(readlink "${dir}/exe" 2>/dev/null)" || continue
@@ -2810,7 +2810,18 @@ git_is_running_here() {
     done
     return 1
   fi
-  ps -A -o args= 2>/dev/null | grep -qE '^([^ ]*/)?git .*(rebase|merge|reset|checkout|commit)'
+  while IFS= read -r line; do
+    case "${line}" in
+      git\ * | */git\ * | git-* | */git-*) ;;
+      *) continue ;;
+    esac
+    # shellcheck disable=SC2086
+    sub="$(set -f; git_subcommand ${line})"
+    case "${sub}" in
+      rebase | merge | reset | checkout | commit) return 0 ;;
+    esac
+  done < <(ps -A -o args= 2>/dev/null)
+  return 1
 }
 
 # A daemon killed in the middle of its own merge or rebase leaves the repository on a detached HEAD. Undo exactly that
