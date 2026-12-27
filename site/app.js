@@ -1,12 +1,21 @@
-// Install tabs + copy
+// Install tabs: arrow keys move between them, Tab goes on to the command
 document.querySelectorAll("[data-tabs]").forEach((box) => {
-  const tabs = box.querySelectorAll("[data-tab]");
-  tabs.forEach((tab) =>
-    tab.addEventListener("click", () => {
-      tabs.forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
-      box.querySelectorAll("[data-panel]").forEach((p) => (p.hidden = p.dataset.panel !== tab.dataset.tab));
-    })
-  );
+  const tabs = [...box.querySelectorAll("[data-tab]")];
+  const select = (tab) => {
+    tabs.forEach((t) => { t.setAttribute("aria-selected", String(t === tab)); t.tabIndex = t === tab ? 0 : -1; });
+    box.querySelectorAll("[data-panel]").forEach((p) => (p.hidden = p.dataset.panel !== tab.dataset.tab));
+  };
+  tabs.forEach((tab, i) => {
+    tab.addEventListener("click", () => select(tab));
+    tab.addEventListener("keydown", (e) => {
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1 + tabs.length, Home: 0, End: tabs.length - 1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      const next = tabs[to % tabs.length];
+      select(next);
+      next.focus();
+    });
+  });
 });
 document.querySelectorAll(".copy").forEach((btn) =>
   btn.addEventListener("click", async () => {
@@ -21,7 +30,7 @@ document.querySelectorAll(".copy").forEach((btn) =>
   })
 );
 
-// Plate I: scripted two-machine sync, log lines mirror syncalibur.sh messages
+// Plate I: scripted sync between two machines. The log lines are the ones syncalibur.sh writes; 'demo' lines are ours
 const stage = document.querySelector(".stage");
 const logEl = document.querySelector(".log");
 const packet = document.querySelector(".packet");
@@ -32,13 +41,14 @@ const node = (n) => stage.querySelector(`[data-node="${n}"]`);
 
 let runId = 0;
 let paused = false;
+let instant = false; // no waiting: for visitors who asked for less motion
 let clock = 0; // fake wall clock, seconds since 14:02:00
 
 const sleep = (ms, id) =>
   new Promise((resolve, reject) => {
     const tick = (left) => {
       if (id !== runId) return reject(new Error("cancelled"));
-      if (left <= 0) return resolve();
+      if (instant || left <= 0) return resolve();
       setTimeout(() => tick(paused ? left : left - 50), 50);
     };
     tick(ms);
@@ -70,14 +80,15 @@ function removeCommit(n, hash) {
 function flag(n, cls, on) { node(n).classList.toggle(cls, on); }
 
 async function send(from, to, id) {
+  if (instant) return;
   const center = (n) => { const r = node(n).getBoundingClientRect(), s = stage.getBoundingClientRect(); return r.left - s.left + r.width / 2; };
   packet.style.transition = "none";
   packet.style.transform = `translateX(${center(from)}px)`;
   packet.getBoundingClientRect();
   packet.style.transition = "";
-  packet.style.opacity = "1";
+  packet.style.opacity = reduced ? "0" : "1";
   packet.style.transform = `translateX(${center(to)}px)`;
-  await sleep(reduced ? 50 : 650, id);
+  await sleep(650, id);
   packet.style.opacity = "0";
 }
 
@@ -86,7 +97,7 @@ function reset() {
   logEl.textContent = "";
   ["laptop", "origin", "vps"].forEach((n) => {
     const list = node(n).querySelector("[data-commits]");
-    list.innerHTML = `<li class="old"><b>9e01b7c</b><span>chore: bump deps (+3/-3)</span></li>`;
+    list.innerHTML = `<li class="old"><b>9e01b7c</b><span>chore: initial import</span></li>`;
     setHead(n, "9e01b7c");
     flag(n, "active", false);
     flag(n, "alert", false);
@@ -94,128 +105,116 @@ function reset() {
   });
 }
 
+const HUB = "GitHub: you/api";
+const settle = "✦ Changes detected; waiting for writes to settle...";
+const cooldown = "⏳ Batching rapid edits before the push (5s cooldown)...";
+
+// One machine commits five seconds after the last edit and pushes after five more
+async function commit(who, hash, msg, id) {
+  log(who, settle);
+  await sleep(1200, id); clock += 5;
+  addCommit(who, hash, msg);
+  log(who, `✓ Committed 1 file(s): ${msg}`, "ok");
+  log(who, cooldown);
+  await sleep(900, id); clock += 5;
+}
+async function push(who, commits, id) {
+  flag(who, "active", true);
+  log(who, `↗ Pushing 'main' -> ${HUB}...`, "gold");
+  await send(who, "origin", id); clock += 1;
+  for (const [hash, msg] of commits) addCommit("origin", hash, msg);
+  log(who, `✓ Push succeeded (${HUB}).`, "ok");
+  flag(who, "active", false);
+}
+async function fastForward(who, commits, id) {
+  flag(who, "active", true);
+  log(who, `↙ Bidirectional Sync: Remote 'origin/main' has ${commits.length} new commit(s). Fast-forwarding...`, "in");
+  await send("origin", who, id);
+  for (const [hash, msg] of commits) addCommit(who, hash, msg);
+  log(who, `✓ Fast-forward pull succeeded (HEAD @ ${commits[commits.length - 1][0]}).`, "ok");
+  flag(who, "active", false);
+}
+
+const limiter = ["a1f3c09", "feat(limit): add limit.go (+24/-0)"];
 const scenarios = {
   async oneway(id) {
+    const readme = ["4c7b2e1", "docs(README): update README.md (+3/-1)"];
     flag("vps", "off", true);
-    log("vps", "○ Bidirectional sync off (SYNCALIBUR_BIDIRECTIONAL=false) · pull loop disabled");
+    log("demo", "laptop pushes only. Nobody edits on the vps, and laptop never fetches.");
     await sleep(800, id);
-    log("laptop", "✎ 2 file(s) changed · settling 5s after last keystroke");
-    await sleep(1200, id); clock += 6;
-    log("laptop", "✓ Secret Shield clean · Syntax Gate balanced", "ok");
-    addCommit("laptop", "a1f3c09", "feat(api): add rate limiter (+24/-3)");
-    log("laptop", "● commit a1f3c09 feat(api): add rate limiter (+24/-3)", "gold");
-    flag("laptop", "active", true);
-    await send("laptop", "origin", id);
-    addCommit("origin", "a1f3c09", "feat(api): add rate limiter (+24/-3)");
-    log("laptop", "↗ pushed to origin/main", "ok");
-    flag("laptop", "active", false);
-
+    await commit("laptop", ...limiter, id);
+    await push("laptop", [limiter], id);
     await sleep(1400, id); clock += 92;
-    log("laptop", "✎ 1 file(s) changed · settling 5s after last keystroke");
-    await sleep(1000, id); clock += 6;
-    addCommit("laptop", "4c7b2e1", "test(api): cover limiter burst (+31/-0)");
-    log("laptop", "● commit 4c7b2e1 test(api): cover limiter burst (+31/-0)", "gold");
-    flag("laptop", "active", true);
-    await send("laptop", "origin", id);
-    addCommit("origin", "4c7b2e1", "test(api): cover limiter burst (+31/-0)");
-    log("laptop", "↗ pushed to origin/main", "ok");
-    flag("laptop", "active", false);
-    log("all", "→ origin mirrors laptop · vps untouched, no background pull", "in");
+    await commit("laptop", ...readme, id);
+    await push("laptop", [readme], id);
+    log("demo", "origin has everything laptop has, about ten seconds after each edit.", "in");
   },
 
   async clean(id) {
-    log("laptop", "✎ 3 file(s) changed · settling 5s after last keystroke");
-    await sleep(1400, id); clock += 6;
-    log("laptop", "✓ Secret Shield clean · Syntax Gate balanced", "ok");
-    addCommit("laptop", "a1f3c09", "feat(api): add rate limiter (+24/-3)");
-    log("laptop", "● commit a1f3c09 feat(api): add rate limiter (+24/-3)", "gold");
-    flag("laptop", "active", true);
-    await send("laptop", "origin", id);
-    addCommit("origin", "a1f3c09", "feat(api): add rate limiter (+24/-3)");
-    log("laptop", "↗ pushed to origin/main", "ok");
-    flag("laptop", "active", false);
-
-    await sleep(900, id); clock += 39;
-    flag("vps", "active", true);
-    log("vps", "⇣ fetch origin main (pull interval 45s)");
-    await send("origin", "vps", id);
-    log("vps", "↙ Bidirectional Sync: Remote 'origin/main' has 1 new commit(s). Fast-forwarding...", "in");
-    addCommit("vps", "a1f3c09", "feat(api): add rate limiter (+24/-3)");
-    log("vps", "✓ Fast-forward pull succeeded (HEAD @ a1f3c09).", "ok");
-    flag("vps", "active", false);
+    const book = ["b7e2d41", "docs(runbook): add runbook.md (+8/-0)"];
+    const fixMsg = "feat(limit): update Limit() (+6/-2)";
+    log("demo", "laptop and vps both push and pull.");
+    await commit("laptop", ...limiter, id);
+    await push("laptop", [limiter], id);
+    await sleep(900, id); clock += 27;
+    await fastForward("vps", [limiter], id);
 
     await sleep(1200, id); clock += 20;
-    log("vps", "● commit b7e2d41 docs(ops): update runbook (+8/-1)", "gold");
-    addCommit("vps", "b7e2d41", "docs(ops): update runbook (+8/-1)");
-    log("laptop", "● commit c4d9a12 fix(api): handle 429 retry-after (+6/-2)", "gold");
-    addCommit("laptop", "c4d9a12", "fix(api): handle 429 retry-after (+6/-2)");
-    await sleep(600, id); clock += 1;
-    flag("vps", "active", true);
-    await send("vps", "origin", id);
-    addCommit("origin", "b7e2d41", "docs(ops): update runbook (+8/-1)");
-    log("vps", "↗ pushed to origin/main", "ok");
-    flag("vps", "active", false);
+    log("vps", settle);
+    log("laptop", settle);
+    await sleep(1200, id); clock += 5;
+    addCommit("vps", ...book);
+    log("vps", `✓ Committed 1 file(s): ${book[1]}`, "ok");
+    addCommit("laptop", "c4d9a12", fixMsg);
+    log("laptop", `✓ Committed 1 file(s): ${fixMsg}`, "ok");
+    await sleep(900, id); clock += 5;
+    await push("vps", [book], id);
 
-    await sleep(800, id); clock += 4;
-    flag("laptop", "active", true);
-    log("laptop", "✕ push rejected: remote has new commits", "bad");
-    await send("origin", "laptop", id);
-    log("laptop", "⇄ Bidirectional Sync: Divergent history (1 local, 1 remote). In-memory conflict check passed. Rebasing cleanly...", "in");
     await sleep(900, id); clock += 1;
+    flag("laptop", "active", true);
+    log("laptop", "⇄ Bidirectional Sync: Divergent history (1 local, 1 remote).", "in");
+    await send("origin", "laptop", id);
+    await sleep(700, id); clock += 1;
     removeCommit("laptop", "c4d9a12");
-    addCommit("laptop", "b7e2d41", "docs(ops): update runbook (+8/-1)");
-    addCommit("laptop", "e58a0f3", "fix(api): handle 429 retry-after (+6/-2)");
+    addCommit("laptop", ...book);
+    addCommit("laptop", "e58a0f3", fixMsg);
     log("laptop", "✓ Rebase succeeded! Replayed 1 local commit(s) onto 'origin/main'.", "ok");
-    await send("laptop", "origin", id);
-    addCommit("origin", "e58a0f3", "fix(api): handle 429 retry-after (+6/-2)");
-    log("laptop", "↗ pushed to origin/main · no force-push", "ok");
-    flag("laptop", "active", false);
-
-    await sleep(1000, id); clock += 44;
-    flag("vps", "active", true);
-    await send("origin", "vps", id);
-    addCommit("vps", "e58a0f3", "fix(api): handle 429 retry-after (+6/-2)");
-    log("vps", "✓ Fast-forward pull succeeded (HEAD @ e58a0f3).", "ok");
-    flag("vps", "active", false);
-    log("all", "⇄ laptop, origin and vps agree on e58a0f3", "in");
+    await push("laptop", [["e58a0f3", fixMsg]], id);
+    await sleep(1000, id); clock += 41;
+    await fastForward("vps", [["e58a0f3", fixMsg]], id);
+    log("demo", "laptop, origin and vps are all at e58a0f3.", "in");
   },
 
   async clash(id) {
-    log("laptop", "● commit d20c6b8 feat(config): raise pool size to 50 (+1/-1)", "gold");
-    addCommit("laptop", "d20c6b8", "feat(config): raise pool size to 50 (+1/-1)");
-    log("vps", "● commit f71e9a4 fix(config): cap pool size at 20 (+1/-1)", "gold");
-    addCommit("vps", "f71e9a4", "fix(config): cap pool size at 20 (+1/-1)");
-    await sleep(900, id); clock += 2;
-    flag("vps", "active", true);
-    await send("vps", "origin", id);
-    addCommit("origin", "f71e9a4", "fix(config): cap pool size at 20 (+1/-1)");
-    log("vps", "↗ pushed to origin/main", "ok");
-    flag("vps", "active", false);
-
+    const pool = "build(pool): update pool.yaml (+1/-1)";
+    const merge = ["3b8c1d7", "Merge remote-tracking branch 'refs/remotes/origin/main'"];
+    log("demo", "both machines change the same line of config/pool.yaml.");
+    log("vps", settle);
+    log("laptop", settle);
+    await sleep(1200, id); clock += 5;
+    addCommit("vps", "f71e9a4", pool);
+    log("vps", `✓ Committed 1 file(s): ${pool}`, "ok");
+    addCommit("laptop", "d20c6b8", pool);
+    log("laptop", `✓ Committed 1 file(s): ${pool}`, "ok");
     await sleep(900, id); clock += 5;
-    flag("laptop", "active", true);
+    await push("vps", [["f71e9a4", pool]], id);
+
+    await sleep(900, id); clock += 1;
     await send("origin", "laptop", id);
-    log("laptop", "⇄ Divergent history (1 local, 1 remote). Running git merge-tree --write-tree HEAD origin/main", "in");
-    await sleep(1100, id); clock += 1;
-    flag("laptop", "active", false);
     flag("laptop", "alert", true);
-    log("laptop", "⛨ [CLASH SHIELD] Merge conflict detected in-memory with 'origin/main'; aborting rebase before disk or working tree touch.", "bad");
-    log("laptop", "  conflicting: config/pool.yaml · working tree untouched · HEAD stays d20c6b8");
-    log("laptop", "✉ alert sent: Telegram · webhook", "gold");
-    await sleep(1600, id); clock += 74;
+    log("laptop", "⛨ Merge conflict with 'origin/main' in: config/pool.yaml. Nothing was changed; local edits are still committed here, but not pushed.", "bad");
+    await sleep(2200, id); clock += 74;
     log("you", "$ syncalibur resolve --theirs");
     await sleep(700, id); clock += 1;
     flag("laptop", "alert", false);
-    addCommit("laptop", "3b8c1d7", "chore(sync): resolve conflicts using remote (theirs)");
-    log("laptop", "✓ Conflicts resolved with --theirs and committed.", "ok");
-    await send("laptop", "origin", id);
-    addCommit("origin", "3b8c1d7", "chore(sync): resolve conflicts using remote (theirs)");
-    log("laptop", "↗ pushed to origin/main · no force-push", "ok");
-    await sleep(900, id); clock += 45;
-    await send("origin", "vps", id);
-    addCommit("vps", "3b8c1d7", "chore(sync): resolve conflicts using remote (theirs)");
-    log("vps", "✓ Fast-forward pull succeeded (HEAD @ 3b8c1d7).", "ok");
-    log("all", "⇄ laptop, origin and vps agree on 3b8c1d7", "in");
+    log("laptop", "Combining 'main' with 'origin/main', the remote's version wins where they clash...");
+    addCommit("laptop", "f71e9a4", pool);
+    addCommit("laptop", ...merge);
+    log("laptop", "✓ Combined in commit 3b8c1d7.", "ok");
+    await push("laptop", [["d20c6b8", pool], merge], id);
+    await sleep(900, id); clock += 41;
+    await fastForward("vps", [["d20c6b8", pool], merge], id);
+    log("demo", "all three are at 3b8c1d7. Both versions of the line stay in the history.", "in");
   },
 };
 
@@ -224,21 +223,33 @@ async function play(name) {
   paused = false;
   pauseBtn.textContent = "Pause";
   pauseBtn.setAttribute("aria-pressed", "false");
-  runBtns.forEach((b) => b.setAttribute("aria-current", String(b.dataset.run === name)));
+  runBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.run === name)));
   reset();
-  try { await scenarios[name](id); } catch { /* cancelled by a newer run */ }
+  try { await scenarios[name](id); return true; } catch { return false; /* cancelled by a newer run */ }
 }
 
-runBtns.forEach((b) => b.addEventListener("click", () => { autoplay.disconnect(); play(b.dataset.run); }));
+runBtns.forEach((b) => b.addEventListener("click", () => {
+  autoplay.disconnect();
+  instant = false;
+  // Read out only what somebody asked for, not what plays by itself
+  logEl.setAttribute("aria-live", "polite");
+  play(b.dataset.run);
+}));
 pauseBtn.addEventListener("click", () => {
   paused = !paused;
   pauseBtn.textContent = paused ? "Resume" : "Pause";
   pauseBtn.setAttribute("aria-pressed", String(paused));
 });
 
-// Play once when the plate scrolls into view
+// Play one-way, then two-way, once, when the plate scrolls into view
 reset();
-const autoplay = new IntersectionObserver((entries) => {
-  if (entries.some((e) => e.isIntersecting)) { autoplay.disconnect(); play("clean"); }
+const autoplay = new IntersectionObserver(async (entries) => {
+  if (!entries.some((e) => e.isIntersecting)) return;
+  autoplay.disconnect();
+  instant = reduced;
+  if (!await play("oneway") || reduced) return;
+  const id = runId;
+  try { await sleep(3500, id); } catch { return; }
+  play("clean");
 }, { threshold: 0.35 });
 autoplay.observe(stage);

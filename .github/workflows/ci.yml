@@ -1,23 +1,33 @@
 name: Syncalibur CI
 
 on:
-  pull_request:
-    branches: [ "main", "master" ]
   push:
-    branches: [ "main", "master" ]
+    branches: ["**"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to the same branch or pull request replaces the run; on main every commit is tested
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash # with -e and pipefail
+
 jobs:
   verify:
     name: Verify Go Engine & Shell Scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -25,37 +35,163 @@ jobs:
           go-version: "1.23.x"
           cache: false
 
-      - name: Verify Bash Syntax (syncalibur.sh & install.sh)
+      - name: Bash Syntax
         run: |
-          bash -n syncalibur.sh
-          bash -n install.sh
+          for script in syncalibur.sh install.sh tests/*.sh; do bash -n "${script}"; done
 
-      - name: ShellCheck Static Analysis
+      - name: ShellCheck
         run: |
-          shellcheck -S error syncalibur.sh install.sh
+          shellcheck -S warning install.sh tests/*.sh
+          shellcheck -S error syncalibur.sh
 
-      - name: Go Vet & Unit Tests
+      - name: Go Vet for Linux, macOS and Windows
         run: |
-          go vet ./cmd/syncalibur-engine/...
-          go test -v -count=1 ./cmd/syncalibur-engine/...
+          for os in linux darwin windows; do GOOS="${os}" go vet ./...; done
+
+      - name: Unit Tests
+        run: go test -count=1 ./...
+
+      - name: Unit Tests with the Race Detector
+        run: go test -race -count=1 ./...
 
       - name: Build Native Engine
         run: |
           mkdir -p bin
           go build -trimpath -ldflags="-s -w" -o bin/syncalibur-engine ./cmd/syncalibur-engine
 
-      - name: Smoke Test Engine Subcommands & Security Hygiene
+      - name: Smoke Test Engine
         run: |
           ./bin/syncalibur-engine version
-          ./bin/syncalibur-engine render-logo assets/syncalibur-logo.png /tmp/logo.ansi > /dev/null
+          ./bin/syncalibur-engine render-logo assets/syncalibur-logo.png "${RUNNER_TEMP}/logo.ansi" > /dev/null
           ./bin/syncalibur-engine sparkline . > /dev/null
-          ./bin/syncalibur-engine preflight .
-          if git ls-files --error-unmatch syncalibur.env >/dev/null 2>&1; then
-            echo "ERROR: Personal syncalibur.env must never be tracked in Git!"
-            exit 1
-          fi
-          if git ls-files --error-unmatch repos.list >/dev/null 2>&1; then
-            echo "ERROR: Personal repos.list must never be tracked in Git!"
-            exit 1
-          fi
-          echo "All CI verification checks passed!"
+
+      - name: Smoke Test Shield
+        run: |
+          repo="$(mktemp -d)"
+          git init -q "${repo}"
+          expect() {
+            local want="$1" rc=0
+            ./bin/syncalibur-engine preflight "${repo}" || rc=$?
+            if (( rc != want )); then echo "::error::preflight returned ${rc} instead of ${want}: $2"; exit 1; fi
+          }
+          echo 'print("hello")' > "${repo}/clean.py"
+          expect 0 "a clean repository"
+          printf 'package p\n\nfunc half() {\n' > "${repo}/half.go"
+          expect 2 "a file with a syntax error"
+          # In two halves, so that no scanner takes this file for a leak
+          printf 'token = "%s%s"\n' 'ghp_' 'aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xY1zA2' > "${repo}/leak.py"
+          expect 3 "a file with an access token"
+
+      - name: Repository Hygiene
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          tracked="$(git ls-files -- syncalibur.env repos.list)"
+          [[ -z "${tracked}" ]] || fail "personal configuration must never be tracked: ${tracked}"
+          ignored="$(git ls-files --cached --ignored --exclude-standard)"
+          [[ -z "${ignored}" ]] || fail "tracked although .gitignore lists it: ${ignored}"
+          while IFS= read -r -d '' file; do
+            case "$(head -c 4 "${file}" | od -An -tx1 | tr -d ' \n')" in
+              7f454c46 | 4d5a* | cffaedfe | cefaedfe | cafebabe) fail "compiled program in the repository: ${file}" ;;
+            esac
+          done < <(git ls-files -z)
+          warnings="$(./syncalibur.sh mode . 2>&1 >/dev/null)"
+          [[ -z "${warnings}" ]] || fail ".syncalibur is not loaded cleanly: ${warnings}"
+
+      - name: Website
+        run: |
+          for script in site/*.js; do node --check "${script}"; done
+          # The release changes both, so they only differ when somebody edits one by hand
+          version="$(sed -n 's/^SYNCALIBUR_PLATFORM_VERSION="\(v[0-9.]*\)"$/\1/p' syncalibur.sh)"
+          grep -qF "VERSION = \"${version}\"" site/term.js || { echo "::error::site/term.js does not show ${version}"; exit 1; }
+
+  shell:
+    name: Shell Tests (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [commit, sync, cli, lifecycle, install, e2e]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: false
+
+      - name: Install inotify-tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends inotify-tools
+
+      # A failed test prints its own log
+      - name: Run tests/${{ matrix.suite }}.sh
+        run: ./tests/${{ matrix.suite }}.sh
+
+  macos:
+    name: macOS with Bash 3.2 (informational)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    # Never ran before it was added here, and the test harness was written on Linux (it reads /proc and uses flock).
+    # Remove this line once the job has been green for a while.
+    continue-on-error: true
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: false
+
+      - name: Syntax with the System's Bash
+        run: |
+          /bin/bash --version
+          for script in syncalibur.sh install.sh tests/*.sh; do /bin/bash -n "${script}"; done
+
+      - name: Unit Tests
+        run: go test -count=1 ./...
+
+      - name: Save and Pull with the System's Bash
+        run: |
+          export HOME="$(mktemp -d)" SYNCALIBUR_ALERT_TERMINAL=false SYNCALIBUR_SELF_AUTO_UPDATE=false
+          git config --global user.name CI
+          git config --global user.email ci@example.invalid
+          git config --global init.defaultBranch main
+          git init -q --bare "${HOME}/hub.git"
+          git clone -q "${HOME}/hub.git" "${HOME}/a"
+          echo one > "${HOME}/a/one.txt"
+          /bin/bash ./syncalibur.sh save "feat: first" "${HOME}/a"
+          git clone -q "${HOME}/hub.git" "${HOME}/b"
+          echo two > "${HOME}/a/two.txt"
+          /bin/bash ./syncalibur.sh save "feat: second" "${HOME}/a"
+          /bin/bash ./syncalibur.sh pull "${HOME}/b"
+          [[ "$(cat "${HOME}/b/two.txt")" == two ]]
+
+      # The harness itself needs a newer bash. Unlinked, so that 'bash' still means 3.2 for what is tested
+      - name: Install a Bash for the Test Harness
+        if: ${{ !cancelled() }}
+        run: |
+          brew install --quiet bash
+          brew unlink bash
+          bash --version
+
+      - name: Shell Tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          failed=""
+          for suite in commit sync cli lifecycle install e2e; do
+            echo "::group::${suite}"
+            "$(brew --prefix bash)/bin/bash" "tests/${suite}.sh" || failed="${failed} ${suite}"
+            echo "::endgroup::"
+          done
+          [[ -z "${failed}" ]] || { echo "::error::failed on macOS:${failed}"; exit 1; }

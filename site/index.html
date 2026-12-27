@@ -3,9 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Syncalibur — Git autopilot, one way or both</title>
-<meta name="description" content="Syncalibur pushes your work when you pause typing. One-way for an instant push, two-way to also pull what your other machines pushed. No force-push.">
-<link rel="icon" href="logo.png">
+<title>Syncalibur: Git autopilot, one way or both</title>
+<meta name="description" content="Syncalibur commits and pushes your work a few seconds after your last edit. One-way only pushes, two-way also pulls what your other machines pushed. No force-push.">
+<meta name="theme-color" content="#0c131c">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Syncalibur">
+<meta property="og:title" content="Syncalibur: Git autopilot, one way or both">
+<meta property="og:description" content="Syncalibur commits and pushes your work a few seconds after your last edit. One-way only pushes, two-way also pulls what your other machines pushed. No force-push.">
+<meta property="og:image" content="https://raw.githubusercontent.com/YusufKaya00/Syncalibur/main/assets/syncalibur-logo.png">
+<meta property="og:image:alt" content="Syncalibur emblem: an armored helm with a gold ring and a blue eye">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="logo-64.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500&family=Fraunces:opsz,wght@9..144,400;9..144,500&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -15,7 +23,7 @@
 <a class="skip" href="#main">Skip to content</a>
 
 <header class="nav">
-  <a class="brand" href="#top"><img src="logo.png" alt="" width="28" height="28"> Syncalibur</a>
+  <a class="brand" href="#top"><img src="logo-64.png" alt="" width="28" height="28"> Syncalibur</a>
   <nav aria-label="Sections">
     <a href="#direction">Direction</a>
     <a href="#demo">Demo</a>
@@ -32,20 +40,19 @@
 <section class="hero" id="top">
   <canvas class="hero-web" aria-hidden="true"></canvas>
   <div class="hero-text">
-    <p class="kicker"><span class="sig">⇄</span> v2.28.2 · Linux, macOS, Windows</p>
+    <p class="kicker"><span class="sig">⇄</span> v2.28.2 · Linux, macOS, Windows (Git Bash)</p>
     <h1>Git autopilot, one way or both</h1>
-    <p class="lede">Syncalibur commits and pushes your work the moment you stop typing. Keep it one-way for an instant push to the remote, or turn on two-way and it also pulls what your laptop, your server or your teammate pushed, rebasing only when the merge is proven clean in memory.</p>
+    <p class="lede">Syncalibur commits and pushes your work a few seconds after your last edit. Choose one-way and it only ever pushes. Choose two-way and it also pulls what your laptop, your server or your teammate pushed, after checking in memory that both sides fit together.</p>
 
     <div class="install" data-tabs>
       <div class="tabs" role="tablist" aria-label="Install method">
-        <button role="tab" aria-selected="true" data-tab="curl">curl</button>
-        <button role="tab" aria-selected="false" data-tab="go">go install</button>
-        <button role="tab" aria-selected="false" data-tab="clone">clone</button>
+        <button type="button" role="tab" id="tab-curl" aria-controls="panel-curl" aria-selected="true" data-tab="curl">curl</button>
+        <button type="button" role="tab" id="tab-clone" aria-controls="panel-clone" aria-selected="false" tabindex="-1" data-tab="clone">clone</button>
       </div>
-      <div class="cmd" data-panel="curl"><code>curl -fsSL https://raw.githubusercontent.com/YusufKaya00/Syncalibur/main/install.sh | bash</code><button class="copy" type="button">Copy</button></div>
-      <div class="cmd" data-panel="go" hidden><code>go install github.com/YusufKaya00/Syncalibur/cmd/syncalibur-engine@latest</code><button class="copy" type="button">Copy</button></div>
-      <div class="cmd" data-panel="clone" hidden><code>git clone https://github.com/YusufKaya00/Syncalibur.git &amp;&amp; ./Syncalibur/syncalibur.sh install .</code><button class="copy" type="button">Copy</button></div>
+      <div class="cmd" role="tabpanel" id="panel-curl" aria-labelledby="tab-curl" data-panel="curl"><code tabindex="0">curl -fsSL https://raw.githubusercontent.com/YusufKaya00/Syncalibur/main/install.sh | bash -s -- /path/to/your/repo</code><button class="copy" type="button" aria-label="Copy the curl command">Copy</button></div>
+      <div class="cmd" role="tabpanel" id="panel-clone" aria-labelledby="tab-clone" data-panel="clone" hidden><code tabindex="0">git clone https://github.com/YusufKaya00/Syncalibur.git ~/Syncalibur &amp;&amp; ~/Syncalibur/syncalibur.sh install /path/to/your/repo</code><button class="copy" type="button" aria-label="Copy the clone command">Copy</button></div>
     </div>
+    <p class="needs">Needs Git, Bash and Go 1.22 or newer: the engine is built on your machine.</p>
 
     <div class="actions">
       <a class="btn btn-primary" href="#demo">Watch a sync</a>
@@ -53,7 +60,7 @@
     </div>
   </div>
   <figure class="hero-art">
-    <img src="logo.png" alt="Syncalibur emblem: an armored helm with a gold ring and a blue two-way sync eye" width="512" height="512">
+    <img src="logo.webp" alt="Syncalibur emblem: an armored helm with a gold ring and a blue two-way sync eye" width="512" height="512">
   </figure>
 </section>
 
@@ -61,21 +68,21 @@
   <header class="ch-head">
     <p class="ch-num">Chapter I</p>
     <h2>Choose your direction</h2>
-    <p class="ch-lede">Each repository picks its own. Set it in <code>syncalibur.env</code> for all of them, or in a repository's <code>.syncalibur</code>.</p>
+    <p class="ch-lede">Both commit, check and push in the same way. Set the direction for all your repositories in <code>syncalibur.env</code>, or for one of them in its <code>.syncalibur</code> file.</p>
   </header>
   <div class="directions">
     <article>
       <p class="dir-mark">→</p>
       <h3>One-way push</h3>
-      <p>Every settled edit is checked, committed and pushed to all your remotes. Nothing is fetched in the background, so the remote is a live mirror of this machine.</p>
-      <p>No daemon wanted? <code>syncalibur save</code> does the same in one command.</p>
+      <p>Every edit is checked, committed and pushed. Nothing is fetched in the background, so only you change what is on this machine.</p>
+      <p>Built for one machine that writes: a backup, a server's config, your own notes. If somebody else pushed, <code>syncalibur pull</code> gets it when you say so.</p>
       <code class="dir-cfg">SYNCALIBUR_BIDIRECTIONAL="false"</code>
     </article>
     <article>
       <p class="dir-mark sig">⇄</p>
       <h3>Two-way sync</h3>
-      <p>Pushes the same way, and every 45 seconds pulls what other machines pushed. Fast-forward when only the remote moved, a rebase proven clean in memory when both did.</p>
-      <p>Built for a laptop and a server working on one repository.</p>
+      <p>Pushes the same way, and every 45 seconds pulls what other machines pushed. If both sides have new commits, yours are replayed on top.</p>
+      <p>Built for several machines that write: a laptop and a server, or a small team on one branch. It is what a new install starts with.</p>
       <code class="dir-cfg">SYNCALIBUR_BIDIRECTIONAL="true"</code>
     </article>
   </div>
@@ -85,17 +92,17 @@
   <header class="ch-head">
     <p class="ch-num">Plate I</p>
     <h2>One repository, two machines</h2>
-    <p class="ch-lede">A laptop and a VPS both run Syncalibur against the same <code>origin/main</code>. Watch a one-way push, a two-way sync where both commit at the same time, and a conflict on the same lines.</p>
+    <p class="ch-lede">A laptop and a VPS share <code>origin/main</code>. Watch a one-way push, a two-way sync where both commit at the same time, and a conflict on the same line. The waiting is shortened; the log lines are the real ones.</p>
   </header>
 
   <div class="plate">
     <div class="plate-bar">
       <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-      <span class="plate-title">syncalibur logs — laptop · origin · vps</span>
+      <span class="plate-title">syncalibur logs: laptop · origin · vps</span>
       <div class="plate-ctl">
-        <button type="button" class="btn btn-small" data-run="oneway">One-way push</button>
-        <button type="button" class="btn btn-small" data-run="clean">Two-way sync</button>
-        <button type="button" class="btn btn-small" data-run="clash">Simulate a conflict</button>
+        <button type="button" class="btn btn-small" data-run="oneway" aria-pressed="false">One-way push</button>
+        <button type="button" class="btn btn-small" data-run="clean" aria-pressed="false">Two-way sync</button>
+        <button type="button" class="btn btn-small" data-run="clash" aria-pressed="false">Simulate a conflict</button>
         <button type="button" class="btn btn-small btn-ghost" data-pause aria-pressed="false">Pause</button>
       </div>
     </div>
@@ -123,7 +130,7 @@
       <span class="packet" aria-hidden="true"></span>
     </div>
 
-    <pre class="log" aria-live="polite" aria-label="Sync log"></pre>
+    <pre class="log" role="log" aria-live="off" aria-label="Sync log" tabindex="0"></pre>
   </div>
 </section>
 
@@ -131,33 +138,38 @@
   <header class="ch-head">
     <p class="ch-num">Plate II</p>
     <h2>Watch it work</h2>
-    <p class="ch-lede"><code>syncalibur watch</code> opens a live monitor for one repository: the push lane, the pull lane when two-way is on, every event the daemon logs, and the state of the branch. It is a real prompt: type <code>help</code>, <code>syncalibur status</code> or <code>syncalibur watch</code>. Inside the monitor, <kbd>s</kbd>, <kbd>p</kbd> and <kbd>q</kbd> work like the real one.</p>
+    <p class="ch-lede"><code>syncalibur watch</code> shows one repository live: the push lane, the pull lane when two-way is on, and what the daemon does. Try it here, with the keys <kbd>s</kbd>, <kbd>p</kbd> and <kbd>q</kbd> or the buttons. Two-way ends in a conflict: quit, then type <code>syncalibur resolve</code>. The repository is made up; the answers are copied from the real commands.</p>
   </header>
 
-  <div class="plate shell" tabindex="-1">
+  <div class="plate shell">
     <div class="plate-bar">
       <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-      <span class="plate-title">yusuf@laptop: ~/code/api</span>
+      <span class="plate-title">you@laptop: ~/code/api</span>
       <div class="plate-ctl">
-        <button type="button" class="btn btn-small" data-watch-dir="two" aria-pressed="true">Two-way</button>
         <button type="button" class="btn btn-small" data-watch-dir="one" aria-pressed="false">One-way</button>
+        <button type="button" class="btn btn-small" data-watch-dir="two" aria-pressed="true">Two-way</button>
+        <button type="button" class="btn btn-small btn-ghost" data-key="watch">Run watch</button>
+        <button type="button" class="btn btn-small btn-ghost" data-key="s" hidden>Sync</button>
+        <button type="button" class="btn btn-small btn-ghost" data-key="p" hidden>Pause</button>
+        <button type="button" class="btn btn-small btn-ghost" data-key="q" hidden>Quit</button>
       </div>
     </div>
     <pre class="term-head" aria-hidden="true"></pre>
-    <div class="term-scroll">
+    <div class="term-scroll" role="region" aria-label="Demo terminal" tabindex="0">
       <pre class="term-screen"></pre>
-      <label class="term-prompt"><span class="w-ok">yusuf@laptop</span>:<span class="w-sync">~/code/api</span>$ <input class="term-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Type a command"></label>
+      <label class="term-prompt"><span class="w-ok">you@laptop</span>:<span class="w-sync">~/code/api</span>$ <input class="term-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" aria-label="Type a command, for example help"></label>
     </div>
+    <p class="sr" aria-live="polite"></p>
   </div>
 </section>
 
 <section class="chapter" id="cycle">
   <header class="ch-head">
     <p class="ch-num">Chapter II</p>
-    <h2>Fetch, check, rebase, push</h2>
-    <p class="ch-lede">In two-way repositories, every 45 seconds or right away with <code>syncalibur pull</code>, the pull loop runs beside the push loop.</p>
+    <h2>Commit, push, and pull if you want</h2>
+    <p class="ch-lede">In both directions, a commit is made five seconds after your last edit and pushed after five more. Two-way repositories also run these four steps, every 45 seconds or right away with <code>syncalibur pull</code>.</p>
   </header>
-  <figure class="sketch" role="img" aria-label="Commit graph: a laptop commits twice while the VPS pushes one commit; Syncalibur checks the merge in memory, replays the laptop commits on top and pushes">
+  <figure class="sketch" tabindex="0" role="img" aria-label="Commit graph: a laptop commits twice while the VPS pushes one commit; Syncalibur checks the merge in memory, replays the laptop commits on top and pushes">
     <svg viewBox="0 0 960 320" aria-hidden="true">
       <defs>
         <filter id="pencil" x="-5%" y="-5%" width="110%" height="110%">
@@ -201,25 +213,25 @@
     <li>
       <span class="step-n">01</span>
       <h3>Fetch</h3>
-      <p>Probes the network first. Offline, it queues local commits and tries again on reconnect.</p>
+      <p>Asks the remote for new commits. Offline, your work is still committed on this machine and pushed when the network is back.</p>
       <code>git fetch origin main</code>
     </li>
     <li>
       <span class="step-n">02</span>
-      <h3>Commit what is open</h3>
-      <p>Unsaved work goes through the Secret Shield and Syntax Gate and is committed, so a pull never lands on an open buffer.</p>
-      <code>feat(api): add rate limiter (+24/-3)</code>
+      <h3>Commit what is saved</h3>
+      <p>Files you saved go through the shields and are committed first. A file that stays uncommitted is never overwritten by a pull.</p>
+      <code>feat(limit): add limit.go (+24/-0)</code>
     </li>
     <li>
       <span class="step-n">03</span>
       <h3>Check in memory</h3>
-      <p>Only the remote moved: fast-forward. Both moved: simulate the merge without touching the index or the working tree.</p>
+      <p>Only the remote moved: fast-forward. Both moved: try the merge in memory first, without touching a file.</p>
       <code>git merge-tree --write-tree HEAD origin/main</code>
     </li>
     <li>
       <span class="step-n">04</span>
-      <h3>Rebase or stop</h3>
-      <p>Clean: rebase and push to every remote in parallel. Conflict: abort before disk, send an alert, wait for you.</p>
+      <h3>Replay or stop</h3>
+      <p>It fits: your commits go on top and are pushed. It doesn't: nothing changes, you get told, and you choose a side.</p>
       <code>syncalibur resolve --theirs</code>
     </li>
   </ol>
@@ -228,23 +240,23 @@
 <section class="chapter" id="compare">
   <header class="ch-head">
     <p class="ch-num">Chapter III</p>
-    <h2>What push-only tools cannot see</h2>
-    <p class="ch-lede">A loop script or a file watcher sends your work out. Nothing comes back in until a push is rejected.</p>
+    <h2>Next to a script or gitwatch</h2>
+    <p class="ch-lede">A loop around <code>git push</code> or a file watcher sends your work out too. The difference is what happens before the push, and when somebody else pushed first.</p>
   </header>
-  <div class="table-wrap">
+  <div class="table-wrap" role="region" aria-label="Comparison table" tabindex="0">
     <table>
       <thead>
-        <tr><th scope="col"></th><th scope="col">Loop script</th><th scope="col">gitwatch</th><th scope="col" class="us">Syncalibur</th></tr>
+        <tr><td></td><th scope="col">Loop script</th><th scope="col">gitwatch</th><th scope="col" class="us">Syncalibur</th></tr>
       </thead>
       <tbody>
-        <tr><th scope="row">Pulls remote commits</th><td>No</td><td>No</td><td class="us">Every 45 s, fast-forward or rebase</td></tr>
-        <tr><th scope="row">Conflict check before rebase</th><td>Breaks mid-rebase</td><td>No</td><td class="us">In memory with <code>merge-tree</code></td></tr>
-        <tr><th scope="row">Force-push</th><td>Often the fallback</td><td>Possible</td><td class="us">Never</td></tr>
-        <tr><th scope="row">When to commit</th><td>Fixed timer</td><td>Every save</td><td class="us">After 5 s of quiet typing</td></tr>
-        <tr><th scope="row">Secrets in the diff</th><td>Pushed</td><td>Pushed</td><td class="us">Quarantined by entropy and signature</td></tr>
-        <tr><th scope="row">Half-written code</th><td>Committed</td><td>Committed</td><td class="us">Held until braces balance</td></tr>
-        <tr><th scope="row">Undo</th><td>Reflog</td><td>Reflog</td><td class="us"><kbd>z</kbd> or <code>syncalibur undo</code></td></tr>
-        <tr><th scope="row">Remotes</th><td>One</td><td>One</td><td class="us">All, in parallel</td></tr>
+        <tr><th scope="row">When it commits</th><td>Fixed timer</td><td>2 s after a change (default)</td><td class="us">5 s after your last edit</td></tr>
+        <tr><th scope="row">Remote has new commits</th><td>Push is rejected</td><td>Push is rejected, or <code>pull --rebase</code> with <code>-R</code></td><td class="us">Two-way: pulls every 45 s. One-way: waits for <code>syncalibur pull</code></td></tr>
+        <tr><th scope="row">Both changed the same line</th><td>Yours to sort out</td><td>Rebase stops halfway</td><td class="us">Found in memory, your files stay as they are</td></tr>
+        <tr><th scope="row">Force-push</th><td>Depends on the script</td><td>No</td><td class="us">Never</td></tr>
+        <tr><th scope="row">Secrets in a file</th><td>Pushed</td><td>Pushed</td><td class="us">That file is held back, the rest syncs</td></tr>
+        <tr><th scope="row">Half-written code</th><td>Pushed</td><td>Pushed</td><td class="us">That file is held back until it parses</td></tr>
+        <tr><th scope="row">Undo</th><td><code>git reset</code></td><td><code>git reset</code></td><td class="us"><code>syncalibur undo</code> and <code>redo</code></td></tr>
+        <tr><th scope="row">Several remotes</th><td>Depends on the script</td><td>One</td><td class="us">Every push URL, one after another</td></tr>
       </tbody>
     </table>
   </div>
@@ -253,21 +265,21 @@
 <section class="chapter" id="shields">
   <header class="ch-head">
     <p class="ch-num">Chapter IV</p>
-    <h2>Three gates before anything leaves</h2>
+    <h2>Two gates and a way back</h2>
   </header>
   <div class="shields">
     <article>
       <h3>Secret Shield</h3>
-      <p>Scores every token by Shannon entropy and checks known signatures: AWS, GitHub, OpenAI and Slack keys, private key blocks, <code>.env</code> files. Anything at or above 4.4 bits per character stays out of the index.</p>
+      <p>Looks for known keys (AWS, GitHub, OpenAI, Slack and others), private key blocks, files such as <code>.env</code>, and long random strings, measured by Shannon entropy. Only the file with the secret is held back. A short password in plain text can still slip through.</p>
       <p class="formula">H(X) = −Σ P(x) log₂ P(x)</p>
     </article>
     <article>
       <h3>Syntax Gate</h3>
-      <p>Holds a commit while braces, brackets, quotes or template literals are open, or while conflict markers remain. Twenty-two languages, from Go and TypeScript to Terraform and SQL.</p>
+      <p>Holds a file back while a brace, bracket or quote is still open, or while it has conflict markers. Twenty-two languages, from Go and TypeScript to Terraform and SQL.</p>
     </article>
     <article>
       <h3>Time Machine</h3>
-      <p>Every commit writes a checkpoint under <code>refs/syncalibur/timeline</code>. Undo is a soft reset, so the working tree and open files stay as they are, and redo brings it back.</p>
+      <p>Undo takes commits off the branch and leaves your files as they are; redo brings them back. Auto-sync pauses until you <code>resume</code>. The newest 50 commits also stay reachable as checkpoints.</p>
     </article>
   </div>
 </section>
@@ -279,9 +291,9 @@
   </header>
   <ol class="rules">
     <li><span class="step-n">1</span><p>Force-push over another machine's commits</p></li>
-    <li><span class="step-n">2</span><p>Start a rebase it has not already proven clean</p></li>
-    <li><span class="step-n">3</span><p>Push a file that looks like a secret</p></li>
-    <li><span class="step-n">4</span><p>Auto-push a repository you set to <code>manual</code></p></li>
+    <li><span class="step-n">2</span><p>Overwrite a file you have not committed</p></li>
+    <li><span class="step-n">3</span><p>Push a file it knows is secret, unless you turn the shield off</p></li>
+    <li><span class="step-n">4</span><p>Push by itself in a repository you set to <code>manual</code></p></li>
   </ol>
 </section>
 
@@ -289,39 +301,40 @@
   <header class="ch-head">
     <p class="ch-num">Chapter VI</p>
     <h2>The commands you will use</h2>
-    <p class="ch-lede">Run it as a daemon, or only when you ask. Team repositories with heavy CI can stay on <code>manual</code>.</p>
+    <p class="ch-lede">Let it run in the background, or only when you ask: a repository on <code>manual</code> waits for <code>syncalibur save</code>.</p>
   </header>
-  <pre class="term"><span class="c"># set up the background service for a repository</span>
-syncalibur install ~/projects/api
+  <pre class="term" tabindex="0"><span class="c"># watch a repository and start with the system</span>
+syncalibur install ~/code/api
 
-<span class="c"># pull now: fast-forward, or rebase after the in-memory check</span>
-syncalibur pull
-
-<span class="c"># a conflict was found: pick a side, or roll back</span>
-syncalibur resolve --ours
-syncalibur abort
-
-<span class="c"># one-shot save without the daemon</span>
+<span class="c"># commit and push now, with your own message</span>
 syncalibur save "feat: add user login"
 
-<span class="c"># rewind and replay checkpoints</span>
+<span class="c"># get the remote's new commits now, also in a one-way repository</span>
+syncalibur pull
+
+<span class="c"># both sides changed the same line: see the files, then pick a side</span>
+syncalibur resolve
+syncalibur resolve --ours
+
+<span class="c"># take three commits off the branch (pauses auto-sync), bring them back</span>
 syncalibur undo 3
 syncalibur redo
 
-<span class="c"># per repository: autopilot or manual</span>
+<span class="c"># commit and push only when you ask, in this repository</span>
 syncalibur mode manual
 
-<span class="c"># watch pushes, pulls and conflicts live</span>
-syncalibur watch
+<span class="c"># what would be committed, and what is held back</span>
+syncalibur check
 
-<span class="c"># every repository on this machine</span>
+<span class="c"># several repositories on this machine</span>
+syncalibur fleet add ~/code/web
 syncalibur fleet status</pre>
 </section>
 </main>
 
 <footer class="foot">
-  <div class="brand"><img src="logo.png" alt="" width="24" height="24"> Syncalibur v2.28.2</div>
-  <p class="muted">Pure Go standard library engine with a Bash supervisor. MIT licensed.</p>
+  <div class="brand"><img src="logo-64.png" alt="" width="24" height="24"> Syncalibur v2.28.2</div>
+  <p class="muted">Bash, and a Go engine that uses only the standard library. MIT licensed.</p>
   <nav aria-label="Project">
     <a href="https://github.com/YusufKaya00/Syncalibur">GitHub</a>
     <a href="https://github.com/YusufKaya00/Syncalibur/blob/main/CHANGELOG.md">Changelog</a>
