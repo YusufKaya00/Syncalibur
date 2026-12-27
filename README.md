@@ -1,404 +1,329 @@
 <div align="center">
 
-<img src="assets/syncalibur-logo.png" alt="Syncalibur Emblem" width="220" />
+<img src="assets/syncalibur-logo.png" alt="Syncalibur emblem" width="220" />
 
 # Syncalibur
 
-**Git Autopilot, One Way or Both — Zero Data Loss**  
-*One-Way Instant Push • Two-Way Sync • In-Memory Clash Shield • Shannon Entropy Secret Shield • AST Semantic Commits • Time Machine Rollback*
+**Git autopilot, one way or both**  
+*One-way push • Two-way sync • Conflicts stop before they touch a file • Secrets are held back • Undo*
 
-[![Release Version](https://img.shields.io/github/v/release/YusufKaya00/Syncalibur?style=for-the-badge&logo=github&color=blue&label=Release)](https://github.com/YusufKaya00/Syncalibur/releases)
-[![GitHub Stars](https://img.shields.io/github/stars/YusufKaya00/Syncalibur?style=for-the-badge&logo=star&color=gold)](https://github.com/YusufKaya00/Syncalibur/stargazers)
-[![CI Status](https://img.shields.io/github/actions/workflow/status/YusufKaya00/Syncalibur/ci.yml?branch=main&style=for-the-badge&label=CI%20Verify)](https://github.com/YusufKaya00/Syncalibur/actions)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-0ea5e9?style=for-the-badge)](#cli-command-reference)
-[![Engine](https://img.shields.io/badge/Core-Go%20Standard%20Library%20(0%20Deps)-00ADD8?style=for-the-badge&logo=go&logoColor=white)](#architecture)
-[![Secret Shield](https://img.shields.io/badge/Secret%20Shield-Shannon%20Entropy%20(H%E2%89%A54.4)-10b981?style=for-the-badge)](#shannon-entropy-secret-shield)
+[![Release](https://img.shields.io/github/v/release/YusufKaya00/Syncalibur?style=for-the-badge&logo=github&color=blue&label=Release)](https://github.com/YusufKaya00/Syncalibur/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/YusufKaya00/Syncalibur/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/YusufKaya00/Syncalibur/actions)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20(Git%20Bash)-0ea5e9?style=for-the-badge)](#requirements)
 [![Sync](https://img.shields.io/badge/Sync-One--way%20%E2%86%92%20%7C%20Two--way%20%E2%87%84-e8b10f?style=for-the-badge)](#-choose-your-direction)
 [![License](https://img.shields.io/badge/License-MIT-amber?style=for-the-badge)](LICENSE)
 
-*Syncalibur pushes your work the moment you pause typing. Pick the direction per repository: **one-way** for an instant push to the remote and nothing else, or **two-way** to also pull what your other machines (laptop, VPS, CI bot, teammate) pushed — fast-forwarding when it can, rebasing when it is provably clean, and aborting safely before touching a single file when it is not. Along the way it validates syntax across 22 languages, quarantines credentials with Shannon entropy, writes AST-aware Conventional Commits, and records a Time Machine checkpoint you can rewind in one keystroke.*
+*Syncalibur commits and pushes your work a few seconds after you stop editing. Per repository you choose the direction: **one-way** only pushes, **two-way** also pulls what your other machines, servers or teammates pushed. Files that look like they contain passwords or keys are held back, and so is code that looks half-written; everything else keeps syncing.*
 
 </div>
 
 ---
 
-## ⚡ Quick Install (30 Seconds)
+## ⚡ Quick Install
 
-Install globally in one command:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/YusufKaya00/Syncalibur/main/install.sh | bash
-```
-
-Or install via standard Go tooling:
+Install it and sync the repository you name:
 
 ```bash
-go install github.com/YusufKaya00/Syncalibur/cmd/syncalibur-engine@latest
+curl -fsSL https://raw.githubusercontent.com/YusufKaya00/Syncalibur/main/install.sh | bash -s -- /path/to/your/repo
 ```
 
-Or clone and watch your repository:
+Without a path (`… | bash`) it syncs the git repository you are in. Outside of one it only installs the command, and you choose later:
+
+```bash
+syncalibur install /path/to/your/repo   # watch it now and after every reboot
+```
+
+Or from a clone:
 
 ```bash
 git clone https://github.com/YusufKaya00/Syncalibur.git ~/Syncalibur
-cd ~/Syncalibur
-./syncalibur.sh install /path/to/your/project
+~/Syncalibur/syncalibur.sh install /path/to/your/repo
 ```
 
-Once installed, the global `syncalibur` CLI is accessible anywhere in your terminal.
+Then:
+
+```bash
+syncalibur status    # live dashboard; --static prints it once
+syncalibur logs      # what it did
+syncalibur pause     # stop syncing this repository for a while; 'resume' goes on
+syncalibur doctor    # check the installation
+```
+
+- A folder that is not a git repository yet becomes one. Your home folder and `/` are refused.
+- Without a remote, commits stay on your computer. Add one with `git remote add origin <url>`.
+- Updates: Syncalibur follows its own `main` branch. It builds and tries a new version before it switches over, and keeps the old one if that fails. `SYNCALIBUR_SELF_AUTO_UPDATE="false"` turns this off; then run the installer again to update.
+- `syncalibur uninstall` stops it and removes the service. Your repositories stay as they are. To remove the program too, delete `~/Syncalibur` and `~/.local/bin/syncalibur`.
+
+### Requirements
+
+| | |
+| :--- | :--- |
+| **git** | 2.40 or newer is best. Older versions work too, but two-way sync then uses ordinary rebases and merges when both sides have new commits. |
+| **Go** | 1.22 or newer. The secret scan is written in Go and built on your machine. **Without it nothing is committed**, unless you turn the shields off. |
+| **Bash** | The version that comes with Linux or macOS, or Git Bash on Windows. |
+| *Optional* | `inotify-tools` (Linux) or `fswatch` (macOS) to react to a save at once; otherwise it looks every 3 seconds. `flock` for a safer single-instance check. `gh` or `glab` to open pull requests. `python3`, `node`, `ruby` and `php` for better syntax checks of these languages. |
 
 ---
 
 ## 🧭 Choose Your Direction
 
-Each repository picks its own direction. Set it globally in `syncalibur.env` or per repository in the repo's `.syncalibur` file.
-
 | | → One-way push | ⇄ Two-way sync |
 | :--- | :--- | :--- |
-| **What it does** | Commits on settle and pushes. Never fetches or rebases in the background. | Commits on settle, pushes, and pulls remote commits every `SYNCALIBUR_PULL_INTERVAL` seconds. |
-| **Setting** | `SYNCALIBUR_BIDIRECTIONAL="false"` (`.syncalibur`: `BIDIRECTIONAL=false`) | `SYNCALIBUR_BIDIRECTIONAL="true"` (default) |
-| **Best for** | One machine per repo, notes, deploy mirrors, backups | Laptop + server on the same repo, home + office |
+| **What it does** | Commits and pushes. Takes nothing from the remote on its own. | Commits and pushes, and pulls new remote commits every 45 seconds. |
+| **Good for** | One machine per repository, notes, backups, deploy mirrors | Laptop and server, home and office, a small team |
+| **If the remote has new commits** | The push is refused and you get an alert. `syncalibur pull` takes them in once. | They are pulled and combined with yours. |
+| **In a repository's `.syncalibur`** | `BIDIRECTIONAL=false` | `BIDIRECTIONAL=true` |
+| **For all, in `syncalibur.env`** | `SYNCALIBUR_BIDIRECTIONAL="false"` | `SYNCALIBUR_BIDIRECTIONAL="true"` (default) |
 
-### → One-way push
+In both directions a commit is made when nothing has changed for 5 seconds, and pushed after 5 more, so that several quick commits go out together. Both times [can be changed](#configuration). Syncalibur never force-pushes.
 
-The local machine is the source of truth and the remote is a live mirror. Every settled edit goes through the Secret Shield and Syntax Gate, gets an AST-aware commit, and is pushed to every configured remote in parallel — nothing comes back in.
+### How two-way sync takes in remote commits
 
-```bash
-# syncalibur.env (all repos) — or BIDIRECTIONAL=false in a repo's .syncalibur
-SYNCALIBUR_BIDIRECTIONAL="false"
-```
+- **Only the remote has new commits:** your branch moves forward to them.
+- **Both sides have new commits:** yours are put on top of the remote's. This is worked out before any file is touched. When that isn't safe, for example because your commits are on another remote already, one merge commit is made instead.
+- **Both sides changed the same lines:** that is a conflict; see below.
+- **A local file is in the way:** a file you have not committed is never overwritten. The pull waits and names the file.
+- **Somebody force-pushed:** your branch follows, your own commits are kept, and the state from before stays in `refs/syncalibur/before-rewrite/`.
 
-Prefer no daemon at all? `syncalibur save [msg]` is a one-shot instant push: secret scan, syntax check, commit and push in one command.
+Git only sees what is saved to disk. Unsaved text in an editor is not synced.
 
-If another machine pushes to the same branch, a one-way repo's next push is rejected instead of being rebased — switch that repo to two-way.
+### What happens on a conflict
 
-### ⇄ Two-way sync
-
-Push-only tools break the moment you work from **two places**. Edit on your laptop, a VPS agent commits to the same repo, and the next push is rejected with `non-fast-forward` — or worse, a script force-pushes over the other machine's work.
-
-Syncalibur runs a **pull loop beside the push loop**. Every `SYNCALIBUR_PULL_INTERVAL` seconds (default `45`), or instantly with `syncalibur pull` / `[b]` in the cockpit:
-
-```text
-                git fetch <remote> <branch>   (Offline Shield: skipped if the network is down)
-                             │
-             ┌───────────────┼──────────────────────────┐
-             ▼               ▼                          ▼
-      behind = 0      behind > 0, ahead = 0     behind > 0, ahead > 0
-      (nothing new)   (remote moved only)       (both sides moved)
-             │               │                          │
-             ▼               ▼                          ▼
-           idle        Fast-forward pull     In-memory Clash Shield
-                                             git merge-tree --write-tree HEAD <upstream>
-                                                        │
-                                        ┌───────────────┴───────────────┐
-                                        ▼                               ▼
-                                 clean in memory                 conflict in memory
-                                        │                               │
-                                        ▼                               ▼
-                            git rebase onto upstream       abort BEFORE touching disk
-                            then multi-remote push         Telegram / webhook alert
-```
-
-What this guarantees:
-
-- **Uncommitted work is committed first** (through the same Secret Shield and Syntax Gate) so a pull never overwrites an open editor buffer.
-- **Conflicts are detected in memory.** `git merge-tree` simulates the merge without touching the index or working tree; a dirty rebase is never started.
-- **No force-push, ever.** If both sides edited the same lines, Syncalibur stops, alerts you, and offers `syncalibur resolve [--ours|--theirs]` or `syncalibur abort`.
-- **Works across machines.** Run one daemon on your laptop and one on a server against the same repo: each pulls the other's commits within a pull interval.
+Nothing in your files changes. You get an alert, your edits are still committed on your machine, and pushing and pulling wait until you decide:
 
 ```bash
-SYNCALIBUR_BIDIRECTIONAL="true"   # set to "false" for push-only behaviour
-SYNCALIBUR_PULL_INTERVAL=45       # seconds between background fetches
+syncalibur resolve            # shows the files both sides changed
+syncalibur resolve --ours     # keep your version of these files
+syncalibur resolve --theirs   # take the remote's version of these files
 ```
+
+Changes in all other files are kept from both sides, and the version you don't take stays in the history. To combine them by hand, run `git merge origin/main`, edit the files, `git add` them, then `syncalibur resolve`. `syncalibur abort` cancels a merge or rebase that is in progress.
+
+### Several remotes
+
+Syncalibur pushes to one remote: the one called `all` if there is one, else `origin`. To push to several places, give `all` several push URLs:
+
+```bash
+git remote add all git@github.com:you/notes.git
+git remote set-url --add --push all git@github.com:you/notes.git
+git remote set-url --add --push all git@gitlab.com:you/notes.git
+```
+
+They are pushed one after another. If one is down, the others still get the commits, and it catches up later. Pulls come from `origin`.
 
 ---
 
-## 🎯 Why Syncalibur? (Problems It Solves)
+## 🛡 What Is Held Back
 
-| The Problem | How Traditional Tools Fail | The Syncalibur Solution |
+A file that is held back stays on your disk and is not committed. All other files keep syncing. `syncalibur check` shows what would be held back and why.
+
+| Held back | Examples | How to sync it anyway |
 | :--- | :--- | :--- |
-| **Lost Uncommitted Code** (OS crash, battery dies, IDE freezes) | Manual `git commit` is forgotten during deep work; simple auto-sync scripts commit broken, half-written syntax. | **Zero-Data-Loss Autopilot**: 5-second cognitive settle debounce, syntax balance verification, AST conventional commit, and instant multi-remote push. |
-| **Credential Leakage** (`.env`, OpenAI keys, AWS secrets) | Blind `git add -A` scripts push API keys to public repositories within seconds. | **Shannon Entropy Secret Shield**: Mathematical entropy scanning ($H \ge 4.4\text{ bit/char}$) + signature detection quarantines secrets *before* staging. |
-| **Fear of Losing Control** ("What did it just commit?") | Hard to undo without git reflog gymnastics, often destroying working tree state. | **Time Machine Checkpoints**: Type `syncalibur undo [N]` or press `[z]` in the live cockpit to safely rewind HEAD with soft reset (preserves all working tree edits). |
-| **Commit History Pollution** | Naive scripts fill Git history with 500 spam commits like `update file.js (+1/-1)`. | **AST & Function-Aware Engine**: Inspects diffs to generate meaningful Conventional Commits (`feat(auth): update ValidateToken() (+12/-3)`). |
-| **Two Machines, One Repo** (laptop + VPS, home + office) | Push-only scripts hit `non-fast-forward` and either stall or force-push over the other machine's commits. | **Bidirectional Sync**: periodic fetch, fast-forward or in-memory-verified rebase, safe abort + alert on real conflicts. |
-| **Background Service Friction** | Some developers prefer working on-demand rather than running a background daemon. | **One-Shot Quicksave**: `syncalibur save [msg]` runs the full security scan, AST commit, and push in `<150ms`. |
+| **Sensitive names** | `.env`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `*.tfstate`, `.npmrc`, `*.bak` | `SYNCALIBUR_SENSITIVE_PATTERNS`, or shields off |
+| **Files with a password or key in them** | tokens of GitHub, AWS, OpenAI, Slack, Stripe and others, private keys, passwords in URLs, long random values | shields off |
+| **Half-written code, conflict markers** | an open bracket or string, `<<<<<<<` | `SYNCALIBUR_PROTECT_SYNTAX="false"` for the syntax check, or shields off |
+| **Images, PDFs and other binary files** | `*.png`, `*.jpg`, most `*.pdf` | `SYNCALIBUR_SYNC_BINARY="true"` |
+| **Archives, programs, databases** | `*.zip`, `*.exe`, `*.sqlite` | `SYNCALIBUR_BINARY_PATTERNS` |
+| **Files over 50 MiB** | | `SYNCALIBUR_MAX_FILE_SIZE_MB` |
 
----
+**Images and other binary files are not synced by default.** If your notes contain pictures, set `SYNCALIBUR_SYNC_BINARY="true"` in `syncalibur.env` and run `syncalibur restart`.
 
-## ⚖️ Why Syncalibur? (Engineering Comparison)
+A false alarm, or a test repository with dummy passwords?
 
-| Capability / Safety Guarantee | Naive Loop Script (`while true`) | `gitwatch` (bash inotify) | VS Code Auto-Save Plugin | Pre-Commit Hooks (Python) | Syncalibur Sentinel & Autopilot |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Remote → Local Pull** | ❌ Push only | ❌ Push only | ❌ None | ❌ None | ✅ **Fast-forward / Clean Rebase Every 45s** |
-| **Conflict Pre-Check** | ❌ Breaks mid-rebase | ❌ None | ❌ None | ❌ None | ✅ **In-Memory `merge-tree` Clash Shield** |
-| **Zero-Data-Loss Flight Recorder** | ❌ Blind timer | ⚠️ Instant (no debounce) | ❌ Disk only | ❌ Manual commit only | ✅ **5s Cognitive Quiescence Settle** |
-| **Shannon Entropy Secret Shield** | ❌ None | ❌ None | ❌ None | ⚠️ Static regex only | ✅ **Mathematical ($H \ge 4.4$) + Signatures** |
-| **Polyglot Syntax Hold Gate** | ❌ Pushes broken code | ❌ Commits broken code | ❌ None | ⚠️ Slow python startup | ✅ **Pre-flight Hold (22 Languages)** |
-| **Commit Message Quality** | ❌ `update file.js` spam | ❌ Script timestamp | ❌ Naive generic text | ⚠️ Manual typing | ✅ **AST Function-Aware Semantic Commits** |
-| **Time Machine Disaster Rollback** | ❌ Reflog hell | ❌ Reflog hell | ❌ None | ❌ None | ✅ **1-Key Soft Undo (`[z]` / `syncalibur undo`)** |
-| **Staging Granularity** | ❌ Blind `git add -A` | ❌ Blind `git add -A` | ❌ All or nothing | ⚠️ Staged only | ✅ **Smart Staging by Concern (Docs/CI/K8s/Code)** |
-| **DevOps Policy Inspection** | ❌ None | ❌ None | ❌ None | ⚠️ Requires plugin | ✅ **Native K8s Ports, Dockerfile, Terraform** |
-| **Multi-Remote Parallel Push** | ❌ Sequential | ❌ Single remote | ❌ Single remote | ❌ None | ✅ **Concurrent Parallel Dispatch (GitHub+GitLab)** |
-| **Resource Footprint** | ⚠️ High bash CPU | ⚠️ High bash CPU | ❌ 150MB+ Electron | ❌ Python interpreter delay | ✅ **~0.0% CPU • ~7MB RAM (Compiled Go)** |
-| **External Dependencies** | ❌ Bash only | ❌ inotify-tools | ❌ VS Code / Node | ❌ Python + pip packages | ✅ **Pure Go Standard Library (0 Dependencies)** |
-
----
-
-## 🖥 Terminal Preview (`syncalibur ui`)
-
-Launch the calm, high-contrast cockpit anytime by running `syncalibur ui` (or `syncalibur status`):
-
-<div align="center">
-  <img src="assets/syncalibur-terminal.png" alt="Syncalibur Cockpit Preview" width="960" />
-</div>
-
-*Features embedded 24-bit TrueColor ANSI logo, live commit velocity sparkline (`▄··▄▆█▂`), telemetry metrics, and instant interactive hotkeys (`[q]` Quit, `[p]` Pause, `[z]` Undo, `[s]` Sync, `[b]` Pull, `[d]` Doctor).*
-
----
-
-## 🛠 Core Capabilities
-
-### 1. Zero-Data-Loss Autopilot
-- Runs silently with near-zero CPU usage (`inotifywait` / `fswatch` native hybrid with polling fallback).
-- Detects bursts of coding activity. Once you pause typing for 5 seconds (configurable settle window), it triggers a safe commit cycle.
-- Automatically pushes to multiple configured Git remotes in parallel (e.g. GitHub + GitLab + Private Server).
-- In two-way repos, pulls remote changes back in the same loop — see [Choose Your Direction](#-choose-your-direction).
-
-### 2. Time Machine Local Checkpoints (`syncalibur undo`)
-- Every auto-commit and manual save records a zero-cost timeline checkpoint ref (`refs/syncalibur/timeline/<epoch>`).
-- Did you accidentally commit something you didn't want?
-  ```bash
-  syncalibur undo     # Reverts 1 commit safely
-  syncalibur undo 3   # Reverts 3 commits
-  syncalibur redo     # Re-applies the last undone checkpoint (redo --list to inspect)
-  ```
-- **Guaranteed non-destructive:** Uses `git reset --soft` so your working tree, open editor files, and uncommitted changes are **100% preserved**. A redo reference is always saved if you want to jump forward again.
-- In the TUI cockpit, just press **`[z]`** for instant rollback.
-
-### 3. One-Shot Quicksave (`syncalibur save`)
-For developers who prefer on-demand saves without a continuous daemon:
 ```bash
-syncalibur save                        # AST auto-generates commit message & pushes
-syncalibur save "feat: add user login" # Custom message + secret scan + instant push
-syncalibur save --dry-run              # Inspect what would be committed without pushing
-```
-Runs in `<150ms` using the compiled Go engine.
-
-### 4. Shannon Entropy Secret Shield
-Pre-flight security gate that intercepts secrets before `git add`:
-- **Mathematical Entropy Analysis:** Computes Shannon entropy per string token:
-  $$H(X) = -\sum_{i=1}^{n} P(x_i) \log_2 P(x_i)$$
-  High-randomness strings ($H \ge 4.4\text{ bit/char}$) like private keys, hex tokens, and base64 hashes are quarantined immediately.
-- **Quiet in Documentation:** In `.md`, `.rst` and `.txt` files, only the value of a credential assignment (`token: ...`, `API_KEY=...`, `| Password | ... |`, `Bearer ...`) is checked for entropy, so channel IDs, Drive IDs, and note paths do not raise false alarms. Pattern signatures still apply to these files.
-- **Pattern Signatures:** Detects AWS keys (`AKIA...`), GitHub PATs (`ghp_...`), OpenAI keys (`sk-...`), Slack tokens, private keys (`-----BEGIN ... PRIVATE KEY-----`), and `.env` files.
-- **Per-Repo Override:** Test repositories with dummy passwords can disable the shield with `syncalibur shield off` (stored in `.git/syncalibur.noshield`) and restore it with `syncalibur shield on`.
-- **Selective Quarantine:** Quarantines sensitive files from staging using path exclusion rules while allowing clean source files to be committed.
-
-```text
-Modified Files ──► [Token Stream] ──► Calculate H(X) = -Σ P(x) log₂ P(x)
-                                            │
-                            ┌───────────────┴───────────────┐
-                            ▼                               ▼
-                    H < 4.4 (Normal Code)          H >= 4.4 (Cryptographic Secret)
-                            │                               │
-                            ▼                               ▼
-                     Staged for Git               Quarantined from Git Index
-                                                  Desktop & Webhook Alert Sent
+syncalibur save --no-shield   # commit without the checks, this one time
+syncalibur shield off         # no checks in this repository, on this machine
+syncalibur shield on          # and back
 ```
 
-### 5. Universal Syntax & Lexical Gate
-Ensures broken syntax is never committed:
-- Detects unclosed braces, brackets, quotes, template literals, and unresolved merge conflict markers (`<<<<<<<`, `=======`).
-- Multi-language verification (22 languages): Go, Python, JavaScript, TypeScript, JSX/TSX, Java, JSON, YAML, Bash/Zsh, Ruby, PHP, Terraform/HCL, SQL, CSS/SCSS, C, C++, Rust, Kotlin, C#, Swift, Scala and Lua.
-- Holds commits back until you finish typing the closing brace or statement, keeping Git history buildable.
+Turning the shields off turns off the secret scan, the list of sensitive names and the syntax check.
 
-### 6. Multi-Repository Fleet Management
-Supervise all your local repositories from a single terminal:
+- **The scan is a safety net, not a guarantee.** Short passwords, passwords made of words, and plain hex strings can get through. Keep secrets out of the repository, and use `.gitignore`.
+- It looks at exactly what gets committed. If the scan can't run, nothing is committed.
+- Templates such as `.env.example` pass, and so do documented example keys and placeholders.
+- The syntax check knows Go, Python, JavaScript, TypeScript, JSX, Java, Kotlin, Scala, C, C++, C#, Rust, Swift, Ruby, PHP, Lua, shell scripts, SQL, CSS, JSON, YAML, Terraform and Dockerfiles. A file whose last committed version already fails the check is not held.
+
+---
+
+## 🛠 Everyday Use
+
+### Save by hand
+
+`syncalibur save` does one round right now: check, commit, pull (in two-way repositories) and push. It works with and without the daemon.
+
 ```bash
-syncalibur fleet scan ~/projects       # Auto-discovers all Git repositories
-syncalibur fleet add ~/projects/my-api # Enrolls repository into fleet
-syncalibur fleet status                # Tabular dashboard of all repos, unpushed counts & dirty files
-syncalibur fleet start                 # Starts background autostart supervisor for all enrolled repos
+syncalibur save                      # writes the commit message itself
+syncalibur save "feat: add login"    # your message, everything in one commit
+syncalibur save --dry-run            # only show what would happen
 ```
 
-### 7. 15ms Native Git Hook (`syncalibur hook install`)
-Want protection even when running standard `git commit` in your shell?
+It names every file that was held back. The exit code is 0 when everything else is committed and pushed, and 1 when nothing could be committed or the pull or push failed.
+
+Without a message, changes are split into separate commits for docs, tests, CI and code, with messages such as `feat(auth): update ValidateToken() (+12/-3)`.
+
+### Undo
+
+```bash
+syncalibur undo 2            # take the last 2 commits off the branch; your files stay as they are
+syncalibur redo              # bring them back
+syncalibur undo --revert     # take the last commit back with a new commit, also on your other machines
+```
+
+`undo` **pauses syncing**, so that the changes are not committed again at once; `syncalibur resume` turns it on again. Commits that are already pushed stay on the remote, and `resume` goes back to them. To take those back everywhere, use `undo --revert`.
+
+Syncalibur remembers the last 50 commits it made; `syncalibur checkpoint` lists them.
+
+### Autopilot or manual
+
+In a team repository you may not want a push, and a CI run, after every pause:
+
+```bash
+syncalibur mode manual           # nothing in the background; 'syncalibur save' syncs
+syncalibur mode autopilot        # commit and sync on its own (default)
+syncalibur mode manual --local   # only on this machine
+```
+
+Without `--local` the mode is written to the repository's `.syncalibur`. That file is synced, so it changes your other machines too.
+
+### Check your own commits
+
 ```bash
 syncalibur hook install
 ```
-Installs a compiled sub-15ms `pre-commit` hook that executes the Go engine's Secret Shield and Syntax Gate on standard Git operations.
+
+This adds a git hook that runs the same check on every `git commit` and stops it if a staged file has a problem. It needs no daemon. A hook you have already is kept and runs first; `syncalibur hook uninstall` puts everything back.
+
+### Pull requests
+
+`syncalibur pr` pushes your commits to a branch and opens a pull request with `gh` or `glab`. When GitHub refuses a push because the branch is protected, Syncalibur does this by itself.
+
+### Several repositories
+
+```bash
+syncalibur fleet scan ~/code                # add every git repository below a folder
+syncalibur fleet add ~/notes --mode=manual  # add one
+syncalibur fleet start                      # start a daemon for each of them
+syncalibur fleet status                     # one table for all
+```
+
+Only the repository you gave to `syncalibur install` starts by itself after a reboot. Run `syncalibur fleet start` again for the others.
+
+### Watch it work
+
+`syncalibur status` opens a full-screen dashboard with the state and the log. Press `?` for the keys. The important ones: `s` sync, `p` pause, `b` pull, `d` doctor, `/` filter the log, `q` quit. Undo (`z`), abort (`a`) and shields off (`x`) ask for a second press. `syncalibur watch` is a smaller live list, and `watch --plain` prints plain lines.
+
+`syncalibur prompt` prints a short status such as `[⚡✓ IN SYNC]`, `[⚡↑ QUEUED 2]` or `[⚡○ OFF]` for your shell prompt, and nothing in repositories Syncalibur doesn't manage:
+
+```bash
+PROMPT_COMMAND='SYNC="$(syncalibur prompt --format=raw)"'   # bash
+PS1='\w $SYNC \$ '
+```
+
+When syncing fails, a terminal window opens with the details. For messages on your phone or in a chat, set up Telegram, Discord or Slack in `syncalibur.env` and try `syncalibur notify hello`. The same failure is reported once, then again after 6 hours, and you get one message when it is over.
 
 ---
 
 ## 📖 CLI Command Reference
 
-```text
-Developer Ergonomics & Flight Recorder:
-  syncalibur save [msg]             One-shot quicksave: secret scan + syntax check + AST commit + push
-  syncalibur undo [N]               Time Machine: safely revert N commits via soft reset (preserves working tree)
-  syncalibur redo [--list]          Re-apply an undone checkpoint (or list redo checkpoints)
-  syncalibur push [msg]             Alias to 'save' (one-shot quicksave & multi-remote push)
-  syncalibur commit [msg]           Local preflight check & commit (skips network push)
-  syncalibur check | preflight      Run pre-push inspection (syntax hold, secret shield, diff, proposed msg)
-  syncalibur checkpoint [list|save] List or create safety rollback checkpoints
-  syncalibur release [mode]         Automated SemVer bump, CHANGELOG generation & Git release tag
-  syncalibur version | -v           Print official release version & platform milestone
-  syncalibur tidy                   Squash unpushed local micro-commits into 1 clean conventional commit
-  syncalibur hook <install|status>  Install universal pre-commit & prepare-commit-msg Git hooks
+A command is about the repository you are in, or the one you name: `syncalibur status ~/notes`. `install`, `start`, `stop`, `restart` and `uninstall` are about the installed one.
 
-Autonomous Daemon & Fleet Control:
-  syncalibur install [path]         Configure OS auto-start, compile Go engine, link global CLI & start now
-  syncalibur status [path] [--static] Launch interactive cockpit (or static dashboard; auto-detects current repo)
-  syncalibur ui [path]              Launch interactive TrueColor cockpit & live log viewer
-  syncalibur watch [path]           Live monitor: pushes, pulls and conflicts as they happen
-  syncalibur mode [name]            Inspect or toggle operating architecture: autopilot | manual
-  syncalibur logs                   Stream live colorized telemetry
-  syncalibur fleet <subcmd>         Manage multi-repo fleet: status | add <path> | remove <path> | scan | start | stop
-  syncalibur doctor                 Run 12-point system diagnostic health check
-  syncalibur notify [msg]           Send an instant test notification to Telegram / Discord / Slack
-  syncalibur pr [base|--preview]    Open a structured Pull Request using Syncalibur's PR Template
-  syncalibur pull                   Trigger immediate bidirectional fetch, fast-forward or verified rebase
-  syncalibur abort                  Cancel a stuck merge/rebase and restore the pre-sync state
-  syncalibur resolve [--ours|--theirs]  Finish a conflicted sync by picking a side
-  syncalibur shield <on|off|status> Toggle the Secret Shield for this repository
-  syncalibur pause | resume         Pause or resume background auto-commits without stopping the service
-  syncalibur alert [--test]         Display full status + Sync Failed diagnostic report
-  syncalibur restart | stop | start Control background daemon lifecycle
-  syncalibur uninstall              Stop Syncalibur and remove OS auto-start service
+```text
+Save and sync:
+  save | push [msg]         Commit what is safe to commit, pull, push
+                              -m <msg>, --tidy (squash first), --no-shield (skip the checks once), --dry-run
+  commit [msg]              Commit only, no push
+  pull                      Get the remote's new commits, without overwriting your work
+  sync                      Ask the running daemon to sync now
+  pause | resume            Stop and restart auto-sync without stopping the daemon
+  mode [autopilot|manual]   Show or set the mode (--local: only on this machine, --global: the default)
+
+Check and protect:
+  check                     What would be committed, and what is held back (exit code 2: syntax, 3: secrets)
+  shield [on|off|status]    Secret and syntax checks of this repository
+  hook [install|uninstall]  Run the same check on every 'git commit'
+
+Go back:
+  undo [N]                  Take the last N commits off this branch and pause auto-sync; your files stay as they are
+  undo --revert [N]         Take the last N commits back with a new commit, also on the other machines
+  redo [N|--list]           Bring undone commits back
+  resolve                   Show conflicting files; --ours keeps your version, --theirs the remote's
+  abort                     Cancel a merge or rebase that is in progress
+  checkpoint [list|save]    List or create safety checkpoints
+  tidy                      Squash the commits that are not pushed yet into one
+
+Publish:
+  pr [base] [--preview]     Push a branch and open a pull request
+  release [bump]            Version, changelog and tag; bump: auto, major, minor, patch (--dry-run)
+
+Look:
+  status [--static]         Live dashboard (--static: print it once)
+  watch [--plain]           Live list of pushes, pulls and conflicts
+  logs                      Follow the log
+  prompt                    Short status for a shell prompt (--format=zsh|bash|tmux|raw, --short)
+  doctor                    Check the installation (exit code 1 when something is broken)
+  alert [--test]            Show the last failure, or try the alert out
+  notify [msg]              Send a test notification to Telegram or a webhook
+
+Service:
+  install [path]            Watch a repository and start with the system
+  start | stop | restart    Control the daemon of the installed repository
+  fleet <command>           Several repositories: status, add <path>, remove <path>, scan [dir], start, stop
+  uninstall                 Stop and remove the service
+  version                   Print the version
 ```
+
+An unknown command does nothing and exits with 2.
 
 ---
 
-## 🛡️ Team Repositories & CI/CD Protection (Autopilot vs Manual)
+## Configuration
 
-A common concern with Git auto-sync tools is: *"Will this spam my team's CI/CD pipelines and burn our GitHub Actions quota?"*
-
-Syncalibur eliminates this problem by allowing you to choose the exact automation persona **per-repository**:
-
-| Repository Type | Typical Projects | Recommended Setting | Behavior |
-| :--- | :--- | :--- | :--- |
-| **Personal / Sandbox** | `k8sfundamentals`, notes, study labs | `syncalibur mode autopilot` | 5s cognitive settle debounce, continuous zero-data-loss streaming to remote. |
-| **Team / Heavy CI Repos** | Corporate microservices, shared branches | `syncalibur mode manual` | Background auto-push is **disabled**. Daemon remains idle until you explicitly run `syncalibur save [msg]` or trigger sync via TUI `[s]`. |
-| **Hook-Only Protection** | Any repository | `syncalibur hook install` | **Zero background daemon.** Protects standard `git commit` commands with sub-15ms compiled Shannon Secret Shield and syntax validation. |
-
-To configure a repository for on-demand manual saves:
-```bash
-cd /path/to/team-project
-syncalibur mode manual
-```
-Or configure your multi-repo fleet list (`repos.list`):
-```text
-/home/user/k8sfundamentals [mode=autopilot]
-/home/user/corporate-api   [mode=manual]
-```
-
----
-
-## ⚙ Configuration (`syncalibur.env`)
-
-Configure Syncalibur globally or per-repository (via `.syncalibur` in any repo root):
+Your settings are in `syncalibur.env` in the install folder (`~/Syncalibur`). It is made from [`syncalibur.env.example`](syncalibur.env.example), which explains every setting. Run `syncalibur restart` after a change. The ones people change most:
 
 ```bash
-# Path to watch:
-SYNCALIBUR_REPO_PATH="."
-
-# Operating Mode: "autopilot" (continuous background stream) or "manual" (on-demand quicksave)
-SYNCALIBUR_MODE="autopilot"
-
-# Quiescent settle window (seconds) after typing stops before auto-committing:
-SYNCALIBUR_BURST_COOLDOWN=5
-
-# Bidirectional sync (fetches & safely rebases clean remote changes):
-SYNCALIBUR_BIDIRECTIONAL="true"
-SYNCALIBUR_PULL_INTERVAL=45
-
-# AST Semantic Conventional Commits:
-SYNCALIBUR_SEMANTIC_COMMITS="true"
-SYNCALIBUR_COMMIT_STYLE="conventional"
-
-# Optional local Ollama AI commit messages:
-SYNCALIBUR_AI_COMMIT="false"
-SYNCALIBUR_OLLAMA_MODEL="qwen2.5-coder:1.5b"
-
-# Multi-Channel Alert Notifications (Telegram / Discord / Slack):
-SYNCALIBUR_TELEGRAM_BOT_TOKEN=""
-SYNCALIBUR_TELEGRAM_CHAT_ID=""
-SYNCALIBUR_WEBHOOK_URL=""
+SYNCALIBUR_MODE="autopilot"           # or "manual"
+SYNCALIBUR_BIDIRECTIONAL="true"       # two-way; "false" = one-way
+SYNCALIBUR_PULL_INTERVAL=45           # two-way: seconds between looks at the remote
+SYNCALIBUR_DEBOUNCE_WAIT=5            # commit after this many quiet seconds
+SYNCALIBUR_BURST_COOLDOWN=5           # push this many seconds after the commit
+SYNCALIBUR_SYNC_BINARY="false"        # "true" also syncs images, PDFs and other binary files
+SYNCALIBUR_COMMIT_STYLE="conventional" # or "simple"
+SYNCALIBUR_ALERT_TERMINAL="true"      # open a window when syncing fails
+SYNCALIBUR_WEBHOOK_URL=""             # Discord, Slack or your own
 ```
 
----
+A repository can have its own `.syncalibur` file, with the short names:
 
-## ✚ Diagnostic Doctor (`syncalibur doctor`)
-
-Syncalibur includes a built-in 12-point diagnostic engine that audits your workstation environment:
-
-```text
-  ╭────────────────────────────────────────────────────────────────────────────────────────╮
-  │  ✚  S Y N C A L I B U R   D O C T O R   —   1 2 - P O I N T   D I A G N O S T I C S  │
-  ╰────────────────────────────────────────────────────────────────────────────────────────╯
-
-    [✓] Go Native Engine           : Compiled & active (syncalibur)
-    [✓] Filesystem Event Watcher   : Polling/inotify mode active
-    [✓] Git Repository State       : git version 2.43.0 • Working tree unlocked
-    [✓] Daemon Process             : Running (syncalibur)
-    [✓] OS Auto-Start Service      : systemd / launchd registered
-    [✓] Provider Authentication    : GitHub (gh+SSH) • GitLab (SSH)
-    [✓] Push Destinations          : Verified reachable
-    [✓] Self-Watching Updater      : Active (every 120s)
-    [✓] Global CLI Command         : ~/.local/bin/syncalibur linked
-    [✓] Telegram & Webhooks        : Diagnostic notification channels verified
-    [✓] Syntax & Secret Shield     : Active (Shannon entropy & lexical balance verified clean)
-    [✓] DevOps & GitOps Guard      : Active (Kubernetes ports, Dockerfile, Terraform verified)
-
-  ────────────────────────────────────────────────────────────────────────────────────────
-  Summary: 12 Passed  •  0 Warnings  •  0 Failures
+```bash
+MODE=manual
+BIDIRECTIONAL=false
+PULL_INTERVAL=300
 ```
+
+Everybody who can push can change this file. So it can set the mode, direction, times, remote name and commit style, but not the shields, tokens, webhooks, automatic pull requests or the creation of remotes.
 
 ---
 
 ## 🏛 Architecture
 
-Syncalibur is engineered for maximum performance, security, and developer ergonomics:
+A bash script (`syncalibur.sh`) is the command and the daemon. It calls git, waits for file changes, and commits, pulls and pushes. A small Go program (`cmd/syncalibur-engine`, standard library only) scans for secrets and syntax errors, writes commit messages and draws the dashboards. It is built on your machine during the installation.
 
-```
-Workstation File Changes
-         │
-         ▼
-[Filesystem Event Watcher] (inotifywait / fswatch / stat polling)
-         │
-         ▼ (5s cognitive settle debounce)
-[Preflight Security & Syntax Gate] (Compiled Go Core - Pure Standard Library)
-   ├── 1. Shannon Entropy Secret Shield (H >= 4.4 bit/char quarantine)
-   ├── 2. Universal Lexical Balance Gate (unclosed braces, conflict markers)
-   └── 3. Static DevOps Manifest Inspection (ports, Dockerfile, ConfigMaps)
-         │ (Clean)
-         ▼
-[AST & Function-Aware Conventional Commit]
-   └── Inspects AST / diff hunks: "feat(auth): update ValidateToken() (+12/-3)"
-         │
-         ├──► Record Time Machine Ref (refs/syncalibur/timeline/<epoch>)
-         │
-         ▼
-[Safe Multi-Remote Push Engine]  ◄──  [Bidirectional Pull Loop] (fetch → FF / merge-tree check → rebase | abort)
-   ├── Push to GitHub (main)
-   ├── Push to GitLab (main)
-   └── Push to Self-Hosted Remote (main)
-         │ (If Offline)
-         └──► Offline Shield: Queue commits locally, flush on TCP reconnect
-```
+On a small Linux test machine, with a repository of a few files, the idle daemon used about 2% of one CPU core and 17 MB of memory. An edit reached the remote after about 11 seconds, most of it the two waiting times above.
 
-- **Zero External Dependencies:** Built with 100% Go standard library (`go/parser`, `go/ast`, `crypto/sha256`, `math`, `net`, `os/exec`).
-- **Archive Notice:** The legacy 4-mode experimentation matrix (`developer`, `devops`, `pr`, `instant-push`) is preserved in the [`archive/multi-mode-system`](https://github.com/YusufKaya00/Syncalibur/tree/archive/multi-mode-system) branch for historical reference.
+The log and all state are in the repository's `.git` folder (`syncalibur.*`), so they are never committed.
+
+### How it's tested
+
+- `go test ./...` covers the engine: secret and syntax scan, file lists, commit messages, dashboards, releases.
+- The scripts in `tests/` run the real program in throwaway home folders with local remotes: `commit.sh` (what gets committed), `sync.sh` (pull, push, the daemon), `cli.sh` (each command), `lifecycle.sh` (start, stop, services, fleet), `install.sh` (the installer) and `e2e.sh` (two machines and one remote, with crashes and conflicts).
+- They run on Linux. macOS and Windows are supported, but the shell tests don't run there.
 
 ---
 
 ## 🤝 Contributing
 
-Contributions, issues, and feature requests are welcome!
-Please check the [Contributing Guidelines](CONTRIBUTING.md) and open a pull request.
-
----
+Bug reports, ideas and pull requests are welcome; see the [Contributing Guidelines](CONTRIBUTING.md). Changes are listed in the [Changelog](CHANGELOG.md).
 
 ## 📜 License
 
-Licensed under the [MIT License](LICENSE). Copyright © 2026 Yusuf Kaya.
+[MIT](LICENSE). Copyright © 2026 Yusuf Kaya.
