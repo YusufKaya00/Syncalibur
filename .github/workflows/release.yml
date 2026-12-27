@@ -35,15 +35,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      BUMP: ${{ inputs.bump }}
-      DRY_RUN: ${{ inputs.dry_run }}
+      TARGETS: linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
     steps:
+      - name: Release Only from the Default Branch
+        if: ${{ !inputs.dry_run && github.ref_name != github.event.repository.default_branch }}
+        run: |
+          echo "::error::Start this workflow on the default branch, or as a dry run."
+          exit 1
+
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0 # the changelog needs all tags and commits
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -56,13 +59,21 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+      # Everything that can fail without leaving a tag behind comes before the bump
       - name: Test
         run: |
           go vet ./...
           go test ./...
+          for target in ${TARGETS}; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -o /dev/null ./cmd/syncalibur-engine
+          done
 
       # Pushes commit and tag to main together or fails. Branch protection has to let github-actions[bot] through.
       - name: Bump, Tag and Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ inputs.bump }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           before="$(git rev-parse HEAD)"
           flags=(--draft)
@@ -79,7 +90,7 @@ jobs:
         if: env.TAG != ''
         run: |
           mkdir -p dist
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+          for target in ${TARGETS}; do
             os="${target%/*}" arch="${target#*/}" ext=""
             [[ "${os}" != windows ]] || ext=".exe"
             CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="-s -w" \
@@ -88,8 +99,11 @@ jobs:
           ./dist/syncalibur-engine_linux_amd64 version | grep -F "${TAG}"
           (cd dist && sha256sum syncalibur-engine_* > checksums.txt)
 
+      # Until here the release is a draft. If this step fails, attach dist/ by hand and publish it
       - name: Publish
         if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${TAG}" dist/* --clobber
           gh release edit "${TAG}" --draft=false
