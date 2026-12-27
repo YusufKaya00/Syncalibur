@@ -4091,6 +4091,10 @@ blocked_by_name() {
       *.example | *.sample | *.template | *.dist | *.default | *.skel) ;;
       *)
         for pattern in "${SENSITIVE_PATTERNS[@]}"; do
+          # Most don't match, and calling a function for each file and pattern takes seconds with thousands of files
+          # shellcheck disable=SC2053
+          [[ "${name}" == ${pattern} || "${path}" == ${pattern} || "${path}" == *"${pattern}"* ||
+            ( "${pattern}" == */* && "${path}" == ${pattern%/}/* ) ]] || continue
           matches_sensitive "${path}" "${pattern}" || continue
           # The texts of a login page, not Composer's or a CLI's saved login
           [[ "${pattern}" == auth.json && "${name}" == *auth.json && "/${path}" =~ /(locales?|i18n|langs?|languages|translations|messages)/ ]] && continue
@@ -4126,7 +4130,8 @@ in_sensitive_folder() {
       segment="${rest%%/*}"
       rest="${rest#*/}"
       for pattern in "${SENSITIVE_PATTERNS[@]}"; do
-        looks_sensitive "${segment}" "${pattern}" && { SENSITIVE_FOLDER_PATTERN="${pattern}"; break; }
+        # shellcheck disable=SC2053
+        [[ "${segment}" == ${pattern} || "${segment}" == *"${pattern}"* ]] && looks_sensitive "${segment}" "${pattern}" && { SENSITIVE_FOLDER_PATTERN="${pattern}"; break; }
       done
     done
   fi
