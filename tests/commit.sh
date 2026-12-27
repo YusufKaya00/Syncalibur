@@ -315,7 +315,8 @@ test_unreadable_file() {
   echo x > a.md
   commits 0
   expect "a.md is missing" in_head a.md
-  expect "the failed 'git add' is not reported" logged "'git add' failed"
+  expect "the file is not named" logged "'locked.md'"
+  expect "it is called a credential" not logged "credential detected"
 }
 
 # ------------------------------------------------------------------ files that are not synced

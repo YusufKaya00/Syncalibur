@@ -232,3 +232,19 @@ func TestVersionIgnoresTheCurrentProject(t *testing.T) {
 		t.Errorf("version prints %q", out)
 	}
 }
+
+func TestReleaseTakesTheUnreleasedNotes(t *testing.T) {
+	old := "# Changelog\n\nIntro.\n\n## [Unreleased]\n\n### Data safety\n- By hand.\n\n## [v1.0.0] - 2026-01-01\n\n- old\n"
+	rest, section := takeUnreleased(old, "## [v1.1.0] - 2026-02-02\n\n### Fixes\n- generated\n")
+	got := insertChangelogSection(rest, section)
+	want := "# Changelog\n\nIntro.\n\n## [v1.1.0] - 2026-02-02\n\n### Data safety\n- By hand.\n\n### Fixes\n- generated\n\n## [v1.0.0] - 2026-01-01\n\n- old\n"
+	if got != want {
+		t.Errorf("got\n%s", got)
+	}
+	// Without such a section, or with an empty one, nothing is added
+	for _, text := range []string{"# Log\n\n## v1\n- a\n", "# Log\n\n## Unreleased\n\n## v1\n- a\n"} {
+		if rest, section := takeUnreleased(text, "## v2\n\n- b\n"); rest != "# Log\n\n## v1\n- a\n" || section != "## v2\n\n- b\n" {
+			t.Errorf("%q became %q and %q", text, rest, section)
+		}
+	}
+}

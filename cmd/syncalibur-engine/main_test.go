@@ -38,7 +38,7 @@ func TestDetectSecretsInFile(t *testing.T) {
 
 	// 2. File with AWS Key
 	awsFile := filepath.Join(tmpDir, "aws.txt")
-	_ = os.WriteFile(awsFile, []byte("AWS_KEY=AKIA1234567890ABCDEF\n"), 0644)
+	_ = os.WriteFile(awsFile, []byte("AWS_KEY=AKIA"+"1234567890ABCDEF\n"), 0644)
 	if hasSecret, _ := detectSecretsInFile(awsFile); !hasSecret {
 		t.Errorf("expected AWS key to be detected")
 	}

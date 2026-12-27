@@ -24,6 +24,8 @@ var (
 	conventionalSubject = regexp.MustCompile(`^([a-zA-Z0-9_-]+)(?:\(([^)]+)\))?(!)?:\s*(.*)$`)
 	breakingFooter      = regexp.MustCompile(`(?m)^BREAKING[ -]CHANGE: `)
 	releaseTag          = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
+	changelogHeading    = regexp.MustCompile(`(?m)^## `)
+	changelogUnreleased = regexp.MustCompile(`(?mi)^## \[?unreleased\]?[^\n]*(\n|$)`)
 	changelogVersion    = regexp.MustCompile(`(?m)^## \[?v?\d`)
 	engineVersionConst  = regexp.MustCompile(`(?m)^(\s*SyncaliburVersion\s*=\s*)"(v[^"]+)"`)
 	scriptVersionConst  = regexp.MustCompile(`(?m)^(SYNCALIBUR_PLATFORM_VERSION=)"(v[^"]+)"`)
@@ -217,6 +219,25 @@ func generateChangelog(version, date string, commits []CommitInfo, commitURL str
 	}
 
 	return sb.String()
+}
+
+// takeUnreleased moves what was written by hand under "## [Unreleased]" to the top of the new version's section.
+func takeUnreleased(old, section string) (rest, merged string) {
+	at := changelogUnreleased.FindStringIndex(old)
+	if at == nil {
+		return old, section
+	}
+	end := len(old)
+	if next := changelogHeading.FindStringIndex(old[at[1]:]); next != nil {
+		end = at[1] + next[0]
+	}
+	notes := strings.TrimSpace(old[at[1]:end])
+	rest = old[:at[0]] + old[end:]
+	title, generated, _ := strings.Cut(strings.TrimSpace(section), "\n")
+	if notes == "" {
+		return rest, section
+	}
+	return rest, title + "\n\n" + notes + "\n\n" + strings.TrimSpace(generated) + "\n"
 }
 
 // insertChangelogSection puts the newest version above the older ones and below the introduction.
@@ -543,7 +564,15 @@ func runRelease(repoRoot string, opt releaseOptions) error {
 	if r.query("rev-parse", "--verify", "-q", "refs/tags/"+next) != "" {
 		return fmt.Errorf("the tag %s exists already", next)
 	}
-	section := generateChangelog(next, time.Now().Format("2006-01-02"), commits, r.hosted.CommitURL)
+	changelog := fileEdit{path: "CHANGELOG.md"}
+	switch data, err := os.ReadFile(filepath.Join(r.root, changelog.path)); {
+	case err == nil:
+		changelog.old, changelog.existed = data, true
+	case !os.IsNotExist(err):
+		return err
+	}
+	history, section := takeUnreleased(string(changelog.old),
+		generateChangelog(next, time.Now().Format("2006-01-02"), commits, r.hosted.CommitURL))
 
 	if opt.DryRun {
 		if current == "" {
@@ -562,14 +591,7 @@ func runRelease(repoRoot string, opt releaseOptions) error {
 	if err != nil {
 		return err
 	}
-	changelog := fileEdit{path: "CHANGELOG.md"}
-	switch data, err := os.ReadFile(filepath.Join(r.root, changelog.path)); {
-	case err == nil:
-		changelog.old, changelog.existed = data, true
-	case !os.IsNotExist(err):
-		return err
-	}
-	changelog.new = []byte(insertChangelogSection(string(changelog.old), section))
+	changelog.new = []byte(insertChangelogSection(history, section))
 	edits = append(edits, changelog)
 	paths := make([]string, len(edits))
 	for i, e := range edits {

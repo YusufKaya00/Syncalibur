@@ -195,7 +195,7 @@ Git config: `syncalibur.mode`, `syncalibur.<remote>.seenurl`.
 | `SYNCALIBUR_COMMIT_STYLE` | `conventional` | ✓ | or `simple` |
 | `SYNCALIBUR_SMART_STAGING` | `true` | ✓ | Separate commits per concern |
 | `SYNCALIBUR_AUTO_TIDY` | `false` | ✓ | Squash unpushed commits before a push |
-| `SYNCALIBUR_TIDY_THRESHOLD` | `999` | ✓ | From this many commits on (at least 2) |
+| `SYNCALIBUR_TIDY_THRESHOLD` | `3` | ✓ | From this many commits on (at least 2); also what `AUTO_PR="burst"` counts |
 | `SYNCALIBUR_AUTO_PR` | `false` | | `true`, or `burst` (from the threshold on) |
 | `SYNCALIBUR_AI_COMMIT` | `false` | | Commit messages by a local Ollama model |
 | `SYNCALIBUR_OLLAMA_MODEL` | `qwen2.5-coder:1.5b` | | Its name |

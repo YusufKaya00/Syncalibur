@@ -999,14 +999,60 @@ test_sync_and_pause() {
 }
 
 test_prompt() {
+  # A repository that was never synced by Syncalibur stays out of the prompt
   ok "${A}" prompt --format=raw
-  [[ -n "${OUT}" ]] || die "nothing in a repository"
+  [[ -z "${OUT}" ]] || die "a prompt for an unmanaged repository: ${OUT}"
+  echo x > "${A}/n.md"
+  ok "${A}" save
+  ok "${A}" prompt --format=raw
+  [[ -n "${OUT}" ]] || die "nothing in a managed repository"
   mkdir "${S}/plain"
   ok "${S}/plain" prompt --format=raw
   [[ -z "${OUT}" ]] || die "another repository's state is shown"
 }
 
+test_status_without_a_remote() {
+  git -C "${A}" remote remove origin
+  ok "${A}" status --static
+  says "ONLY ON THIS COMPUTER"
+  silent_on "IN SYNC"
+}
+
+test_checkpoint_list_shows_only_checkpoints() {
+  commit "${B}" b.txt b
+  push "${B}"
+  echo a > "${A}/a.txt"
+  ok "${A}" save
+  expect "setup: no bookkeeping refs" git -C "${A}" show-ref --verify -q refs/syncalibur/pre-pull
+  ok "${A}" checkpoint list
+  says "auto-commit"
+  silent_on " other "
+  silent_on "pre-pull"
+}
+
+test_check_lists_reasons_under_their_heading() {
+  secret > "${A}/aws.txt"
+  printf '{\n' > "${A}/b.json"
+  fails 3 "${A}" check
+  [[ "$(grep -n 'aws.txt: ' <<< "${OUT}" | cut -d: -f1 | head -n 1)" -lt "$(grep -n 'SYNTAX' <<< "${OUT}" | cut -d: -f1 | head -n 1)" ]] \
+    || die "the reason for the secret is not under its own heading"
+}
+
+test_one_way_push_after_somebody_else() {
+  echo 'SYNCALIBUR_BIDIRECTIONAL=false' >> "${SYNCALIBUR_CONFIG}"
+  commit "${B}" b.txt b
+  push "${B}"
+  echo a > "${A}/a.txt"
+  fails 1 "${A}" save
+  expect "the way out is not named" grep -q "syncalibur pull" "${A}/.git/syncalibur.push_state"
+}
+
 # ------------------------------------------------------------------ pull, pr, release
+
+test_release_draft_option() {
+  ok "${A}" release minor --dry-run --draft
+  says "DRY RUN"
+}
 
 test_pull() {
   ok "${B}" pull

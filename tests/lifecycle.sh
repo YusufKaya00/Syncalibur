@@ -509,6 +509,27 @@ test_fleet_start_with_service() {
 
 # ------------------------------------------------------------------ service installation
 
+test_start_and_stop_with_a_path() {
+  app; repo "${S}/main"; config "${S}/main"; repo "${S}/other notes"; mkdir "${S}/plain"
+  sc start "${S}/other notes" >/dev/null 2>&1
+  expect "the named repository has no daemon" running "${S}/other notes"
+  expect "the configured one was started" not running "${S}/main"
+  sc stop "${S}/other notes" >/dev/null 2>&1
+  expect "still running" not running "${S}/other notes"
+  local bad
+  for bad in "start --foo" "start ${S}/plain" "start ${S}/nowhere" "stop a b" "uninstall --foo" "uninstall ${S}/main"; do
+    # shellcheck disable=SC2086
+    sc ${bad} >/dev/null 2>&1
+    expect "'${bad}' is accepted" test $? -eq 2
+  done
+}
+
+test_vanished_repository_leaves_nothing_behind() {
+  app; repo "${S}/r"; config "${S}/r"
+  in_script 'mv "${REPO_ROOT}" "${REPO_ROOT}.away"; record_push_state FAILED x; record_sync_failure a b c origin main; ensure_go_engine'
+  expect "a lone .git folder was created" not test -e "${S}/r"
+}
+
 test_install_cron() {
   app; repo "${S}/r"
   echo '@reboot x start # syncalibur:syncalibur-work' > "${HOME}/crontab"

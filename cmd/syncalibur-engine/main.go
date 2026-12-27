@@ -2,13 +2,14 @@
 // Syncalibur Go Engine (cmd/syncalibur-engine/main.go)
 // ------------------------------------------------------------------------------
 // High-performance, zero-dependency Go engine powering Syncalibur's:
-//   1. High-Definition TrueColor Terminal Emblem Renderer (`render-logo`)
-//   2. AST-Aware Semantic Conventional Commit Generator (`commit-msg`)
-//   3. Pre-flight Syntax Gate & Shannon Entropy Secret Shield (`preflight`)
-//   4. Multi-Repository Fleet Scanner & Parallel Status Probe (`fleet-scan`, `fleet-status`)
-//   5. 7-Day Commit Velocity Sparkline Generator (`sparkline`)
-//   6. First-Class Telegram Bot & Multi-Channel Webhook Dispatcher (`webhook`, `telegram`)
-//   7. Two-Pane Interactive Live TUI with Scrollable Logs (`ui`)
+//  1. High-Definition TrueColor Terminal Emblem Renderer (`render-logo`)
+//  2. AST-Aware Semantic Conventional Commit Generator (`commit-msg`)
+//  3. Pre-flight Syntax Gate & Shannon Entropy Secret Shield (`preflight`)
+//  4. Multi-Repository Fleet Scanner & Parallel Status Probe (`fleet-scan`, `fleet-status`)
+//  5. 7-Day Commit Velocity Sparkline Generator (`sparkline`)
+//  6. First-Class Telegram Bot & Multi-Channel Webhook Dispatcher (`webhook`, `telegram`)
+//  7. Two-Pane Interactive Live TUI with Scrollable Logs (`ui`)
+//
 // ==============================================================================
 package main
 
@@ -37,7 +38,6 @@ import (
 	"sync"
 	"time"
 )
-
 
 // ANSI colour palette, chosen once at startup by colorDepth():
 // 24-bit, nearest xterm-256 cell, or empty for pipes / NO_COLOR / TERM=dumb.
@@ -1910,17 +1910,18 @@ func runPreflightWith(opts preflightOptions) (int, string) {
 		return scanFailed(opts, err)
 	}
 
-	var syntaxErrors, quarantinedFiles, files, details []string
+	var syntaxErrors, quarantinedFiles, files, details, secretLines, holdLines []string
 	for i, it := range items {
 		files = append(files, it.path)
 		if f := scan.findings[i]; f.secret != "" {
 			quarantinedFiles = append(quarantinedFiles, it.path)
-			details = append(details, displayPath(it.path)+": "+f.secret)
+			secretLines = append(secretLines, displayPath(it.path)+": "+f.secret)
 		} else if f.hold != "" {
 			syntaxErrors = append(syntaxErrors, it.path)
-			details = append(details, holdDetail(it.path, f.hold))
+			holdLines = append(holdLines, holdDetail(it.path, f.hold))
 		}
 	}
+	details = append(append(details, secretLines...), holdLines...)
 	for file, list := range map[string][]string{opts.quarantineFile: quarantinedFiles, opts.holdFile: syntaxErrors} {
 		if file != "" {
 			if err := writeNULList(file, list); err != nil {
@@ -1982,8 +1983,8 @@ func runPreflightWith(opts preflightOptions) (int, string) {
 	var sb strings.Builder
 	if len(quarantinedFiles) > 0 {
 		sb.WriteString(fmt.Sprintf("%s%s %sQUARANTINED FILES (%d)%s\n", cRed, iconShield, cBold, len(quarantinedFiles), cReset))
-		for _, q := range quarantinedFiles {
-			sb.WriteString(fmt.Sprintf("  %s%s%s %s\n", cRed, iconCross, cReset, displayPath(q)))
+		for _, line := range secretLines {
+			sb.WriteString(fmt.Sprintf("  %s%s%s %s\n", cRed, iconCross, cReset, line))
 		}
 	}
 	if len(syntaxErrors) > 0 {
@@ -1991,8 +1992,8 @@ func runPreflightWith(opts preflightOptions) (int, string) {
 			sb.WriteString("\n")
 		}
 		sb.WriteString(fmt.Sprintf("%s%s %sSYNTAX / CONFLICT ERRORS DETECTED (%d)%s\n", cAmber, iconWarn, cBold, len(syntaxErrors), cReset))
-		for _, s := range syntaxErrors {
-			sb.WriteString(fmt.Sprintf("  %s%s%s %s\n", cAmber, iconCross, cReset, displayPath(s)))
+		for _, line := range holdLines {
+			sb.WriteString(fmt.Sprintf("  %s%s%s %s\n", cAmber, iconCross, cReset, line))
 		}
 	}
 	if len(devopsIssues) > 0 {
@@ -2018,14 +2019,8 @@ func runPreflightWith(opts preflightOptions) (int, string) {
 			}
 		}
 	}
-	for _, d := range details {
-		if !strings.HasPrefix(d, "[") {
-			sb.WriteString(fmt.Sprintf("    %s%s %s%s\n", cSlate, iconChevron, d, cReset))
-		}
-	}
 	return exitCode, sb.String()
 }
-
 
 // ==============================================================================
 // 3b. Smart Staging Partition Engine (`smart-stage`)

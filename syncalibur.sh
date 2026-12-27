@@ -100,21 +100,10 @@ file_signature() {
 atomic_write_file() {
   local target_file="$1"
   local content="$2"
-  local dir_name
-  dir_name="$(dirname "${target_file}")"
-  mkdir -p "${dir_name}" 2>/dev/null || true
+  # No mkdir: a repository that was just moved away or unmounted must not come back as a lone .git folder
   local tmp_file="${target_file}.tmp.$$.${RANDOM}"
   if printf '%s\n' "${content}" > "${tmp_file}" 2>/dev/null; then
     mv -f "${tmp_file}" "${target_file}" 2>/dev/null || rm -f "${tmp_file}" 2>/dev/null || true
-  fi
-}
-
-safe_sed_i() {
-  local expr="$1" file="$2"
-  if [[ "${STAT_FLAVOR}" == "gnu" ]]; then
-    sed -i -E "${expr}" "${file}"
-  else
-    sed -i '' -E "${expr}" "${file}"
   fi
 }
 
@@ -709,6 +698,27 @@ derive_settings() {
 }
 derive_settings
 
+# 'start', 'stop' and 'restart' with a folder mean the daemon of that repository, like 'fleet start' does for its list
+case "${1:-}" in
+  start | stop | restart | uninstall)
+    for arg in "${@:2}"; do
+      case "${arg}" in
+        -h | --help) break ;;
+        -*) echo "✕ Unknown option '${arg}' for '$1'." >&2; exit 2 ;;
+      esac
+      if [[ "$1" == "uninstall" ]] || (( $# > 2 )); then
+        echo "✕ '$1' does not know '${arg}'. Usage: syncalibur $1$([[ "$1" == "uninstall" ]] || echo " [repo path]")" >&2
+        exit 2
+      fi
+      if ! service_repo="$(git -C "$(normalize_path_input "${arg}")" rev-parse --show-toplevel 2>/dev/null)"; then
+        echo "✕ '${arg}' is not a git repository." >&2
+        exit 2
+      fi
+      SYNCALIBUR_REPO_PATH="${service_repo}" exec "${BASH}" "${SCRIPT_PATH}" "$1"
+    done
+    ;;
+esac
+
 # Which repository is this command about?
 #   1. an explicit path argument      syncalibur status ~/notes
 #   2. the repository you are in      cd ~/notes && syncalibur save
@@ -1055,6 +1065,11 @@ get_push_status_summary() {
     esac
   fi
 
+  if [[ -z "$(get_push_urls "${remote}")" && "${target_repo}" == "${REPO_ROOT}" ]]; then
+    echo -e "${C_AMBER}● ONLY ON THIS COMPUTER${C_RESET} ${C_SLATE}(no remote; add one: git remote add origin <url>)${C_RESET}"
+    return 0
+  fi
+
   if (( unpushed > 0 )); then
     echo -e "${C_AMBER}● QUEUED (${unpushed} unpushed commit(s) pending push)${C_RESET}"
     return 0
@@ -1115,24 +1130,21 @@ if [[ "${REMOTE_OVERRIDE}" == -* ]]; then
   REMOTE_OVERRIDE=""
 fi
 
-# Syncalibur Architecture: Unified Zero-Data-Loss Autopilot & Sentinel
 MODE="${SYNCALIBUR_MODE:-autopilot}"
 case "${MODE}" in
   manual | idle | sentinel)
     MODE="manual"
     BURST_COOLDOWN="${SYNCALIBUR_BURST_COOLDOWN:-0}"
-    TIDY_THRESHOLD="${SYNCALIBUR_TIDY_THRESHOLD:-999}"
-    AUTO_TIDY="${SYNCALIBUR_AUTO_TIDY:-false}"
-    AUTO_PR="${SYNCALIBUR_AUTO_PR:-false}"
     ;;
   *)
     MODE="autopilot"
     BURST_COOLDOWN="${SYNCALIBUR_BURST_COOLDOWN:-5}"
-    TIDY_THRESHOLD="${SYNCALIBUR_TIDY_THRESHOLD:-999}"
-    AUTO_TIDY="${SYNCALIBUR_AUTO_TIDY:-false}"
-    AUTO_PR="${SYNCALIBUR_AUTO_PR:-false}"
     ;;
 esac
+AUTO_TIDY="${SYNCALIBUR_AUTO_TIDY:-false}"
+AUTO_PR="${SYNCALIBUR_AUTO_PR:-false}"
+# How many unpushed commits make a burst, for the two settings above
+TIDY_THRESHOLD="${SYNCALIBUR_TIDY_THRESHOLD:-3}"
 
 DEFAULT_SENSITIVE_PATTERNS='.env .env.* *.tfstate *.tfstate.* *.tfvars *.tfvars.json credentials.json client_secret*.json service-account*.json service_account*.json *serviceaccount*.json azureProfile.json *.pem *.key *.p12 *.pfx *.pkcs12 *.jks *.keystore id_rsa* id_ecdsa* id_ed25519* id_dsa* *.asc secring.gpg *.kdbx kubeconfig *.kubeconfig *.ovpn *.tblk auth.json .netrc .npmrc .pypirc *.htpasswd *.dump *.rdb *.bak *.backup'
 EFFECTIVE_SENSITIVE="${SYNCALIBUR_SENSITIVE_PATTERNS-${AUTO_SYNC_SENSITIVE_PATTERNS-${DEFAULT_SENSITIVE_PATTERNS}}}"
@@ -1148,7 +1160,7 @@ COMMIT_TIMEOUT="${SYNCALIBUR_COMMIT_TIMEOUT:-300}"
 [[ "${COMMIT_TIMEOUT}" =~ ^[0-9]+$ ]] || COMMIT_TIMEOUT=300
 
 number_setting BURST_COOLDOWN SYNCALIBUR_BURST_COOLDOWN "${BURST_COOLDOWN}" 5 0
-number_setting TIDY_THRESHOLD SYNCALIBUR_TIDY_THRESHOLD "${TIDY_THRESHOLD}" 999 2
+number_setting TIDY_THRESHOLD SYNCALIBUR_TIDY_THRESHOLD "${TIDY_THRESHOLD}" 3 2
 MAX_FILE_BYTES=$(( MAX_FILE_SIZE_MB * 1024 * 1024 ))
 
 export GIT_TERMINAL_PROMPT=0
@@ -1812,7 +1824,7 @@ print_syncalibur_dashboard() {
   cfg_short="${cfg_short/#${HOME}/~}"
   watch_short="${WATCH_PATH/#${HOME}/~}"
 
-  local title_text="  S Y N C A L I B U R ${SYNCALIBUR_PLATFORM_VERSION}  •  Zero-Data-Loss Git Sentinel"
+  local title_text="  S Y N C A L I B U R ${SYNCALIBUR_PLATFORM_VERSION}  •  Git Autopilot, One Way or Both"
   local vis_len=${#title_text}
   local pad_len=$(( 70 - vis_len ))
   local pad=""
@@ -1822,7 +1834,7 @@ print_syncalibur_dashboard() {
 
   local -a info_lines=(
     "${C_GOLD}╭──────────────────────────────────────────────────────────────────────╮${C_RESET}"
-    "${C_GOLD}│${C_RESET}  ${C_GOLD}${C_BOLD}S Y N C A L I B U R${C_RESET} ${C_GREEN}${SYNCALIBUR_PLATFORM_VERSION}${C_RESET}  ${C_SLATE}•${C_RESET}  ${C_CYAN}Zero-Data-Loss Git Sentinel${C_RESET}${pad}${C_GOLD}│${C_RESET}"
+    "${C_GOLD}│${C_RESET}  ${C_GOLD}${C_BOLD}S Y N C A L I B U R${C_RESET} ${C_GREEN}${SYNCALIBUR_PLATFORM_VERSION}${C_RESET}  ${C_SLATE}•${C_RESET}  ${C_CYAN}Git Autopilot, One Way or Both${C_RESET}${pad}${C_GOLD}│${C_RESET}"
     "${C_GOLD}╰──────────────────────────────────────────────────────────────────────╯${C_RESET}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}Status    :${C_RESET} ${state_str}  ${C_SLATE}•${C_RESET}  ${engine_badge}"
     "  ${C_GOLD}◈${C_RESET} ${C_BOLD}OS / Svc  :${C_RESET} ${C_WHITE}${OS_KERNEL} (${SERVICE_BACKEND})${C_RESET}  ${C_SLATE}•${C_RESET}  ${autostart_str}"
@@ -2015,7 +2027,7 @@ diagnose_failure_hint() {
   elif grep -qiE 'Repository not found|project you were looking for could not be found' <<< "${raw}"; then
     echo "Remote repository does not exist or account lacks access. Authenticate 'gh auth login' or 'glab auth login' for auto-creation."
   elif grep -qiE 'CONFLICT|Merge conflict|rebase' <<< "${raw}"; then
-    echo "Merge conflict detected between remote and local commits. Syncalibur cleanly aborted the rebase; resolve manually with 'git pull --rebase'."
+    echo "Merge conflict detected between remote and local commits. Nothing was changed. See both versions and choose: syncalibur resolve"
   elif grep -qiE 'fetch first|non-fast-forward|rejected.*main|rejected.*master' <<< "${raw}"; then
     echo "Remote has new commits. Run 'syncalibur pull' or 'git pull --rebase'."
   elif grep -qiE 'GH001: Large files detected|exceeds GitHub.*file size limit|pack exceeds maximum allowed size' <<< "${raw}"; then
@@ -2036,7 +2048,6 @@ record_sync_failure() {
   targets="$(describe_push_targets_inline "${remote}")"
   hint="$(diagnose_failure_hint "${details} ${reason}")"
 
-  mkdir -p "$(dirname "${FAIL_REPORT_FILE}")" 2>/dev/null || true
   # Line 4 is the reason: one line, whatever git printed
   {
     printf '%s\n' "${ts}"
@@ -2170,6 +2181,10 @@ trigger_failure_alert() {
 
   [[ "${ALERT_TERMINAL}" == "true" ]] || return 0
 
+  # The cooldown below is for windows only: a different problem that starts right after the first is still told
+  mark_alert_sent "${key}" "${stage}"
+  send_desktop_alert "Syncalibur — Issue Detected ($(basename "${REPO_ROOT}"))" "$(mask_sensitive_text "${public_reason}")" || true
+
   local now last_ts=0
   now="$(date +%s)"
   if [[ -f "${ALERT_STATE_FILE}" ]]; then
@@ -2180,10 +2195,6 @@ trigger_failure_alert() {
     return 0
   fi
   printf '%s\n' "${now}" > "${ALERT_STATE_FILE}" 2>/dev/null || true
-
-  mark_alert_sent "${key}" "${stage}"
-
-  send_desktop_alert "Syncalibur — Issue Detected ($(basename "${REPO_ROOT}"))" "$(mask_sensitive_text "${public_reason}")" || true
 
   if [[ "${SYNCALIBUR_BACKGROUND:-0}" != "1" && -t 1 ]]; then
     return 0
@@ -2326,7 +2337,7 @@ cmd_alert() {
     local reply=""
     # Held while the window waits, so the daemon does not stack another one on top
     exec 8> "${ALERT_LOCK_FILE}"
-    command -v flock >/dev/null 2>&1 && flock -n 8
+    command -v flock >/dev/null 2>&1 && flock -w 2 8
     read -r reply || true
     exec 8>&-
     if [[ "${reply}" =~ ^[Xx]$ ]]; then
@@ -3885,19 +3896,6 @@ changed_paths() {
   done < <(git --literal-pathspecs status --porcelain -z -uall -- "${SCOPE}" 2>/dev/null)
 }
 
-# Is there a change that the last commit_changes of this process did not look at and leave behind on purpose?
-has_committable_changes() {
-  local entry xy
-  while IFS= read -r -d '' entry; do
-    xy="${entry:0:2}"
-    if [[ "${xy}" == R* || "${xy}" == C* ]]; then
-      IFS= read -r -d '' _
-    fi
-    [[ "${SKIPPED_PATHS}" == *$'\002'"${entry:3}"$'\002'* ]] || return 0
-  done < <(git --literal-pathspecs status --porcelain -z -uall --ignore-submodules=dirty -- "${SCOPE}" 2>/dev/null)
-  return 1
-}
-
 # blocked_by_name <path>: sets BLOCK_REASON if the name alone keeps a file out of git. A pattern means a whole name: the
 # file's own or, for sensitive ones, also that of a folder above it. With a slash it means a path. Never part of a name.
 BLOCK_REASON=""
@@ -4110,12 +4108,16 @@ announce_holds() {
   ANNOUNCED_HOLD="${key}"
 
   for f in ${QUARANTINED[@]+"${QUARANTINED[@]}"}; do
-    log "⛨ [SECRET SHIELD] Quarantined '$(printable "${f}")' (credential detected; excluded from commit, other files keep syncing)"
+    f="$(printable "${f}")"
+    detail="credential detected"
+    grep -qsF -- "${f}: could not be scanned" "$1" && detail="it cannot be read, so it could not be scanned"
+    log "⛨ [SECRET SHIELD] Quarantined '${f}' (${detail}; excluded from commit, other files keep syncing)"
   done
   for f in ${HELD[@]+"${HELD[@]}"}; do
     f="$(printable "${f}")"
     detail="$(LC_ALL=C sed $'s/\x1b\\[[0-9;]*m//g' "$1" 2>/dev/null | grep -F -m 1 -- "${f}:")"
     detail="${detail#*"${f}:"}"
+    [[ "${detail}" != [0-9]* ]] || detail="line ${detail}"
     log "▲ [SYNTAX HOLD] '${f}' looks unfinished${detail:+ (${detail# })}; holding it back, other files keep syncing"
   done
 
@@ -4671,20 +4673,10 @@ pushed_ref() {
   echo "refs/syncalibur/pushed/${id:0:16}/$2"
 }
 
-# The push state after everything went out; files held back by a shield stay visible
-record_synced() {
-  record_push_state "IN_SYNC" "$1" "${REPO_ROOT}"
-  record_held_files || true
-}
-
+# The push state while files are held back; 1 = none are
 record_held_files() {
-  if [[ -n "${QUARANTINED[*]-}" ]]; then
-    record_push_state "BLOCKED_SHIELD" "${#QUARANTINED[@]} file(s) held back, the rest syncs" "${REPO_ROOT}"
-  elif [[ -n "${HELD[*]-}" ]]; then
-    record_push_state "BLOCKED_SYNTAX" "${#HELD[@]} file(s) held back, the rest syncs" "${REPO_ROOT}"
-  else
-    return 1
-  fi
+  (( ${#QUARANTINED[@]} + ${#HELD[@]} > 0 )) || return 1
+  record_push_state "$(hold_state)" "$(hold_details)"
 }
 
 # push_to <remote or url> <branch>: one git push
@@ -4742,7 +4734,7 @@ push_changes() {
   NO_REMOTE_TOLD=0
 
   if [[ "$(git rev-parse -q --verify "refs/syncalibur/pr/${branch}")" == "$(git rev-parse -q --verify "refs/heads/${branch}")" ]]; then
-    record_synced "waiting in a pull request"
+    record_push_state "IN_SYNC" "waiting in a pull request"
     return 0
   fi
 
@@ -4796,7 +4788,7 @@ push_changes() {
     if (( rc && first )); then
       if grep -qiE 'GH006|protected branch|Required status check|At least 1 approving review' <<< "${RUN_OUTPUT}"; then
         if push_as_pull_request "$(get_fetch_remote "${remote}")" "${branch}" "${last_commit_msg}"; then
-          record_synced "Pull Request for '${branch}' opened"
+          record_push_state "IN_SYNC" "Pull Request for '${branch}' opened"
           return 0
         fi
       elif [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
@@ -4837,6 +4829,9 @@ push_changes() {
         summary="it has commits that the others don't have"
       else
         summary="$(push_error_summary "${RUN_OUTPUT}")"
+      fi
+      if [[ "${BIDIRECTIONAL_SYNC}" != "true" ]] && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+        summary="another computer pushed first, and pulling is switched off here; 'syncalibur pull' gets those commits"
       fi
       failed="${failed:+${failed}; }${name}: ${summary}"
       failed_count=$(( failed_count + 1 ))
@@ -4882,7 +4877,7 @@ push_changes() {
     git config "branch.${branch}.merge" "refs/heads/${branch}"
   fi
   clear_sync_failure
-  record_synced "${targets_desc}"
+  record_push_state "IN_SYNC" "${targets_desc}"
   log "✓ Push succeeded (${targets_desc})."
   send_webhook_notification "success" "✓ Syncalibur Push Succeeded ($(basename "${REPO_ROOT}"))" "${last_commit_msg}" "Target: ${targets_desc} (${branch})"
   return 0
@@ -5112,19 +5107,6 @@ parse_save_args() {
   done
 }
 
-# What to put into push_state once everything that can be pushed is pushed
-record_synced_state() {
-  local -a leaking=() unfinished=()
-  leaking=(${QUARANTINED[@]+"${QUARANTINED[@]}"})
-  unfinished=(${HELD[@]+"${HELD[@]}"})
-  record_push_state "IN_SYNC" "$1"
-  if (( ${#leaking[@]} > 0 )); then
-    record_push_state "BLOCKED_SHIELD" "${#leaking[@]} file(s) held back, the rest syncs"
-  elif (( ${#unfinished[@]} > 0 )); then
-    record_push_state "BLOCKED_SYNTAX" "${#unfinished[@]} file(s) held back, the rest syncs"
-  fi
-}
-
 cmd_check() {
   local no_shield=0 staged=0 repo_seen=0
   while (( $# > 0 )); do
@@ -5334,11 +5316,11 @@ cmd_push() {
       echo -e "  ${C_RED}✕ PUSH FAILED   : your work is committed on this machine, but not on the remote.${C_RESET}"
       return 1
     fi
-    record_synced_state "${targets_desc}"
+    record_push_state "IN_SYNC" "${targets_desc}"
     echo -e "  ${C_GREEN}✓ PUSH SUCCESS  : ${branch} -> ${targets_desc}${C_RESET}"
   elif (( reachable )); then
     clear_sync_failure
-    record_synced_state "${targets_desc}"
+    record_push_state "IN_SYNC" "${targets_desc}"
     echo -e "  ${C_GREEN}✓ IN SYNC       : nothing to push ('${branch}' is on ${targets_desc}).${C_RESET}"
   else
     echo -e "  ${C_AMBER}▲ Nothing to push. '${remote}' could not be reached to look for new commits.${C_RESET}"
@@ -5494,6 +5476,8 @@ cmd_checkpoint() {
   done < <(
     git for-each-ref --format='%(refname) %(objectname:short) %(contents:subject)' refs/syncalibur/ 2>/dev/null \
       | while IFS=' ' read -r name sha subject; do
+        # Bookkeeping, not a state somebody would want back
+        case "${name}" in refs/syncalibur/pushed/* | refs/syncalibur/upstream/* | refs/syncalibur/pr/* | refs/syncalibur/pre-pull) continue ;; esac
         stamp="${name##*/}"
         stamp="${stamp#checkpoint-}" stamp="${stamp#backup-HEAD-}" stamp="${stamp#backup-resolve-}" stamp="${stamp#redo-}"
         printf '%s %s %s %s\n' "${stamp:0:10}" "${name}" "${sha}" "${subject}"
@@ -5513,9 +5497,11 @@ cmd_checkpoint() {
       */backup-HEAD-*) kind="before tidy" ;;
       */backup-resolve-*) kind="before resolve" ;;
       */redo-*) kind="undone" ;;
+      */rescue/*) kind="rescued files" ;;
+      */before-rewrite/*) kind="before force-push" ;;
       *) kind="other" ;;
     esac
-    printf '  [%s] %s %-14s %s %s\n' "${shown}" "$(epoch_to_text "${stamp}")" "${kind}" "${sha}" "${subject}"
+    printf '  [%s] %s %-17s %s %s\n' "${shown}" "$(epoch_to_text "${stamp}")" "${kind}" "${sha}" "${subject}"
   done
   (( ${#rows[@]} > 15 )) && echo -e "  ${C_SLATE}... and $(( ${#rows[@]} - 15 )) older${C_RESET}"
   echo -e "  ${C_SLATE}Look at one: git show <id>. Get a file back from it: git checkout <id> -- <file>${C_RESET}"
@@ -6001,7 +5987,7 @@ cmd_mode() {
   found="$(find_repo_mode "${REPO_ROOT}")"
   if [[ "$(resolve_current_repo_mode "${REPO_ROOT}")" != "${target}" ]]; then
     echo -e "  ${C_AMBER}▲ $(basename "${REPO_ROOT}") stays in '${found%%|*}': that comes from ${found#*|}.${C_RESET}"
-  elif daemon_pid >/dev/null; then
+  elif daemon_is_running; then
     echo -e "  ${C_SLATE}The running daemon picks it up within a few seconds.${C_RESET}"
   fi
 }
@@ -6635,7 +6621,7 @@ resolve_diverged() {
   echo -e "  ${C_SLATE}Both versions stay in the history. Yours: git show ${backup}:<file>   The remote's: git show $(git rev-parse --short "${upstream}"):<file>${C_RESET}"
 
   if push_changes "$(get_remote)" "${branch}"; then
-    record_synced_state "$(describe_push_targets_inline "$(get_remote)")"
+    record_push_state "IN_SYNC" "$(describe_push_targets_inline "$(get_remote)")"
     echo -e "${C_GREEN}✓ Pushed; the other machines get it with their next sync.${C_RESET}"
     return 0
   fi
@@ -6833,7 +6819,7 @@ cmd_fleet() {
       fi
       fleet_rewrite "${target}" "" || { echo "✕ Could not write '${FLEET_LIST_FILE}'." >&2; return 1; }
       echo "✓ Removed '${target}' from the fleet. A daemon that is running for it keeps running until you stop it:"
-      echo "  SYNCALIBUR_REPO_PATH=$(printf '%q' "${target}") syncalibur stop"
+      echo "  syncalibur stop $(printf '%q' "${target}")"
       ;;
     scan)
       fleet_scan "${1:-${HOME}}"
@@ -7022,27 +7008,18 @@ cmd_doctor() {
     check_item "FAIL" "Syntax & Secret Shield" "Not running: the Go engine is missing"
   fi
 
-  # 12. DevOps & GitOps Guard (Kubernetes, Helm, Docker, Terraform)
+  # 12. Kubernetes, Helm, Dockerfile and Terraform hints for the current changes
   if ensure_go_engine; then
-    local devops_out
-    devops_out="$("${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" --json 2>/dev/null || true)"
-    if [[ -n "${devops_out}" ]] && command -v jq >/dev/null 2>&1; then
-      local err_cnt
-      err_cnt="$(jq -r '(.devops_errors | length) // 0' <<< "${devops_out}")"
-      if (( err_cnt > 0 )); then
-        local first_err
-        first_err="$(jq -r '.devops_errors[0] // "policy error"' <<< "${devops_out}")"
-        check_item "WARN" "DevOps & GitOps Guard" "${err_cnt} policy issue(s) detected: ${first_err}"
-      else
-        check_item "OK" "DevOps & GitOps Guard" "Active (Kubernetes ports, Dockerfile, Terraform & conflict markers verified)"
-      fi
-    elif [[ -n "${devops_out}" ]]; then
-      check_item "OK" "DevOps & GitOps Guard" "Active (install jq to see its findings here)"
+    local devops_out devops_cnt
+    devops_out="$(SYNCALIBUR_MODE=devops "${GO_ENGINE_BIN}" preflight "${REPO_ROOT}" --no-shield --json 2>/dev/null || true)"
+    devops_cnt="$(grep -c '"severity"' <<< "${devops_out}")"
+    if [[ -z "${devops_out}" ]]; then
+      check_item "WARN" "DevOps Hints" "The check gave no result"
+    elif (( devops_cnt > 0 )); then
+      check_item "WARN" "DevOps Hints" "${devops_cnt} in the changed Kubernetes, Docker or Terraform files; first: $(sed -n 's/^ *"message": "\(.*\)",*$/\1/p' <<< "${devops_out}" | head -n 1)"
     else
-      check_item "WARN" "DevOps & GitOps Guard" "The check gave no result"
+      check_item "OK" "DevOps Hints" "Nothing to say about the changed Kubernetes, Docker or Terraform files"
     fi
-  else
-    check_item "WARN" "DevOps & GitOps Guard" "Go engine required for deep AST/YAML validation"
   fi
 
   printf '\n  %s────────────────────────────────────────────────────────────────────────────────────────%s\n' "${C_SLATE}" "${C_RESET}"
@@ -7210,8 +7187,8 @@ acquire_single_instance_lock() {
 on_exit() {
   local owner
   [[ -n "${NAP_PID}" ]] && kill "${NAP_PID}" 2>/dev/null
-  # A push or fetch in progress, started by run_with_timeout or the pull code
-  [[ -n "${RUNNING_CHILD_PID:-}" ]] && kill "${RUNNING_CHILD_PID}" 2>/dev/null
+  stop_running_child
+  stop_self_update
   # After a slow stop the files may already belong to the next daemon
   owner="$(cat "${PID_FILE}" 2>/dev/null || true)"
   [[ "${owner}" == "$$" || "${owner}" == "${SYNCALIBUR_SUPERVISOR_PID:-$$}" ]] && rm -f "${PID_FILE}"
@@ -7322,7 +7299,6 @@ commits_to_push() {
 
 run_daemon() {
   cd "${REPO_ROOT}" || exit 1
-  mkdir -p "$(dirname "${LOG_FILE}")"
   ensure_go_engine || true
 
   # Re-exec under native `bin/syncalibur daemon-exec` if invoked via `bash syncalibur.sh run`
@@ -7549,9 +7525,6 @@ run_daemon() {
         notice "⏳ Batching rapid edits before the push (${BURST_COOLDOWN}s cooldown)..."
         (( remaining < wait_secs )) && wait_secs="${remaining}"
       else
-        # Adaptive Burst Detection:
-        # If unpushed commits reach TIDY_THRESHOLD (default 3), treat as an active burst/sprint.
-        # If fewer than TIDY_THRESHOLD (e.g. 1 or 2 small single commits), keep them separate!
         local was_burst=0
         if (( UNPUSHED >= TIDY_THRESHOLD )); then
           was_burst=1
@@ -7693,7 +7666,7 @@ install_global_cli_and_completions() {
   cat > "${bash_comp_dir}/syncalibur" 2>/dev/null << 'EOF' || true
 _syncalibur_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}" words=""
-  local cmds="save push commit check undo redo pull sync status watch logs pause resume mode shield checkpoint tidy \
+  local cmds="save push commit check commit-msg undo redo pull sync status watch logs pause resume mode shield checkpoint tidy \
     resolve abort pr release hook prompt fleet doctor notify alert install uninstall start stop restart version help"
   COMPREPLY=()
   if (( COMP_CWORD == 1 )); then
@@ -7711,7 +7684,10 @@ _syncalibur_completions() {
     status)     words="--static" ;;
     watch)      words="--plain" ;;
     install)    words="--force" ;;
-    mode)       COMPREPLY=( $(compgen -W "autopilot manual --global" -- "${cur}") ); return ;;
+    save|push|commit) words="-m --tidy --no-shield --dry-run" ;;
+    undo)       words="--revert" ;;
+    mode)       COMPREPLY=( $(compgen -W "autopilot manual status --local --global" -- "${cur}") ); return ;;
+    release)    COMPREPLY=( $(compgen -W "auto patch minor major --dry-run --draft" -- "${cur}") ); return ;;
     shield)     COMPREPLY=( $(compgen -W "on off toggle status" -- "${cur}") ); return ;;
     hook)       COMPREPLY=( $(compgen -W "install uninstall status" -- "${cur}") ); return ;;
     resolve)    words="--ours --theirs" ;;
@@ -7738,7 +7714,6 @@ start_background_nohup() {
     echo "▲  Syncalibur is already running for ${REPO_ROOT} (PID ${pid})."
     return 0
   fi
-  mkdir -p "$(dirname "${LOG_FILE}")"
   ensure_go_engine || true
   if [[ -x "${GO_ENGINE_BIN}" ]]; then
     SYNCALIBUR_BACKGROUND=1 SYNCALIBUR_CONFIG="${CONFIG_FILE}" \
@@ -8193,7 +8168,7 @@ cmd_version() {
 }
 
 cmd_release() {
-  local bump="" dry_run="" arg
+  local bump="" dry_run="" draft="" arg
   for arg in "$@"; do
     case "${arg}" in
       auto | major | minor | patch)
@@ -8201,7 +8176,8 @@ cmd_release() {
         bump="${arg}"
         ;;
       --dry-run) dry_run="--dry-run" ;;
-      *) is_repo_path_arg "${arg}" || { usage_error "'release' does not know '${arg}' (auto, major, minor, patch, --dry-run)."; return 2; } ;;
+      --draft) draft="--draft" ;;
+      *) is_repo_path_arg "${arg}" || { usage_error "'release' does not know '${arg}' (auto, major, minor, patch, --dry-run, --draft)."; return 2; } ;;
     esac
   done
   if ! ensure_go_engine; then
@@ -8216,7 +8192,7 @@ cmd_release() {
       return 1
     fi
   fi
-  "${GO_ENGINE_BIN}" release "${bump:-auto}" ${dry_run} "${REPO_ROOT}"
+  "${GO_ENGINE_BIN}" release "${bump:-auto}" ${dry_run} ${draft} "${REPO_ROOT}"
 }
 
 # Plain text: --help must not probe the network or touch the repository
@@ -8266,7 +8242,7 @@ usage() {
 
   ${C_GOLD}${C_BOLD}Service:${C_RESET}
     ${C_CYAN}install [path]${C_RESET}            Watch a repository and start with the system
-    ${C_CYAN}start | stop | restart${C_RESET}    Control the daemon of the installed repository
+    ${C_CYAN}start | stop | restart${C_RESET}    The daemon of the installed repository, or of [repo path]
     ${C_CYAN}fleet <command>${C_RESET}           Several repositories: status, add <path>, remove <path>, scan [dir], start, stop
     ${C_CYAN}uninstall${C_RESET}                 Stop and remove the service
     ${C_CYAN}version${C_RESET}                   Print the version
