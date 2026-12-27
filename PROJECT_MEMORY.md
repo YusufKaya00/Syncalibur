@@ -1,420 +1,238 @@
-# Syncalibur — Comprehensive Project Memory & Living System Blueprint
+# Syncalibur: project memory
 
-> **Status:** Active Platform Specification & Living Memory Ledger  
-> **Platform Version:** `v2.28.2` (Milestone: *"Autonomous Conflict Healing & Split-Remote Clash Barrier"*)  
-> **Architecture:** Hybrid Native Go Core (`cmd/syncalibur-engine`) + Fault-Tolerant Bash Supervisor (`syncalibur.sh`)  
-> **Living Memory Rule:** *Every functional modification, architecture change, or configuration addition MUST update this document.*
+Architecture notes for people and coding agents who change this code. The code is the truth; when a change makes a line here wrong, fix the line in the same commit. What users need is in [README.md](README.md) and [syncalibur.env.example](syncalibur.env.example), not here.
 
----
+## 1. What it is
 
-## 1. Executive Summary & Mission Statement
+Syncalibur keeps git repositories in sync in the background. One-way (push) and two-way (push and pull) are equal modes of use; two-way is the default. `syncalibur save` does one round by hand.
 
-**Syncalibur** is an autonomous, production-grade Git synchronization platform, developer code guard, and **Developer Flight Recorder**. It operates as both a zero-friction background daemon and an ergonomic, one-shot CLI tool (`syncalibur save`, `syncalibur undo`, `syncalibur redo`, `syncalibur prompt`, `syncalibur ui`, `syncalibur watch`, `syncalibur check`, `syncalibur mode`, `syncalibur fleet`, `syncalibur doctor`).
- 
-### Core Design Philosophy
-1. **Zero Data Loss Guarantee & Flight Recorder:** File changes are snapshotted and committed locally immediately upon debounce quiescence (5s). Even if the workstation loses power, the OS freezes, or the network drops, uncommitted edits are never lost.
-2. **Time Machine Local Checkpoints (`undo` / `redo` / TUI `[z]`/`[y]`):** Every auto-commit automatically records a zero-cost timeline checkpoint ref (`refs/syncalibur/timeline/<epoch>`). `syncalibur undo [N]` safely rewinds commits using `git reset --soft` (preserving all working tree and uncommitted edits) and stores recovery refs (`refs/syncalibur/redo-<epoch>`). `syncalibur redo` advances forward through previously undone commits.
-3. **Sub-Millisecond Shell Prompt (`syncalibur prompt`):** O(1) zero-git-fork prompt status indicator returning in $<3\text{ms}$ for Starship, Zsh, Bash, and Tmux (`[⚡✓ IN SYNC]`, `[⚡● 2]`, `[⚡⛨ BLOCKED]`).
-4. **One-Shot Quicksave (`syncalibur save [msg]`):** For developers who prefer working on-demand without a background daemon, `save` runs the Secret Shield scan, syntax balance check, AST Conventional Commit generation, and multi-remote push in $<150\text{ms}$.
-5. **Unified Autopilot Architecture & Strict Manual Barrier:** Predictable, zero-friction operation (`autopilot` continuous stream vs `manual` on-demand quicksave). In `manual` mode, background auto-sync, auto-commit, and auto-push are strictly disabled (`push_pending=0`); changes only sync on explicit `syncalibur save [msg]`, `syncalibur sync`, or TUI `[s]`. Active mode is re-evaluated dynamically on every daemon loop from `repos.list`, `.syncalibur`, `SYNCALIBUR_MODE`, and `syncalibur.env`, taking effect instantly without daemon restarts.
-6. **Clean Conventional Commit History:** Unlike crude auto-commit scripts that flood Git history with spam commits (`auto: update file.js`), Syncalibur enforces semantic Conventional Commits (`feat(scope): ... (+X/-Y)`) and Smart Staging.
-7. **Self-Sync Autopilot:** The background daemon watches Syncalibur's own repository (`/home/ysf/Syncalibur`), automatically commits and pushes improvements, pulls upstream releases, rebuilds the Go engine, and hot-reloads in place.
-8. **Zero External Dependencies:** Built with pure Go standard library (`go/parser`, `go/ast`, `image`, `syscall`, `net/http`) and native POSIX/Bash commands. Compiles in $<1.5\text{s}$ into a standalone stripped binary (`bin/syncalibur`).
-9. **Fail-Safe Secret & Syntax Shield:** High-entropy credentials, private keys, and broken syntax are quarantined before hitting the Git index or remote servers. DevOps manifest checks are advisory, never holding commits hostage.
-10. **True Cross-Platform Operation:** Linux (`systemd`, `inotify`, `ioctl`), macOS (`launchd`, `fswatch`, `ioctl`), and Windows (`windows-startup`, PowerShell RawUI, Win32 `OpenProcess`).
+Principles, in this order:
 
+1. **Never lose work.** No force-push, no overwriting of files that are not committed, no history change without a ref that keeps the old state.
+2. **Fail closed.** No scan, no commit.
+3. **One file never stops the others.** Secrets, half-written files and blocked files are held back one by one.
+4. **Say what is true.** Report success only when it was checked, one alert per failure, exit codes that scripts can use.
+5. **Plain tools.** Go standard library only, bash that runs on stock macOS, no required helper besides git and Go.
 
----
+## 2. Architecture
 
-## 2. System Architecture & Dual-Engine Strategy
+| Part | Role |
+| :--- | :--- |
+| `syncalibur.sh` | The `syncalibur` command and the daemon: config, repository choice, git calls, commit, pull, push, alerts, services, fleet, self-update |
+| `cmd/syncalibur-engine/` | Go program, built to `bin/syncalibur` (link: `bin/syncalibur-engine`): scan, staging plan, commit messages, dashboards, notifications, release, supervisor |
+| `install.sh` | Clone or fast-forward update, engine build, PATH line, then `syncalibur install <repo>` |
+| `tests/` | Shell suites, see section 9 |
+| `site/` | Website |
 
-Syncalibur employs a **symbiotic dual-engine architecture**:
+`bin/` is not tracked. Every machine builds its own engine. `ensure_go_engine` rebuilds it when a source file is newer, one build at a time, and keeps the old engine when the build fails (`bin/.build-failed` has the output).
 
-```
- ┌────────────────────────────────────────────────────────────────────────┐
- │                        USER INTERFACES & CLI                           │
- │  syncalibur push | commit | tidy | mode | pr | status | doctor | fleet │
- └───────────────────────────────────┬────────────────────────────────────┘
-                                     │
-         ┌───────────────────────────┴───────────────────────────┐
-         ▼                                                       ▼
-┌─────────────────────────────────┐     ┌─────────────────────────────────┐
-│     NATIVE GO CORE ENGINE       │     │     BASH SUPERVISOR & DAEMON    │
-│    `cmd/syncalibur-engine/`     │     │         `syncalibur.sh`         │
-├─────────────────────────────────┤     ├─────────────────────────────────┤
-│ • AST Symbol & Diff Parsing     │◄───►│ • OS Service Supervision        │
-│ • Shannon Entropy Secret Shield │     │   (systemd, launchd, startup)   │
-│ • Polyglot Syntax Hold Engine   │     │ • Filesystem Watcher Hierarchy  │
-│ • Smart Staging Planner         │     │   (inotifywait, fswatch, poll)  │
-│ • Interactive Two-Pane TUI      │     │ • Debounce & Snapshot Hashing   │
-│ • TrueColor 24-bit ANSI Logo    │     │ • Burst Cadence & Auto-Tidy     │
-│ • SemVer & Release Calculator   │     │ • Bidirectional Sync & Rebase   │
-│ • Fleet Scanner & Prober        │     │ • Multi-Remote Routing & Auth   │
-│ • Webhooks & Telegram Bot       │     │ • Self-Update & Hot Reloading   │
-└─────────────────────────────────┘     └─────────────────────────────────┘
-```
+Process tree: service or `start` → `bin/syncalibur daemon-exec syncalibur.sh run` (supervisor) → bash daemon → git, `inotifywait` or `fswatch`. The supervisor restarts a crashed daemon with growing pauses and passes on a refusal (bad config, second instance). Exit code 75 asks it for a fresh start. The daemon ends when its supervisor is gone.
 
-### Why Hybrid?
-- **Bash Supervisor (`syncalibur.sh`):** Excels at operating-system integration, background process lifecycle, signal trapping (`trap on_exit EXIT`), managing system service managers (`systemd --user`, macOS `launchd`, Windows VBS startup), and wrapping arbitrary git CLI flows without brittle CGO bindings.
-- **Go Engine (`cmd/syncalibur-engine`):** Excels at CPU-intensive tasks requiring microsecond performance: walking AST trees, parsing lexical balances across 22 programming languages, computing Shannon entropy frequencies, downsampling TrueColor ANSI graphics, rendering interactive fullscreen raw TUIs, and executing concurrent goroutine fleet probes.
+### Engine files
 
----
+| File | Content |
+| :--- | :--- |
+| `main.go` | Subcommands, logo, commit messages, staging groups, DevOps lint, fleet table |
+| `gitlist.go` | Changed files as raw bytes (`-z`) |
+| `scan.go`, `secrets.go` | Secret scan: signatures, assignments, entropy, names |
+| `syntax.go`, `lexical.go` | Syntax gate: real parsers, bracket check for the other languages, conflict markers |
+| `state.go`, `repoconfig.go` | `repoState` (one answer for prompt, cockpit, watch and fleet), mode and config lookup |
+| `cockpit.go`, `watch.go`, `keys.go`, `terminal*.go`, `textwidth.go`, `telemetry.go` | Terminal UI |
+| `notify.go`, `probe.go`, `release.go` | Telegram and webhooks, network probe, releases |
+| `supervisor.go`, `proc_*.go` | `daemon-exec`, process groups per system |
 
-## 3. Subsystem Deep-Dive
+## 3. Which repository, which setting
 
-### 3.1 Go Native Engine (`cmd/syncalibur-engine/`)
+A command is about one repository, decided once at the start (`resolve_command_repo`), before any state path is derived: a path argument, else the repository of the current folder, else `SYNCALIBUR_REPO_PATH`. `install`, `uninstall`, `start`, `stop`, `restart`, `run` and `fleet` always mean the configured one. If the watched path is a subfolder, `SCOPE` is that subfolder and only it is committed.
 
-The compiled binary resides in `bin/syncalibur` (symlinked as `bin/syncalibur-engine`).
+**Config order:** environment, then `syncalibur.env` (or the file in `SYNCALIBUR_CONFIG`), then the default. Keys in the repository's own file (`.syncalibur`, else `.syncalibur.env`, else `syncalibur.env` in its root) win over all of these, but only the keys in `REPO_CONFIG_KEYS` are accepted there, because everybody who can push can change that file. `REMOTE` must name an existing remote. Files are parsed line by line, never sourced.
 
-#### Subcommands Supported
-- `daemon-exec <scriptPath> [args...]`: Spawns and supervises bash background daemon. Forwards `SIGINT`, `SIGTERM`, `SIGHUP`. Injects `SYNCALIBUR_SUPERVISOR_PID` and re-executes so `top`, `ps`, and Activity Monitor display `syncalibur`.
-- `commit-msg [repoRoot]`: Inspects staged git diff, performs AST symbol lookup, and outputs Conventional Commit message (`<type>(<scope>): <subject> (+add/-del)`).
-- `smart-stage [repoRoot] [--json]`: Partitions multi-file working tree changes into atomic semantic groups (`GROUP|<scope>|<type>|<files>`).
-- `preflight [repoRoot] [--staged-only] [--json]`: Scans modified files for secrets (Shannon entropy), syntax errors, and DevOps policies.
-  - **Exit Code 0:** Clean (pass).
-  - **Exit Code 2:** Syntax Hold (code contains unclosed brackets/syntax errors or conflict markers; commit is held until fixed).
-  - **Exit Code 3:** Secret Shield (high-entropy credential detected; specific files are quarantined from git add). The daemon commits and pushes the remaining files and alerts once per set of quarantined files; `syncalibur push` / `commit` stop instead. Without `jq` the whole commit is held.
-  - **Exit Code 4:** DevOps Policy Hold (Kubernetes port mismatch, ConfigMap secret, Dockerfile :latest / root USER, or Terraform hygiene failure; commit is held until fixed).
-- `status / ui [scriptPath] [repoRoot]`: Launches fullscreen interactive two-pane cockpit with live telemetry, active operating mode, and log viewport.
-- `watch <scriptPath> <repoRoot> [--plain]`: Live monitor of pushes, pulls and conflicts as they happen (animated TUI in a TTY, plain lines when piped or with `--plain`); reads `SYNCALIBUR_MODE`, `SYNCALIBUR_BIDIRECTIONAL`, `SYNCALIBUR_PULL_INTERVAL` from the bash supervisor.
-- `render-logo <src.png> <dst.ansi>`: Downsamples PNG to 44x21 character TrueColor ANSI using 2x2 quadrant subpixel clustering.
-- `sparkline [repoRoot]`: Computes 7-day commit velocity bar chart (`  ▂▃▄▅▆▇█`).
-- `fleet-scan [dir]`: Recursively discovers Git repositories up to depth 3 using parallel goroutines.
-- `fleet-status <fleetFilePath>`: Concurrently probes (`sync.WaitGroup`) all repos in `repos.list` and outputs ANSI status table.
-- `webhook <url> <event> <repo> <branch> <title> <msg> <details>`: Dispatches JSON payloads to Discord, Slack, or generic webhooks with 8s timeout.
-- `telegram <botToken> <chatId> <event> <repo> <branch> <title> <msg> <details>`: Dispatches formatted HTML alert cards to Telegram Bot.
-- `release [mode] [--dry-run] [repoRoot]`: Automated SemVer bumper, changelog generator, git tagger, and GitHub release creator.
-- `version`: Outputs platform version, milestone, commit hash, OS/Arch.
+**Mode order** (`find_repo_mode` and `resolveEffectiveRepoMode` must agree): `git config --local syncalibur.mode`, the repository's file, `repos.list`, environment, `syncalibur.env`, `autopilot`. There are two modes, `autopilot` and `manual`; `idle` and `sentinel` mean manual, any other old name means autopilot. The daemon looks the mode up in every cycle.
 
-#### Shannon Entropy Secret Shield (`calculateShannonEntropy`)
-- Implements Shannon entropy formula:
-  $$H(X) = -\sum_{i=1}^{n} P(x_i) \log_2 P(x_i)$$
-- Words $\ge 24$ chars with entropy $\ge 4.4\text{ bits/char}$ trigger credential quarantine.
-- In documentation files (`.md`, `.markdown`, `.rst`, `.txt`), only the value of a credential assignment is a candidate (`docCredentialRegex`: name, separator, value). A random string elsewhere on the line, or in a Markdown link target, is ignored; the signatures below still run on every line that reaches them.
-- Hardcoded & regex signatures:
-  - AWS Access Key IDs (`AKIA[0-9A-Z]{16}`) and Secret Access Keys (`(?i)aws_secret_access_key\s*=\s*[A-Za-z0-9/+=]{40}`)
-  - GitHub Classic PATs (`ghp_[A-Za-z0-9]{36}`) and Fine-Grained PATs (`github_pat_[A-Za-z0-9_]{82}`)
-  - GitLab Personal Access Tokens (`glpat-[A-Za-z0-9\-_]{20,}`)
-  - Slack tokens (`xox[baprs]-[0-9a-zA-Z]{10,48}`)
-  - OpenAI API keys (`sk-[A-Za-z0-9_-]{32,}`) and Anthropic API keys (`sk-ant-[A-Za-z0-9_-]{32,}`)
-  - Stripe Secret & Restricted API keys (`sk_live_[0-9a-zA-Z]{24,}`, `rk_live_[0-9a-zA-Z]{24,}`)
-  - RSA/EC/OpenSSH private keys (`-----BEGIN (RSA|EC|DSA|OPENSSH) PRIVATE KEY-----`)
-  - Generic token/password assignment statements with high-entropy values.
-- Expanded file blacklists in `DEFAULT_SENSITIVE_PATTERNS`: `.env`, `.env.*`, `*.tfstate*`, `*.tfvars`, `*.tfvars.json`, `credentials.json`, `client_secret*.json`, `service-account*.json`, `azureProfile.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.pkcs12`, `*.jks`, `*.keystore`, `*.kdbx`, `*.ovpn`, `*.tblk`, `auth.json`, `.netrc`, `.npmrc`, `.pypirc`, `*.dump`, `*.rdb`, `*.bak`, `*.backup`.
-- **Precision Filter & Template Whitelist:** Automatically whitelists benign template files (`*.example`, `*.sample`, `*.template`, `*.dist`, `*.default`, `*.skel`), UUIDs, SVG paths, Subresource Integrity hashes (`sha512-`), base64 data URIs (`data:image/...`), pure hex hashes, YouTube channel IDs (`UC` + 22 characters), URLs, file paths, and shell expansions (`${...}`).
-- **Bypass & Test Mode (`syncalibur shield on|off|toggle|status` / `--no-shield`):** For testing or dummy credentials, shields can be disarmed per-repository via `.git/syncalibur.noshield`, CLI flag `--no-shield`, cockpit hotkey `[x]`, or environment variables (`SYNCALIBUR_SECRET_SHIELD="false"`, `SYNCALIBUR_SHIELD="false"`, `SYNCALIBUR_DISABLE_SHIELDS="true"`). When disabled, preflight gate permits dummy secrets and syntax errors with clear visual notice `⚠ Shields DISABLED (Test Mode)`.
+**Fleet list** (`repos.list`, `parse_fleet_line`, `readFleetList`): `/path/to/repo [mode=manual] [remote=upstream]`. Paths may contain spaces, `#` and brackets. Example: `~/code/api`, `~/notes [mode=manual]`.
 
-#### Single-Pass Commit Velocity Engine (`getCommitVelocity`)
-- Derives 7-day commit counts, today's commit count, and calibrated sparkline glyphs (`  ▂▃▄▅▆▇█`) from a single atomic `git log --format=%ct` invocation.
-- Eliminates 7 subprocess forks per second in live TUI.
-- Computes exact rolling 7-day average (`%.1f/d`) and peak daily velocity with zero timezone boundary double-counting.
+## 4. Daemon loop (`run_daemon`)
 
-#### Non-Blocking Network Liveness Probe (`probeRemoteLiveness`)
-- Probes remote Git target host and port via fast TCP dial (`net.DialTimeout`) with $\le 1.0\text{s}$ timeout.
-- Pure Go standard library (zero external packages). Supports SSH (`git@host:port`), HTTPS (`https://host:port`), and custom ports.
+Each cycle: self-update check → pause, detached HEAD or git busy? → mode → pull (`safe_bidirectional_sync`) → look at the files → commit (`commit_changes`) → push (`push_changes`) → wait for a file event or `POLL_INTERVAL`.
 
-#### Polyglot Syntax Hold Engine (`checkLexicalBalance` & Native Parsers)
-- **Go:** Full AST validation via native `go/parser.ParseFile`.
-- **JSON / JSONC:** Custom `stripCommentsFromJSON()` strips `//` and `/* */` comments before parsing.
-- **YAML / Helm:** Rejects forbidden tab indents (YAML specification), handles literal block scalars (`|`, `|-`, `>`, `>-`), allows embedded HTML/CSS hex codes (`#0f172a`), validates Jinja/Helm delimiters (`{{ ... }}`).
-- **CSS / SCSS / Less:** Validates bracket balance and color declarations.
-- **Terraform / HCL:** Heredoc parsing (`<<EOF ... EOF`), variable blocks, and bracket hierarchies.
-- **SQL:** Comment parsing (`--`, `#`), escaped quotes (`''`), and parentheses.
-- **Dockerfile:** Validates instruction verbs (`FROM`, `RUN`, `CMD`, `COPY`, etc.) and continuation slashes (`\`).
-- **External CLI Fallbacks:** If installed, verifies with `python3 -m py_compile`, `node --check`, `bash -n`, `javac`, `ruby -c`, `php -l`.
+- Events only make it faster. Every cycle that did something is followed by another look, and every 15 seconds there is a full check.
+- The snapshot is taken before the commit, so an edit made during it counts as new.
+- `wait_for_quiet` waits for `DEBOUNCE_WAIT` quiet seconds, at most `MAX_DEBOUNCE`. A push waits `BURST_COOLDOWN` seconds after the last commit.
+- A blocked pull (`PULL_BLOCKED=1`) stops pushing, not committing.
+- Ten minutes on a detached HEAD or a busy repository raise one alert.
+- The loop runs with `9>&-`, so that children never inherit the instance lock. Slow commands go through `run_captured`, `net_git` or `run_with_timeout`, so that a stop signal works at once.
 
-#### DevOps & GitOps Guard Subsystem (`cmd/syncalibur-engine`)
-Syncalibur provides an automated infrastructure policy engine for Kubernetes, Helm, Docker, and Terraform:
-1. **Kubernetes Port & Service Cross-Validation (`validateServicePortTargetPort`):**
-   - Correlates Kubernetes `Service` manifests with matching `Deployment`, `StatefulSet`, `DaemonSet`, and `Pod` resources by resolving `spec.selector` label sets against `spec.template.metadata.labels`.
-   - Validates that `service.spec.ports[].targetPort` (numeric or named) matches at least one declared `containerPort` in the matching workload.
-   - Prevents silent blackhole routing failures (where traffic to a Service is dropped with `Connection refused` because of a typo between port and targetPort).
-2. **ConfigMap Plaintext Credential Shield (`validateConfigMapSecrets`):**
-   - Analyzes keys and values within `ConfigMap` data blocks.
-   - Flags sensitive keys (`password`, `api_key`, `access_key`, `auth_token`, `secret`, `private_key`) containing high-entropy or raw credentials, prompting developers to migrate to Kubernetes `Secret`, `SealedSecret`, or external vault providers.
-3. **Container Health Probe Alignment (`validateContainerProbes`):**
-   - Validates that `livenessProbe` and `readinessProbe` HTTP/TCP target ports point to declared container ports, preventing deployment CrashLoopBackOff loops.
-4. **Image Tag Pinning (`validateImageTags`):**
-   - Flags unpinned container images or `:latest` tags, enforcing immutable tags or SHA256 digests.
-5. **Dockerfile Security & Best Practices (`lintDockerfile`):**
-   - Flags `FROM image:latest` mutable base images.
-   - Enforces non-root execution (`USER <non-root>`).
-   - Flags broad `COPY . .` commands when `.dockerignore` is missing (preventing accidental leakage of `.git`, secrets, and build caches into container layers).
-6. **Terraform Hygiene & State Secret Shield (`lintTerraformHygiene`):**
-   - Enforces `.gitignore` coverage for `.terraform/` provider caches and `*.tfstate*` remote state files.
-   - Flags plaintext credentials and secrets in `terraform.tfvars`.
-7. **Git Conflict Marker Gate (`detectConflictMarkers`):**
-   - Sniffs files for unresolved Git conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).
-8. **Null-Byte Binary Sniffer (`isBinaryFile`):**
-   - Sniffs the first 8000 bytes for null bytes (`0x00`) with a 10MB analysis ceiling, preventing accidental commits of compiled binaries or VM disk images.
-9. **Symlink Path-Traversal Boundary Guard (`isSafePath`):**
-   - Inspects `os.Lstat` and ensures symlinks never resolve outside the repository boundary.
+## 5. Commit (`commit_changes`)
 
-#### Smart Staging Planner (`planSmartStaging`)
-- Groups files by concern:
-  1. `docs`: Markdown, text, licenses, `docs/` folder.
-  2. `ci`: Workflows (`.github/`, `.gitlab/`), build files (`Makefile`, `package.json`, `go.mod`).
-  3. `k8s` / `helm`: Kubernetes manifests and Helm charts (`*.yaml`, `*.yml` in templates/ or k8s/).
-  4. `docker`: Dockerfiles, Containerfiles, `docker-compose.yml`.
-  5. `tf`: Terraform configuration (`*.tf`, `*.tfvars`).
-  6. `style`: CSS, SCSS, stylesheets.
-  7. `code:<scope>`: Application code partitioned by module/directory.
-  8. `test`: Unit tests (`*_test.go`, `*.spec.ts`, `tests/`).
-- Allows Syncalibur to stage and commit each group independently as an atomic commit (`feat(scope): ...`, `docs: ...`, `infra(k8s): ...`, `helm: ...`, `docker: ...`, `ci: ...`).
+1. Scan the working tree (`preflight`). A missing engine or a failed scan holds everything (`hold_everything`), unless the shields are off.
+2. `git add` everything except held and blocked files.
+3. Copy the index. From here on only the copy counts: sort out what must not go, scan its blobs (`--staged-only --secrets-only`), commit it group by group.
+4. The real index keeps what is staged, minus what is held back.
 
-#### High-Definition TrueColor ANSI Emblem & Interactive TUI
-- **Renderer:** Maps 2x2 subpixels to Unicode quadrant blocks (`▀`, `▌`, `▐`, `▄`, `▘`, `▝`, `▖`, `▗`, `▚`, `▞`, `▛`, `▜`, `▙`, `▟`, `█`).
-- **Embedded Fallback (`defaultEmbeddedLogoLines`):** 21 lines of TrueColor ANSI embedded directly in Go binary. If `assets/syncalibur-logo.ansi` is missing, the emblem renders flawlessly.
-- **Raw Mode Terminal:** Non-blocking async keyboard reader (`keyCh := make(chan []byte, 32)`), alternate screen buffer (`\033[?1049h`), 1-second ticker refresh.
-- **Keybindings:**
-  - `q` / `Ctrl+C` / `Esc`: Clean exit with terminal state restoration.
-  - `m`: Cycle operating mode (`instant-push` ➔ `developer` ➔ `devops` ➔ `pr` ➔ `instant-push`) and persist to `.syncalibur` or `syncalibur.env`.
-  - `p`: Toggle pause/resume (`syncalibur.pause`).
-  - `s`: Trigger immediate sync cycle (`syncalibur.sync`).
-  - `b`: Trigger bidirectional remote pull (`syncalibur pull`).
-  - `u`: Trigger self-update check (`syncalibur.upd`).
-  - `z`: Safe rollback to previous checkpoint (`syncalibur undo` / `syncalibur recover`).
-  - `y`: Safe forward advance from LIFO redo stack (`syncalibur redo`).
-  - `?`: Toggle floating modal key shortcut help overlay.
-  - `d`: Flash status for 12-point diagnostic check.
-  - `t` / `e`: Toggle side-by-side Emblem Cockpit vs Compact Tail view.
-  - `f`: Lock follow/tail mode.
-  - `x`: Toggle Secret Shield & Syntax Hold (creates/removes `.git/syncalibur.noshield` marker file for test password/credential bypass).
-  - `/`: Toggle live in-place log search/filter mode. Type query to filter logs dynamically; Esc to clear and return to normal mode.
-  - `↑` / `k` / `PgUp`: Scroll viewport up (disables follow mode).
-  - `↓` / `j` / `PgDn`: Scroll viewport down (re-enables follow mode at bottom).
-  - `←` / `h` & `→` / `l`: Horizontal pan (10 columns). `0`: Reset pan.
+Held back by the shell (`block_reason`): sensitive names, `BINARY_PATTERNS`, size limit, null bytes in the first 8000 bytes (unless `SYNC_BINARY=true`; UTF-16 is text). `shield off` skips the scan and the sensitive names, not the other three.
 
-#### Process Environment Sanitization (`cleanProcessEnv`)
-- Sanitizes child process environment slices before launching external syntax checkers/compilers (`python3`, `node`, `tsc`, `javac`, `bash -n`, `ruby`, `php`).
-- Preserves only essential system variables (`PATH`, `TMPDIR`, `SYSTEMROOT`, `TEMP`, `TMP`, `LANG`, `HOME`) with guaranteed `PATH` fallback.
-- Explicitly strips all authentication credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `AWS_*`, `SYNCALIBUR_*`, `SLACK_*`, `STRIPE_*`, `OPENAI_*`), preventing malicious third-party compiler hooks or plugins from exfiltrating credentials.
+`commit_changes [message]` returns 0 = committed something, 2 = nothing to commit, 1 = failed or the scan could not run. It sets `QUARANTINED`, `HELD` and `SKIPPED_PATHS`. With a message everything goes into one commit. All commit paths go through it.
 
-#### Pure Go Zero-Fork Repo Crawler (`findRepoRootFast`)
-- Pure Go parent directory crawler traversing upwards looking for `.git` (directory or file pointer).
-- Completes in $<0.1\text{ms}$ (100x faster than `git rev-parse --show-toplevel`), eliminating subprocess fork overhead in `syncalibur prompt`, `status`, and telemetry probes.
+### Secret scan
 
-#### Reverse-Seek Tail Reader (`loadLogLines`)
-- Implements an $O(1)$ memory reverse-seek reader on large log files (`Stat()` + `Seek(size - 256KB)`).
-- Replaces naive full-file reads (`os.ReadFile`), guaranteeing sub-millisecond viewport rendering and eliminating GC memory churn even when logs grow beyond 100MB+.
+- Signatures and credential assignments run on all content of every file. Only the entropy guess (tokens of 24 characters or more, 4.4 bits per character or more, not word-like) skips comments, test files, lock files and generated bundles. In documents it only looks at the value of a credential assignment.
+- Plain hex, UUIDs, paths, URLs, placeholders and documented example keys pass. `*.example`, `*.sample`, `*.template`, `*.dist`, `*.default` and `*.skel` are not judged by name.
+- Reports name the kind and the line and never contain the secret.
 
-#### Bounded Fleet Concurrency & Probe SLA (`printFleetStatusTable`)
-- Replaces unbounded goroutine spawning with a regulated worker pool bounded to $\min(12, 2 \times \text{NumCPU})$.
-- Implements a strict 2.5s context timeout SLA per repository probe, preventing frozen NFS/SSH mounts or hung git processes from blocking fleet dashboards.
+### Syntax gate
 
-#### TUI L1 Commit Velocity Cache (`getCommitVelocityFast`)
-- Introduces an L1 memory cache keyed by current repository `headSHA`.
-- Re-uses cached 7-day commit velocity sparklines across 1-second TUI ticks as long as the HEAD commit does not change, eliminating redundant `git log` forks.
+A false hold is worse than a missed typo, so anything uncertain passes. Go, JSON, YAML, CSS, SQL and Dockerfiles are checked by our own code or Go's parser; Python, JavaScript, Ruby, PHP and shell by their interpreter through stdin, when it is installed; the rest by a bracket check. Nothing in the repository is executed or written. A file whose committed version fails the same check is not held. Parsers stop after 20 seconds, the secret scan always completes.
 
-#### Process Group Management (`proc_unix.go` & `proc_windows.go`)
-- Sets `Setpgid: true` on Unix daemon processes, ensuring the supervisor and its child bash daemon operate within their own process group.
-- Cleanly propagates termination signals to `-cmd.Process.Pid` to prevent orphaned bash/inotify processes under PID 1.
-- Provides cross-platform compilation stubs for Windows process trees.
+### DevOps lint
 
-#### Cross-Platform Hardware Abstraction
-- **`terminal_unix.go` (`!windows`):** Direct kernel `ioctl(TIOCGWINSZ)` syscall without spawning subprocesses. Signal 0 process liveness probing.
-- **`terminal_windows.go` (`windows`):** PowerShell `RawUI.WindowSize` dimensions query. Win32 `OpenProcess` and `GetExitCodeProcess` liveness probing.
+Checks for Kubernetes, Dockerfile and Terraform exist in `main.go`, but they are advisory and only run when `SYNCALIBUR_MODE=devops` (or `infra`, `k8s`) is in the environment. There is no such mode any more, so in normal use they don't run.
 
----
+## 6. Pull and push
 
-### 3.2 Bash Daemon Core (`syncalibur.sh` & `install.sh`)
+**Pull** (`safe_bidirectional_sync` → `take_upstream`, `take_rewritten_upstream`); returns 0 = up to date or pulled, 1 = blocked, 3 = could not check.
 
-#### Daemon Lifecycle & Single-Instance Lock
-- File descriptor advisory lock via `flock -w 5` on `${GIT_DIR}/syncalibur.lock`. Fallback to PID probing via `kill -0` if flock is unavailable.
-- The daemon loop runs with `9>&-`, so child processes and the self-update `exec` never inherit the lock; do not start long-lived processes from a waiting `( ... ) &` subshell inside it.
-- Stored PID in `${GIT_DIR}/syncalibur.pid`.
-- **File-System IPC Marker Files:** `${GIT_DIR}/syncalibur.lock` (single-instance advisory lock), `syncalibur.alert.lock` (held while an alert window waits for input; the daemon opens no second window), `syncalibur.pid` (daemon PID), `syncalibur.pause` (pause sentinel), `syncalibur.sync` (force-sync trigger), `syncalibur.upd` (self-update check trigger), `syncalibur.offline` (offline state sentinel), `syncalibur.noshield` (shield bypass / dummy credentials test marker).
-- Traps: `trap on_exit EXIT`, `trap 'exit 0' INT TERM`.
+- Behind only: fast-forward.
+- Both sides moved: test the merge in memory (`git merge-tree --write-tree`, git 2.38), then replay the local commits in memory (`replay_commits`, git 2.40) and move the branch once. Older git uses rebase or merge, undone on failure.
+- One merge commit instead of a replay when there are local merges or commits that are on some remote already.
+- `paths_in_the_way`: uncommitted, untracked and ignored files are never overwritten.
+- A force-push on the remote is followed; the old tip goes to `refs/syncalibur/before-rewrite/`.
+- `begin_history_change` marks an operation in `syncalibur.merging`; `recover_interrupted_sync` undoes it after a crash. It never touches an operation the user started.
+- A conflict only in `.syncalibur` is merged key by key (`merge_config`).
+- `resolve` with a side merges, takes that side for the clashing files only, commits and pushes.
 
-#### Filesystem Event Watching & Debounce Quiescence
-- **Hierarchy:** `inotifywait` (Linux kernel inotify, <10ms trigger, 0.00% CPU) $\rightarrow$ `fswatch` (macOS FSEvents) $\rightarrow$ stat-based polling fallback.
-- **Snapshot Hashing:** Deterministic SHA-1 working tree digest computed via `file_signature` (size + epoch mtime) piped to `git hash-object --stdin`.
-- **Debounce:** `wait_for_quiet` polls working tree until consecutive snapshots match over `DEBOUNCE_WAIT` (default 5s). Capped at `MAX_DEBOUNCE` (default 60s).
+**Push** (`push_changes`); returns 0 = everywhere, 1 = failed, 3 = offline, 4 = no remote.
 
-#### Operating Modes & Adaptive History Hygiene (`SYNCALIBUR_MODE`)
-Syncalibur provides four specialized automation personas configured per-repository via `.syncalibur` or globally via `syncalibur.env` (or via `syncalibur mode <name>` / `[m]` hotkey):
-1. **`instant-push` (Continuous Stream Mode):**
-   - Immediate push on every save (even a 1-line edit) after passing Syntax Hold & Secret Shield.
-   - Quiescence settle cooldown defaults to 5s (`BURST_COOLDOWN=5`), allowing rapid consecutive saves to settle cleanly without spamming micro-commits.
-   - Squashing is bypassed (`TIDY_THRESHOLD=999`, `AUTO_TIDY="false"`), and `AUTO_PR="false"`.
-   - Directly pushes to `main` without delay. Ideal for personal study/notes repos (`k8sfundamentals`), learning journals, and solo sandbox projects.
-2. **`developer` (Adaptive Burst & Squash Mode) [Default]:**
-   - 1-2 small commits: Pushed directly to `main` without squashing.
-   - 3+ rapid commits (burst sprint): Enters `BURST_COOLDOWN=20s`. When coding pauses for 20s, auto-squashes (`cmd_tidy`) all unpushed commits into 1 clean Conventional Commit with a rollback backup ref (`refs/syncalibur/backup-HEAD-<timestamp>`).
-   - If user has push permission: Pushes the consolidated commit directly to `main`.
-   - If user lacks permission or branch is protected (`GH006`): Automatically branches to `sync/auto-*` and opens an auto-PR.
-3. **`devops` (Kubernetes, Helm & Infrastructure Guard Mode):**
-   - Built specifically for cloud-native infrastructure, Kubernetes clusters, Helm charts, Dockerfiles, and Terraform repos.
-   - Quiescence settle cooldown is 30s (`BURST_COOLDOWN=30`).
-   - Deep Preflight Gate: Enforces Service port $\leftrightarrow$ targetPort cross-validation, ConfigMap secret protection, Dockerfile non-root execution, Terraform state/credential hygiene, and conflict marker detection.
-   - Multi-group smart staging automatically scopes commits using conventional tags: `infra(k8s):`, `helm:`, `docker:`, `tf:`, `gitops:`.
-   - Halts commit/push with exit code `4` (`DEV_OPS_HOLD`) if any infrastructure policy error is present.
-4. **`pr` (Strict Pull Request Mode):**
-   - Never pushes directly to `main`. Commits are always pushed to an isolated sync branch (`sync/<user>/<branch>-<timestamp>`) and opened as a rich Pull Request with AI summary.
-5. **Configuration Precedence Cascade:**
-   `CLI Flags (--mode=...)` > `Environment (SYNCALIBUR_MODE)` > `Fleet Inline (repos.list [mode=...])` > `Repo-local (<repo>/.syncalibur)` > `Global User Config (syncalibur.env)` > `Default (developer)`.
+- Remote: `SYNCALIBUR_REMOTE`, else `all`, else `origin`, else the first. With `all`, pulls come from `origin`.
+- Several push URLs are pushed one after another, the one we pull from first, each with its own `refs/syncalibur/pushed/` ref.
+- A protected branch (`GH006`) goes to `sync/auto-<time>` with a pull request (`gh` or `glab`).
+- An HTTP error or a refused login is a failure, not "offline". The network probe only saves time: after 5 minutes of "unreachable" the real command is tried anyway.
 
-#### Offline Mode & Network Disconnection Shield
-- **Zero Data Loss Guarantee:** When disconnected from the internet or VPN drops, local file watching, AST syntax verification, Shannon entropy secret scanning, and atomic git commits continue operating at 100% capacity.
-- **Non-Blocking Fast Liveness Probe:** Uses `check_network_liveness` (calling Go engine's TCP dial or `/dev/tcp`) before executing `git fetch` or `git push`.
-- **Silent Local Queuing:** Network connection errors do NOT trigger disruptive diagnostic alert windows. Instead, `.git/syncalibur.offline` is flagged, commits accumulate safely on local HEAD, and the TUI Cockpit displays `🌐 OFFLINE (N queued)`.
-- **Automatic Reconnection Flush:** Once network connectivity restores, the daemon detects the connection, performs safe fetch & rebase (`safe_bidirectional_sync`), flushes queued commits via atomic push, removes the offline flag, and logs the restored state.
+**Locks:** `is_lock_held_by_process`, `heal_stale_index_lock` and `heal_stale_ref_locks` remove a git lock only after 10 minutes and only when no git process works in the repository.
 
-#### Safe Bidirectional Synchronization & In-Memory Clash Shield
-- Runs `safe_bidirectional_sync` before local commit cycles and periodically (`SYNCALIBUR_PULL_INTERVAL=45`).
-- **In-Memory `git merge-tree` Clash Shield:** Before attempting `git rebase` against divergent upstream (`ahead > 0 && behind > 0`), executes:
-  `git merge-tree --write-tree HEAD "${upstream}"`
-  If a merge conflict is detected in memory, the rebase is aborted *before touching a single file on disk or in the index*. Syncalibur marks the repository `BLOCKED_CONFLICT`, halts all background pushes, and prevents partial/split multi-remote desynchronization.
-- **Held-Back Files During Pull:** Quarantined or blocked files stay dirty in the working tree, so the rebase runs with `--autostash`. If the remote changed one of those same files, the pull is paused with an alert that names it, and local content is left untouched.
-- **Config Conflict Auto-Healing (`auto_resolve_config_conflicts`):** When a merge conflict solely involves Syncalibur configuration files (`.syncalibur`, `.syncalibur.env`), Syncalibur automatically parses both sides, reconciles key-value pairs (preserving explicit user changes), stages the file, and commits the merge without human intervention.
-- **Conflict Abort & Recovery Commands (`syncalibur abort` & `syncalibur resolve`):**
-  - `syncalibur abort`: Safely rolls back in-progress `MERGE_HEAD`, `rebase-merge`, or `rebase-apply` operations and clears locks.
-  - `syncalibur resolve [--ours|--theirs]`: Auto-resolves config conflicts or resolves source conflicts according to developer strategy.
-  - Interactive Cockpit `[a]` key: Instantly aborts active merges directly from the TUI.
-- **Conflict Self-Healing:** If an unexpected conflict occurs during fast-forward, Syncalibur immediately aborts (`git rebase --abort`) to protect working tree integrity, records diagnostic metadata in `.git/syncalibur.failure`, and opens a diagnostic terminal alert window with masked details.
+## 7. Contracts
 
-#### Git Submodules, Worktrees & Lock Contention Resilience
-- **Mutation Backoff (`run_git_with_backoff`):** All `git add` and `git commit` mutations are guarded with exponential retry backoff, ensuring concurrent IDE saves or manual git commands do not trigger unhandled failure states.
-- **Robust Lock Detection (`repo_busy`):** Safely expands `${GIT_DIR}/refs/heads/*.lock` using `shopt -s nullglob`, preventing bash literal glob matching errors.
-- **Cross-Platform Stale Lock Safety (`is_lock_held_by_process`):** Inspects `/proc` on Linux, `lsof` on macOS, and conservatively retains locks on platforms without inspection tools rather than risking corruption.
-- **Secret Redaction in Alerts:** `trigger_failure_alert` scrubs and masks credential content before writing to `.git/syncalibur.failure` or broadcasting to external Discord/Slack webhooks.
-- **Git Worktree Support:** Resolves repository common configuration via `git rev-parse --git-common-dir` and installs hooks portably using `git rev-parse --git-path hooks`.
-- **Battery-Friendly Idle Loop:** Gates `has_changes_in_scope` invocations on kernel `fs_changed` notifications, eliminating idle CPU polling wakeups (saving up to 240 git forks per minute when idle).
-- **Recursive Submodule Push:** All `git push` operations include `--recurse-submodules=on-demand`, guaranteeing that submodules are pushed in dependency order before the parent repository.
-- **Submodule Directory Resolution (`isGitRepoDir` & `resolveGitDir`):** Recognizes `.git` files (gitdir pointers in submodules and worktrees) and locates `syncalibur.pid` and `syncalibur.log` accurately via `git rev-parse --absolute-git-dir`.
-- **Detached HEAD Guard (`assert_git_operable`):** Halts commit and push commands if HEAD is detached (`git symbolic-ref -q HEAD`), preventing orphaned commits and inadvertent overwrites.
-- **Non-Interactive Batch Mode:** Exports `GIT_TERMINAL_PROMPT=0` and non-interactive `GIT_SSH_COMMAND` (`-o BatchMode=yes -o ConnectTimeout=10`), guaranteeing background daemons never hang waiting for user keyboard input.
+### Files in the repository's git folder (`syncalibur.*`)
 
-#### Multi-Remote Routing & Zero-Touch Repository Provisioning
-- Queries push URLs across `remote.<name>.pushurl` and `remote.<name>.url` to target multi-remote configurations (e.g. GitHub + GitLab mirrors).
-- **Auto-Provisioning:** If remote repository does not exist on GitHub/GitLab (404 / Repository not found), uses `gh repo create` or GitLab API with user token to provision the private/public repository on the fly and bind remote.
+| File | Meaning |
+| :--- | :--- |
+| `.lock` | flock held = a daemon is running. Without `flock`: `.daemon` and `.pid`, checked by start time or command line |
+| `.daemon`, `.daemon-id`, `.pid` | Process ids; a mark to notice a replaced repository |
+| `.log` | Log, shortened at `LOG_MAX_KB` |
+| `.push_state` | `STATE\|epoch\|HH:MM:SS\|details`, one line. States: `IN_SYNC`, `PUSHING`, `FAILED`, `OFFLINE`, `BLOCKED_SHIELD`, `BLOCKED_SYNTAX`, `BLOCKED_CONFLICT`, `PAUSED`. Written by `record_push_state`; replaced or removed when the condition ends |
+| `.last_push` | `epoch\|HH:MM:SS\|commit\|targets` |
+| `.failure` | Last failure: time, stage, target, reason, hint, then details |
+| `.alert_sent`, `.alert_ts`, `.alert.lock` | Alerts sent (same one again after 6 hours), time of the last window, window open |
+| `.pause` | Paused. Content `undo` = by `undo`, `user` = by the user; only the first kind ends by itself |
+| `.undone`, `.undone_at` | Pushed commits taken off by `undo`; `reattach_undone` goes back to them |
+| `.noshield` | Shields off for this repository |
+| `.sync`, `.upd` | Triggers: sync now, look for an update |
+| `.offline`, `.probe.*`, `.auth` | Offline mark, probe results, cached login check |
+| `.merging`, `.commit/`, `.update-problem` | History change in progress, work folder and lock of `commit_changes`, last self-update problem |
 
-#### Self-Update & Hot Reload Engine
-- Daemon periodically checks Syncalibur's own repository (`SELF_REPO_ROOT`).
-- If upstream changes exist: pulls updates (`git pull --rebase --autostash`), recompiles Go engine (`go build -ldflags="-s -w"`), and executes **in-place process replacement**:
-  ```bash
-  trap - EXIT
-  exec bin/syncalibur daemon-exec syncalibur.sh run
-  ```
-  The running daemon image is replaced in memory without modifying PID, keeping systemd/launchd supervisors intact.
+Refs under `refs/syncalibur/`: `timeline/` (newest 50 commits), `redo-*`, `checkpoint-*`, `backup-HEAD-*` (tidy), `backup-resolve-*`, `pre-pull`, `rescue`, `before-rewrite/`, `pushed/`, `upstream/`, `pr/`.
 
-#### 12-Point Diagnostic Doctor (`cmd_doctor`)
-1. Go Native Engine compiled & executable.
-2. Filesystem event watcher active (`inotifywait` / `fswatch` / `polling`).
-3. Git repository state (unlocked, no stale `index.lock`, process-aware lock detection).
-4. Daemon process status (PID + CPU%/RAM consumption).
-5. OS Auto-Start service registration (`systemd`, `launchd`, `vbs`, `cron`).
-6. Provider authentication (GitHub/GitLab CLI or token).
-7. Push destinations configured.
-8. Self-watching updater enabled.
-9. Global CLI command symlinked in `$PATH`.
-10. Telegram Bot & Webhooks reachable.
-11. Preflight syntax & secret shield verification.
-12. DevOps & GitOps Guard (Kubernetes manifest validator, Dockerfile linter, Terraform hygiene, Git conflict markers).
+Git config: `syncalibur.mode`, `syncalibur.<remote>.seenurl`.
 
----
+### Exit codes of the command
 
-## 4. Multi-Repository Fleet Mode (`repos.list`)
+- 0 done, 1 failed or refused, 2 wrong command or option.
+- `save`, `push`, `commit`: 0 also when some files were held back and the rest was committed; 1 when every changed file was held back or a step failed.
+- `check`: 2 = syntax or conflict markers, 3 = secrets, 1 = the scan could not run. With `--staged` (the hook) also 127 = no engine.
+- `resolve`: 1 while something is unresolved. `doctor`: 1 when a check fails. `fleet start|stop`: 1 when one repository failed.
 
-Syncalibur supervises an arbitrary fleet of repositories simultaneously, with each repository running in its own tailored operating mode.
-- **Config File:** `repos.list` (gitignored, template: `repos.list.example`).
-- **Extended Fleet Syntax:**
-  ```text
-  # Standard path (uses repo's .syncalibur or global default)
-  /home/ysf/Syncalibur
+### Engine subcommands
 
-  # Bracketed attributes
-  /home/ysf/k8sfundamentals [mode=instant-push] [remote=origin]
+- `daemon-exec <script> run`
+- `preflight <repo> [--json] [--staged-only] [--secrets-only] [--no-shield] [--no-syntax] [--scope <path>] [--quarantine-file <f>] [--hold-file <f>]`: the two files get NUL-terminated raw paths. Exit codes: 0 clean, 2 syntax hold only, 3 secrets, 4 DevOps errors only (advisory), 5 the scan could not run. Callers treat any other code like 5.
+- `smart-stage <repo> --staged -z`: per group `G`, scope, type, n, then n paths, each NUL-terminated. Without `-z`: text for people.
+- `commit-msg <repo>`, `prompt <repo> [--format=] [--short]`, `sparkline <repo>`, `render-logo <png> <out>`
+- `status <script> <repo>`, `watch <script> <repo> [--plain]`, `fleet-scan <dir>`, `fleet-status <file>`
+- `probe-network <url> <ms>`: 0 = reachable or can't tell, 1 = surely unreachable
+- `webhook <url> <event> <repo> <branch> <title> <message> <details>`, `telegram <token> <chat> ...`
+- `release [auto|patch|minor|major] [--dry-run] [--draft]`; `--draft` is for the release workflow
 
-  # Inline key-value attributes
-  /home/ysf/Erasmus-Connect mode=pr remote=origin
-  ```
-- **Commands:**
-  - `syncalibur fleet scan [dir]`: Recursively crawls directory to depth 3 and auto-enrolls all Git repositories.
-  - `syncalibur fleet add <path> [--mode=instant-push|developer|devops|pr]`: Enrolls repository with specified mode.
-  - `syncalibur fleet status`: Concurrent Go probe displaying tabular status of all enrolled repositories, including active `MODE` (`⚡ instant-push`, `🛠 developer`, `☸ devops`, `🔀 pr`), daemon PID, unpushed counts, and dirty file status.
-  - `syncalibur fleet start`: Starts background sync daemons for all repositories according to their configured per-repo modes.
-  - `syncalibur fleet stop`: Terminates all fleet background daemons.
+## 8. Services, self-update, releases
 
----
+- `install` registers one repository: systemd user unit, launchd agent, Windows Startup script, or cron `@reboot` plus a desktop autostart entry. A second config file (`SYNCALIBUR_CONFIG=~/work.env`) gets its own service, `syncalibur-work`. Fleet repositories get a daemon each from `fleet start`, without autostart.
+- The home folder, `/` and folders above home are refused (`is_too_broad_to_watch`; `install --force` overrides).
+- Self-update follows the branch of the clone (normally `main`) every `SELF_CHECK_INTERVAL` seconds: fetch, build the new engine aside, run it, fast-forward, replace, reload in the same process. If the clone has commits of its own, or the build fails, the running version stays.
+- `syncalibur release` works in any repository: it counts from the last `vX.Y.Z` tag, writes the changelog, commits, tags and pushes commit and tag together or takes both back. In this repository it also updates the version in `main.go`, `syncalibur.sh` and `site/`.
+- The changelog section of a release is generated from the commit subjects and goes above the newest `## [vX.Y.Z]`. A `## [Unreleased]` section is not taken into it: it stays on top. Move its text into the new version by hand.
+- `.github/workflows/release.yml` (started by hand) does this, then builds the engine for six platforms.
 
-## 5. CI/CD & Automated Release Pipelines
+## 9. Tests
 
-### 5.1 Continuous Integration (`.github/workflows/ci.yml`)
-- Triggers on `push` and `pull_request` to `main`/`master`.
-- **Gates:**
-  1. `bash -n syncalibur.sh && bash -n install.sh` (Shell syntax validation).
-  2. `shellcheck -S error syncalibur.sh install.sh` (Static analysis).
-  3. `go vet ./cmd/syncalibur-engine` (Go compiler static analysis).
-  4. `go build -trimpath -ldflags="-s -w" -o bin/syncalibur-engine ./cmd/syncalibur-engine` (Engine build).
-  5. Smoke tests (`render-logo`, `sparkline`).
-  6. Git index hygiene assertion (verifies `syncalibur.env` and `repos.list` are never tracked).
+| Suite | Covers |
+| :--- | :--- |
+| `go test ./...` | Engine |
+| `tests/commit.sh` | What is staged, scanned, held back and committed; locks; config merges |
+| `tests/sync.sh` | Pull, push, daemon loop, self-update |
+| `tests/cli.sh` | Each command a person types |
+| `tests/lifecycle.sh` | Config, engine build, start and stop, services, fleet, alerts |
+| `tests/install.sh` | Installer |
+| `tests/e2e.sh` | Two machines, one remote, real daemons |
 
-### 5.2 Controlled SemVer & Release Pipeline (`.github/workflows/release.yml`)
-- Triggers on manual **`workflow_dispatch`** with parameter inputs (`bump`: auto/patch/minor/major, `dry_run`: boolean).
-- Prevents runaway tag inflation on routine documentation and chore commits.
-- **Mechanics:**
-  1. Evaluates all commits since last Git tag.
-  2. Bumps SemVer:
-     - Breaking change $\rightarrow$ Major (`vX+1.0.0`)
-     - `feat:` $\rightarrow$ Minor (`vX.Y+1.0`)
-     - `fix:`, `perf:`, `chore:`, etc. $\rightarrow$ Patch (`vX.Y.Z+1`)
-  3. Prepend categorized release notes to `CHANGELOG.md`.
-  4. Syncs version constants across `cmd/syncalibur-engine/main.go` and `syncalibur.sh`.
-  5. Commits `chore(release): bump version to <tag>`, creates annotated tag, and pushes to remote.
-  6. Creates GitHub Release via `gh release create` and attaches compiled binary `bin/syncalibur`.
+`--list` prints the names, a name as argument runs only that test, exit code 1 means a failure. Each test has its own HOME, local remotes, and stubs for `ssh`, `gh`, `glab` and `curl`.
 
----
+## 10. Configuration keys
 
-## 6. Complete Configuration Reference (`syncalibur.env`)
+`CONFIG_KEYS` in `syncalibur.sh` is the list of known keys. "Repo" = may also be set in a repository's `.syncalibur`, without the `SYNCALIBUR_` prefix if you like.
 
-| Variable Name | Default Value | Description |
-| :--- | :--- | :--- |
-| `SYNCALIBUR_REPO_PATH` | `"."` | Local folder or repository to watch and sync. |
-| `SYNCALIBUR_BIDIRECTIONAL` | `"true"` | Enables automatic remote fetch and rebase (`auto-pull`). |
-| `SYNCALIBUR_PULL_INTERVAL` | `45` | Interval in seconds between background remote fetch cycles. |
-| `SYNCALIBUR_SEMANTIC_COMMITS` | `"true"` | Formats commits according to Conventional Commits. |
-| `SYNCALIBUR_COMMIT_STYLE` | `"conventional"` | Commit style (`conventional` or `simple`). |
-| `SYNCALIBUR_SMART_STAGING` | `"true"` | Partitions multi-concern changes into atomic semantic commits. |
-| `SYNCALIBUR_AI_COMMIT` | `"false"` | Local Ollama LLM commit message hook. |
-| `SYNCALIBUR_OLLAMA_MODEL` | `"qwen2.5-coder:1.5b"`| Local Ollama model identifier. |
-| `SYNCALIBUR_SELF_AUTO_UPDATE` | `"true"` | Watches Syncalibur's own repo, auto-pulls, rebuilds, hot-reloads. |
-| `SYNCALIBUR_SELF_CHECK_INTERVAL`| `120` | Interval in seconds for checking upstream Syncalibur updates. |
-| `SYNCALIBUR_AUTO_CREATE_REMOTE` | `"false"` | Auto-creates remote repository on GitHub/GitLab if absent. |
-| `SYNCALIBUR_REPO_VISIBILITY` | `"private"` | Visibility for auto-created repositories (`private`/`public`). |
-| `SYNCALIBUR_ALERT_TERMINAL` | `"true"` | Pops open a diagnostic terminal window upon sync error. |
-| `SYNCALIBUR_ALERT_COOLDOWN` | `600` | Cooldown period (in seconds) between popup alert windows. |
-| `SYNCALIBUR_TELEGRAM_BOT_TOKEN` | `""` | Telegram Bot token for instant mobile/desktop HTML cards. |
-| `SYNCALIBUR_TELEGRAM_CHAT_ID` | `""` | Telegram destination chat ID. |
-| `SYNCALIBUR_WEBHOOK_URL` | `""` | Discord, Slack, Telegram, or custom webhook URL. |
-| `SYNCALIBUR_WEBHOOK_EVENTS` | `"failure,recovery,summary"` | Comma-delimited list of webhook events to dispatch. |
-| `SYNCALIBUR_WEBHOOK_ON_SUCCESS` | `"false"` | Dispatches webhook on every successful push when true. |
-| `SYNCALIBUR_REMOTE` | `""` | Target remote name (empty auto-selects `"all"` or `"origin"`). |
-| `SYNCALIBUR_USE_FS_EVENTS` | `"true"` | Uses kernel filesystem events (`inotifywait` / `fswatch`). |
-| `SYNCALIBUR_POLL_INTERVAL` | `3` | Idle watcher timeout / polling loop interval in seconds. |
-| `SYNCALIBUR_DEBOUNCE_WAIT` | `5` | Quiescence delay (seconds) after last file write before committing. |
-| `SYNCALIBUR_MAX_DEBOUNCE` | `60` | Maximum debounce wait before forcing commit. |
-| `SYNCALIBUR_BURST_COOLDOWN` | `20` | Cooldown window (seconds) to batch rapid edits before pushing. |
-| `SYNCALIBUR_AUTO_TIDY` | `"true"` | Automatically squashes burst micro-commits (`unpushed > 1`) into 1 clean commit. |
-| `SYNCALIBUR_AUTO_PR` | `"false"` | Pushes to feature branch and auto-creates Pull Request. |
-| `SYNCALIBUR_MAX_FILE_SIZE_MB` | `50` | Maximum file size in MiB before quarantine. |
-| `SYNCALIBUR_SENSITIVE_PATTERNS` | `*.tfstate ...` | Space-delimited patterns for credential quarantine. |
-| `SYNCALIBUR_PROTECT_SYNTAX` | `"true"` | Multi-language syntax hold guard. |
-| `SYNCALIBUR_SECRET_SHIELD` | `"true"` | Shannon entropy & pattern credential detector. |
-| `SYNCALIBUR_RETRY_BASE` | `30` | Initial exponential backoff retry interval (seconds). |
-| `SYNCALIBUR_RETRY_MAX` | `900` | Maximum exponential backoff retry cap (15 minutes). |
-| `SYNCALIBUR_PUSH_TIMEOUT` | `120` | Network timeout (seconds) for git push commands. |
-| `SYNCALIBUR_LOG_MAX_KB` | `1024` | Maximum log size before automatic rotation. |
+| Key | Default | Repo | Meaning |
+| :--- | :--- | :---: | :--- |
+| `SYNCALIBUR_REPO_PATH` | `.` | | Repository or subfolder to watch; `.` = none chosen |
+| `SYNCALIBUR_MODE` | `autopilot` | ✓ | `autopilot` or `manual` |
+| `SYNCALIBUR_BIDIRECTIONAL` | `true` | ✓ | Two-way; `false` = one-way |
+| `SYNCALIBUR_REMOTE` | empty | ✓ | Remote; empty = `all`, `origin`, first |
+| `SYNCALIBUR_FLEET_LIST` | `repos.list` next to the script | | Fleet list |
+| `SYNCALIBUR_DEBOUNCE_WAIT` | `5` | ✓ | Quiet seconds before a commit |
+| `SYNCALIBUR_MAX_DEBOUNCE` | `60` | ✓ | Commit after this long anyway |
+| `SYNCALIBUR_BURST_COOLDOWN` | `5` (manual: `0`) | ✓ | Seconds between commit and push |
+| `SYNCALIBUR_PULL_INTERVAL` | `45` | ✓ | Seconds between fetches |
+| `SYNCALIBUR_USE_FS_EVENTS` | `true` | | Use `inotifywait` or `fswatch` |
+| `SYNCALIBUR_POLL_INTERVAL` | `3` | ✓ | Seconds between looks |
+| `SYNCALIBUR_SEMANTIC_COMMITS` | `true` | ✓ | Conventional Commit messages |
+| `SYNCALIBUR_COMMIT_STYLE` | `conventional` | ✓ | or `simple` |
+| `SYNCALIBUR_SMART_STAGING` | `true` | ✓ | Separate commits per concern |
+| `SYNCALIBUR_AUTO_TIDY` | `false` | ✓ | Squash unpushed commits before a push |
+| `SYNCALIBUR_TIDY_THRESHOLD` | `999` | ✓ | From this many commits on (at least 2) |
+| `SYNCALIBUR_AUTO_PR` | `false` | | `true`, or `burst` (from the threshold on) |
+| `SYNCALIBUR_AI_COMMIT` | `false` | | Commit messages by a local Ollama model |
+| `SYNCALIBUR_OLLAMA_MODEL` | `qwen2.5-coder:1.5b` | | Its name |
+| `SYNCALIBUR_COMMIT_TIMEOUT` | `300` | | Seconds for `git commit` with hooks; `0` = no limit |
+| `SYNCALIBUR_SECRET_SHIELD` | `true` | | `false` turns off secret and syntax checks |
+| `SYNCALIBUR_PROTECT_SYNTAX` | `true` | | Syntax check only |
+| `SYNCALIBUR_DISABLE_SHIELDS` | `false` | | `true` = both off. `SYNCALIBUR_SHIELD=false` is an alias |
+| `SYNCALIBUR_SENSITIVE_PATTERNS` | list | | Names that are never committed |
+| `SYNCALIBUR_SYNC_BINARY` | `false` | | Sync files with null bytes |
+| `SYNCALIBUR_BINARY_PATTERNS` | list | | Archives, programs, databases |
+| `SYNCALIBUR_MAX_FILE_SIZE_MB` | `50` | | Size limit in MiB |
+| `SYNCALIBUR_ALERT_TERMINAL` | `true` | | Window on a failure |
+| `SYNCALIBUR_ALERT_COOLDOWN` | `600` | | Seconds between windows |
+| `SYNCALIBUR_TELEGRAM_BOT_TOKEN`, `SYNCALIBUR_TELEGRAM_CHAT_ID` | empty | | Telegram |
+| `SYNCALIBUR_WEBHOOK_URL` | empty | | Discord, Slack or generic JSON |
+| `SYNCALIBUR_WEBHOOK_EVENTS` | `failure,recovery,summary` | | also `success`, `all` |
+| `SYNCALIBUR_WEBHOOK_ON_SUCCESS` | `false` | | Message for every push |
+| `SYNCALIBUR_SELF_AUTO_UPDATE` | `true` | | Self-update |
+| `SYNCALIBUR_SELF_CHECK_INTERVAL` | `120` | | Seconds, at least 15 |
+| `SYNCALIBUR_AUTO_CREATE_REMOTE` | `false` | | Create a missing remote repository |
+| `SYNCALIBUR_REPO_VISIBILITY` | `private` | | or `public` |
+| `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN` | empty | | Login without `gh` or `glab` |
+| `SYNCALIBUR_RETRY_BASE`, `SYNCALIBUR_RETRY_MAX` | `30`, `900` | | Pause after a failed push, doubling |
+| `SYNCALIBUR_PUSH_TIMEOUT` | `120` | | Seconds for a push |
+| `SYNCALIBUR_LOG_MAX_KB` | `1024` | | Log size |
+| `SYNCALIBUR_SERVICE_NAME` | `syncalibur` | | Service name |
 
----
+`SYNCALIBUR_REPO_DIR` and the `AUTO_SYNC_*` keys are old names that still work.
 
-## 7. Living Memory Protocol & Maintenance Rules
+Only from the environment: `SYNCALIBUR_CONFIG` (config file), `SYNCALIBUR_PROBE_VETO_SECONDS` (300), `SYNCALIBUR_STALL_ALERT_SECONDS` (600), `SYNCALIBUR_COLOR_DEPTH`; for `install.sh`: `SYNCALIBUR_HOME`, `SYNCALIBUR_REPO_URL`.
 
-Whenever changes are made to this codebase in future sessions:
-1. **Never Break Zero-Dependency Standard:** The Go engine must remain 100% standard library. Do not add external third-party Go modules.
-2. **Never Break Test Suite:** Any new Go feature must have matching unit test cases in `cmd/syncalibur-engine/main_test.go` (`go test -v ./...` must pass).
-3. **Never Break POSIX/Bash Syntax:** All shell script modifications must pass `bash -n syncalibur.sh` and `bash -n install.sh`.
-4. **Update This Memory Ledger:** When introducing new configuration flags, altering lifecycle behavior, or expanding command capabilities, update:
-   - `PROJECT_MEMORY.md` (this file)
-   - `syncalibur.env.example`
-   - `syncalibur.sh` (including `CONFIG_KEYS` array)
+## 11. Rules for changes
+
+1. Go: standard library only, Go 1.22 language level, and it must build for macOS and Windows (`GOOS=windows go vet ./...`).
+2. Bash: `syncalibur.sh` and `install.sh` must run with bash 3.2: no `mapfile`, `declare -A`, `${x,,}`, `local -n`, `wait -n`, `${arr[-1]}`, `&>>`. Empty arrays need `${arr[@]+"${arr[@]}"}`. Don't rely on `timeout`, `flock`, `jq`, GNU `stat`, `date -d` or `sed -i` without a fallback. Tests may use bash 4.3.
+3. File names are bytes: use `-z` and NUL, never parse quoted names.
+4. A new or changed config key goes into `CONFIG_KEYS`, `syncalibur.env.example` and section 10 together, and into `REPO_CONFIG_KEYS` only if it is harmless in the hands of anyone who can push.
+5. A bug fix comes with a test that fails without it.
+6. Texts for users: plain, short English that says what to do next.
+7. No credentials in files, not even fake ones that look real: build them from parts in tests. No personal names, paths or private repository names.

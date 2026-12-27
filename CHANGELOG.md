@@ -1,5 +1,62 @@
 # Changelog
 
+All notable changes to **Syncalibur** are documented in this file.
+The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and follows [Conventional Commits](https://www.conventionalcommits.org/).
+
+## [Unreleased]
+
+### What you may notice after updating
+- Images, most PDFs and other binary files are still not synced. `SYNCALIBUR_SYNC_BINARY="true"` now turns that on.
+- Go is required: without the scan that is written in Go, nothing is committed, unless you run `syncalibur shield off`.
+- A repository's `.syncalibur` can only set the mode, direction, times, remote name and commit style. Shields, tokens, webhooks and pull requests belong in your own `syncalibur.env`.
+- Exit codes mean something: 1 when a command failed or held everything back, 2 for an unknown command, `check` returns 2 or 3 for findings, `doctor` 1 for a failure.
+- The shell prompt shows nothing in repositories Syncalibur doesn't manage, and `○ OFF` when the daemon is not running.
+- Undo, abort and shields off in the dashboard need a second key press.
+- A command is about the repository you are in, not always about the installed one.
+
+### Data safety
+- The installer no longer turns the home folder into a repository when you run it there, and never deletes an existing folder.
+- Local files that are not committed, or not tracked by git, are never overwritten by a pull.
+- After a crash or power cut in the middle of a pull, the next start goes back to the state before it.
+- Locks of git commands that are still running, such as an open commit editor, are no longer removed.
+- `tidy` can no longer drop commits of another machine, and `undo` handles commits that are already pushed.
+- When the watched folder is missing, for example an unmounted drive, the daemon waits instead of syncing another folder.
+
+### Syncing
+- One file with a secret or a syntax error no longer stops the whole repository; only that file is held back.
+- `syncalibur resolve` really solves a conflict: it shows the files, takes the version you choose, and pushes.
+- Two-way sync works with git older than 2.38, where every divergence used to look like a conflict.
+- A force-push on the remote is followed, and the old state is kept.
+- With several push URLs, each is tracked on its own; one that is down doesn't hide or stop the others.
+- Edits made during a commit, a push or a pause are no longer forgotten, and files with unusual names are synced.
+- Remotes behind an SSH alias, a proxy or a local path no longer count as offline.
+
+### Secret shield
+- Exactly what was scanned gets committed. A file changed or staged in between can't slip through.
+- Every file is scanned to the end, and many more kinds of tokens are recognised.
+- Far fewer false alarms: real parsers decide about syntax, and placeholders, hashes and identifiers pass.
+- The git hook stops bad commits (it never did before) and keeps the hooks you already have.
+
+### Commands
+- New: `undo --revert`, `mode --local`, `save --no-shield` for one run, `fleet add --mode` and `--remote`.
+- `save` names every file it held back, and reports success only when it pushed.
+- Unknown options and typos such as `mode manuel` are refused instead of doing something else.
+- `release` pushes commit and tag together or takes both back.
+
+### Cockpit
+- Prompt, dashboard, `watch` and the fleet table show the same, real state of the repository you are looking at.
+
+### Install & service
+- A crashed daemon is restarted, `stop` only signals Syncalibur's own processes, and `fleet start` works next to an installed service.
+- A self-update builds and tries the new version first; when that fails, the old one keeps running.
+- Each failure is reported once, then again after 6 hours, with one message when it is over. Credentials are masked in all messages.
+
+### Performance
+- 2000 changed files are committed in about 5 seconds instead of 59, and the open dashboard uses about 1% of a CPU core instead of 10 to 17%.
+
+### Tests
+- New shell tests for commits, syncing, commands, services and the installer, and an end-to-end test with two machines.
+
 ## [v2.2.0] - 2026-10-20
 
 ### 🚀 Features
@@ -47,12 +104,6 @@
 - **logo_data**: remove logo_data.go (+0/-26) ([`6ac5a48`](https://github.com/YusufKaya00/Syncalibur/commit/6ac5a48))
 - **main_test**: update TestLoadLogoLines (+17/-1) ([`2ee33a8`](https://github.com/YusufKaya00/Syncalibur/commit/2ee33a8))
 - **main**: update loadLogoLines() (+2/-25) ([`33eb136`](https://github.com/YusufKaya00/Syncalibur/commit/33eb136))
-
-
-All notable changes to **Syncalibur** are documented in this file.
-The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and follows [Conventional Commits](https://www.conventionalcommits.org/).
-
----
 
 ## [v2.0.0] - 2026-10-20
 

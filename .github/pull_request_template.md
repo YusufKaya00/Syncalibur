@@ -1,37 +1,27 @@
-## ◈ Summary
+## What and why
 
-<!-- Briefly describe what this Pull Request adds, fixes, or improves, and why. -->
+<!-- What went wrong or was missing for the user, and what changes. Link the issue if there is one. -->
 
-| Field | Details |
-| :--- | :--- |
-| **Trigger** | Manual PR / Protected Branch Auto-PR (`GH006`) |
-| **Target Branch** | `main` |
-| **Sync Engine** | Syncalibur Autonomous Git Daemon |
+## Area
 
----
+- [ ] Engine (`cmd/syncalibur-engine/`)
+- [ ] Command and daemon (`syncalibur.sh`)
+- [ ] Installer or workflows (`install.sh`, `.github/`)
+- [ ] Documentation, examples or website
 
-## 📂 Changed Files & Diff Telemetry
+## Checked
 
-<!-- List key modified files or paste `git diff --stat` output below: -->
+<!-- Tick only what you ran. -->
 
-- 
+- [ ] `bash -n syncalibur.sh install.sh`
+- [ ] `shellcheck -S warning syncalibur.sh install.sh` shows no new warnings
+- [ ] `go vet ./...` and `go test ./...`
+- [ ] The scripts in `tests/` that cover this change: <!-- which ones -->
+- [ ] A bug fix has a test that fails without it
+- [ ] Shell code runs with bash 3.2 (macOS)
+- [ ] New or changed config keys are in `CONFIG_KEYS`, `syncalibur.env.example` and `PROJECT_MEMORY.md`
+- [ ] No `syncalibur.env`, `repos.list`, binaries, credentials or personal paths
 
----
+## What users will notice
 
-## 🧩 Component Area
-
-- [ ] **Go Core Engine** (`cmd/syncalibur-engine/main.go`)
-- [ ] **Daemon & Service Supervisor** (`syncalibur.sh`)
-- [ ] **Public Installer & Packaging** (`install.sh`, `.github/`)
-- [ ] **Documentation & Config Templates** (`README.md`, `syncalibur.env.example`, `repos.list.example`)
-- [ ] **Application / Repository Code** (watched project files)
-
----
-
-## 🛡️ Verification & Safety Checklist
-
-- [x] Secret & large-file safety shield verified (no `.env`, `.pem`, `.key`, `.tfstate`, or binaries > limit)
-- [x] Personal `syncalibur.env` and `repos.list` files are **not** included in this PR
-- [ ] `bash -n syncalibur.sh && bash -n install.sh` passes without syntax errors
-- [ ] `go build ./cmd/syncalibur-engine` compiles cleanly with zero external dependencies
-- [ ] `syncalibur doctor` passes all 10 diagnostic checks
+<!-- Changed defaults, messages or exit codes, or "nothing". -->
