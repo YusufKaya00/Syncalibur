@@ -966,9 +966,13 @@ UPD_TRIGGER_FILE="${GIT_DIR}/syncalibur.upd"
 PUSH_STATE_FILE="${GIT_DIR}/syncalibur.push_state"
 
 # launchd services installed by older versions send the output to the log, which log() writes as well; systemd keeps
-# its own copy in the journal. Either way each line would be stored twice.
-if [[ "${SYNCALIBUR_CMD}" == "run" && ! -t 1 ]] && [[ /dev/stdout -ef "${LOG_FILE}" || -n "${JOURNAL_STREAM:-}" ]]; then
-  export SYNCALIBUR_BACKGROUND=1
+# its own copy in the journal. Either way each line would be stored twice. Compare dev:ino against JOURNAL_STREAM so a
+# child process with redirected stdout (pipe/file) does not silence its own output merely by inheriting the variable.
+if [[ "${SYNCALIBUR_CMD}" == "run" && ! -t 1 ]]; then
+  if [[ /dev/stdout -ef "${LOG_FILE}" ]] \
+    || { [[ -n "${JOURNAL_STREAM:-}" ]] && [[ "$(stat -L -c '%d:%i' /dev/stdout 2>/dev/null)" == "${JOURNAL_STREAM}" ]]; }; then
+    export SYNCALIBUR_BACKGROUND=1
+  fi
 fi
 
 # The git directory of a repository, without asking git when it is the one this process works on
@@ -3282,36 +3286,44 @@ stop_self_update() {
   SELF_UPDATE_PID=""
 }
 
+SELF_UPDATE_PENDING=0
+
 sync_and_update_self_repo() {
   local now force_upd=0
   # Consume the trigger even when updates are off: a leftover file makes wait_for_fs_change spin
   if [[ -f "${UPD_TRIGGER_FILE}" ]]; then
     rm -f "${UPD_TRIGGER_FILE}" 2>/dev/null || true
-    force_upd=1
+    SELF_UPDATE_PENDING=1
   fi
   reload_if_version_changed
-  [[ "${SELF_AUTO_UPDATE}" == "true" ]] || return 0
-  [[ -n "${SELF_REPO_ROOT}" && -d "${SELF_REPO_ROOT}/.git" ]] || return 0
-  # Its own daemon pulls it like any other repository; the reload above does the rest
-  [[ "${SELF_REPO_ROOT}" != "${REPO_ROOT}" ]] || return 0
+  if [[ "${SELF_AUTO_UPDATE}" != "true" || -z "${SELF_REPO_ROOT}" || ! -d "${SELF_REPO_ROOT}/.git" || "${SELF_REPO_ROOT}" == "${REPO_ROOT}" ]]; then
+    SELF_UPDATE_PENDING=0
+    return 0
+  fi
+  force_upd="${SELF_UPDATE_PENDING}"
   now="$(date +%s)"
   if (( ! force_upd )) && (( now - LAST_SELF_CHECK_TS < SELF_CHECK_INTERVAL )); then
     return 0
   fi
-  LAST_SELF_CHECK_TS="${now}"
 
   local self_branch self_remote="origin"
   self_branch="$(git -C "${SELF_REPO_ROOT}" symbolic-ref --quiet HEAD 2>/dev/null || echo "")"
   self_branch="${self_branch#refs/heads/}"
-  [[ -n "${self_branch}" ]] || return 0
-  git -C "${SELF_REPO_ROOT}" remote get-url "${self_remote}" >/dev/null 2>&1 || return 0
+  if [[ -z "${self_branch}" ]] || ! git -C "${SELF_REPO_ROOT}" remote get-url "${self_remote}" >/dev/null 2>&1; then
+    SELF_UPDATE_PENDING=0
+    LAST_SELF_CHECK_TS="${now}"
+    return 0
+  fi
 
-  # One daemon of a fleet does the work, the others reload when it is done
+  # One daemon of a fleet does the work, the others reload when it is done. If another check is still in flight,
+  # keep SELF_UPDATE_PENDING so an explicit trigger is retried once the lock clears.
   SELF_UPDATE_LOCK="${SELF_REPO_ROOT}/.git/syncalibur.updating"
   if ! mkdir "${SELF_UPDATE_LOCK}" 2>/dev/null; then
     (( now - $(file_mtime_epoch "${SELF_UPDATE_LOCK}") > 1800 )) || return 0
     touch "${SELF_UPDATE_LOCK}" 2>/dev/null || return 0
   fi
+  SELF_UPDATE_PENDING=0
+  LAST_SELF_CHECK_TS="${now}"
   # In the background: a build can take minutes. reload_if_version_changed notices the result.
   (
     RUN_ID="-update"
@@ -3555,7 +3567,7 @@ git_process_in_repo() {
       cwd="$(readlink "${dir}/cwd" 2>/dev/null)" || continue
       argv=()
       { while IFS= read -r -d '' word; do argv+=("${word}"); done < "${dir}/cmdline"; } 2>/dev/null
-      git_process_matters "${cwd}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" "${roots[@]}" && return 0
+      git_process_matters "${cwd}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" ${roots[@]+"${roots[@]}"} && return 0
     done
   elif command -v lsof >/dev/null 2>&1; then
     while IFS= read -r word; do
@@ -3563,7 +3575,7 @@ git_process_in_repo() {
         p*) pid="${word#p}" ;;
         n*)
           read -r -a argv <<< "$(ps -o args= -p "${pid}" 2>/dev/null)"
-          git_process_matters "${word#n}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" "${roots[@]}" && return 0
+          git_process_matters "${word#n}" "$(git_subcommand ${argv[@]+"${argv[@]}"})" ${roots[@]+"${roots[@]}"} && return 0
           ;;
       esac
     done < <(lsof -a -c git -d cwd -Fpn 2>/dev/null)
@@ -4015,8 +4027,15 @@ list_blocked() {
   fi
 
   [[ "${SYNC_BINARY}" == "true" ]] && return 0
-  # grep only narrows it down (it looks at more than the first 8000 bytes, and lists empty files)
-  if [[ "$(LC_ALL=C grep -IL --null '' /dev/null 2>/dev/null | tr '\0' '!')" == "/dev/null!" ]]; then
+  # grep only narrows it down (it looks at more than the first 8000 bytes, and lists empty files).
+  # Probe with a file containing a NUL byte: BSD grep -IL skips binary files instead of listing them.
+  local grep_ok=0
+  if printf 'a\n\0b' > "$2.probe" 2>/dev/null \
+    && [[ "$(LC_ALL=C grep -IL --null '' "$2.probe" 2>/dev/null | tr '\0' '!')" == "$2.probe!" ]]; then
+    grep_ok=1
+  fi
+  rm -f "$2.probe"
+  if (( grep_ok )); then
     LC_ALL=C xargs -0 grep -IL --null '' < "$2" 2>/dev/null
   else
     cat "$2"
@@ -4242,7 +4261,8 @@ git_add_all() {
     return $?
   fi
   while IFS= read -r -d '' spec; do specs+=("${spec}"); done < "$1"
-  git add -A --ignore-errors -- "${specs[@]}"
+  (( ${#specs[@]} > 0 )) || return 0
+  git add -A --ignore-errors -- ${specs[@]+"${specs[@]}"}
 }
 
 # set_index_entries <file with 'git update-index -z --index-info' records> [index file]
@@ -4633,7 +4653,7 @@ commit_index() {
 
 push_error_summary() {
   local line summary="" count=0 submodule
-  submodule="$(sed -n '/not be found on any remote/,/^$/{/^  /{s/^  *//;p;q;};}' <<< "$1")"
+  submodule="$(awk '/not be found on any remote/{found=1; next} found && /^$/{exit} found && /^  /{sub(/^  */, ""); print; exit}' <<< "$1")"
   [[ -n "${submodule}" ]] || submodule="$(sed -n "s/.*[Uu]nable to push submodule '\(.*\)'.*/\1/p" <<< "$1" | head -n 1)"
   if [[ -n "${submodule}" ]]; then
     echo "submodule '${submodule}' has commits that are not on its own remote; check out a branch there and push it first"
@@ -4970,7 +4990,7 @@ create_commit() {
   local -a args=()
   for part in "$@"; do args+=(-m "${part}"); done
   [[ "$(git config --bool commit.gpgsign 2>/dev/null)" == "true" ]] && args+=(-S)
-  git commit-tree "${tree}" -p "${parent}" "${args[@]}"
+  git commit-tree "${tree}" -p "${parent}" ${args[@]+"${args[@]}"}
 }
 
 # 'undo' pauses auto-sync; whatever ends the undo ends that pause too, but never one the user asked for
@@ -5479,7 +5499,10 @@ cmd_checkpoint() {
     git for-each-ref --format='%(refname) %(objectname:short) %(contents:subject)' refs/syncalibur/ 2>/dev/null \
       | while IFS=' ' read -r name sha subject; do
         # Bookkeeping, not a state somebody would want back
-        case "${name}" in refs/syncalibur/pushed/* | refs/syncalibur/upstream/* | refs/syncalibur/pr/* | refs/syncalibur/pre-pull) continue ;; esac
+        if [[ "${name}" == refs/syncalibur/pushed/* || "${name}" == refs/syncalibur/upstream/* \
+          || "${name}" == refs/syncalibur/pr/* || "${name}" == refs/syncalibur/pre-pull ]]; then
+          continue
+        fi
         stamp="${name##*/}"
         stamp="${stamp#checkpoint-}" stamp="${stamp#backup-HEAD-}" stamp="${stamp#backup-resolve-}" stamp="${stamp#redo-}"
         printf '%s %s %s %s\n' "${stamp:0:10}" "${name}" "${sha}" "${subject}"
@@ -6348,7 +6371,7 @@ take_side() {
 
   for path in ${paths[@]+"${paths[@]}"}; do
     mode=""
-    for entry in "${entries[@]}"; do
+    for entry in ${entries[@]+"${entries[@]}"}; do
       [[ "${entry#*$'\t'}" == "${path}" ]] || continue
       meta="${entry%%$'\t'*}"
       read -r meta sha entry_stage <<< "${meta}"
