@@ -96,35 +96,155 @@ in_script() {
   bash -c 'code="$1" lib="$2"; set -- status; source "${lib}"; eval "${code}"' _ "$1" "${APP}/lib.sh"
 }
 
-running() { [[ -e "$1/.git/syncalibur.lock" ]] && ! flock -n -s "$1/.git/syncalibur.lock" true; }
+# Portable helpers so suites work on both GNU/Linux and BSD/macOS
+sed_in_place() {
+  local expr="$1" file="$2"
+  sed -e "${expr}" "${file}" > "${file}.tmp.$$" && mv -f "${file}.tmp.$$" "${file}"
+}
+
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+
+# touch_ago <seconds> <file>
+touch_ago() {
+  local ts=$(( $(date +%s) - $1 )) stamp
+  stamp="$(date -d "@${ts}" '+%Y%m%d%H%M.%S' 2>/dev/null || date -r "${ts}" '+%Y%m%d%H%M.%S')"
+  touch -t "${stamp}" "$2"
+}
+
+run_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${secs}" "$@"
+    return $?
+  fi
+  "$@" &
+  local pid=$! watchdog rc=0
+  (sleep "${secs}"; kill -TERM "${pid}" 2>/dev/null; sleep 1; kill -KILL "${pid}" 2>/dev/null) >/dev/null 2>&1 &
+  watchdog=$!
+  wait "${pid}" 2>/dev/null || rc=$?
+  kill "${watchdog}" 2>/dev/null || true
+  wait "${watchdog}" 2>/dev/null || true
+  return "${rc}"
+}
+
+# path_without <name...>: removes only the named executables from PATH, keeping all other tools (even in /usr/bin or /bin)
+path_without() {
+  local -a drop=("$@")
+  local d kept="" dir_idx=0 name shadow skip
+  local IFS=:
+  for d in ${PATH}; do
+    [[ -n "${d}" && -d "${d}" ]] || continue
+    skip=0
+    for name in "${drop[@]}"; do
+      if [[ -e "${d}/${name}" || -L "${d}/${name}" ]]; then
+        skip=1
+        break
+      fi
+    done
+    if (( ! skip )); then
+      kept="${kept}${kept:+:}${d}"
+      continue
+    fi
+    dir_idx=$(( dir_idx + 1 ))
+    shadow="${S}/path-without/${dir_idx}"
+    mkdir -p "${shadow}"
+    (
+      shopt -s nullglob
+      local -a entries=("${d}"/*)
+      (( ${#entries[@]} )) && ln -s "${entries[@]}" "${shadow}/" 2>/dev/null || true
+    )
+    for name in "${drop[@]}"; do
+      rm -f "${shadow:?}/${name}"
+    done
+    kept="${kept}${kept:+:}${shadow}"
+  done
+  export PATH="${kept}"
+  hash -r
+  for name in "${drop[@]}"; do
+    if command -v "${name}" >/dev/null 2>&1; then die "${name} is still on PATH"; fi
+  done
+}
+
+running() {
+  if command -v flock >/dev/null 2>&1; then
+    [[ -e "$1/.git/syncalibur.lock" ]] && ! flock -n -s "$1/.git/syncalibur.lock" true
+    return
+  fi
+  local pid="" pid_start="" sup="" sup_start=""
+  if IFS='|' read -r pid pid_start sup sup_start 2>/dev/null < "$1/.git/syncalibur.daemon"; then
+    if [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null \
+      && [[ -n "${pid_start}" && "$(LC_ALL=C ps -o lstart= -p "${pid}" 2>/dev/null | tr -s ' ' '_')" == "${pid_start}" ]]; then
+      return 0
+    fi
+    if [[ "${sup}" =~ ^[0-9]+$ ]] && kill -0 "${sup}" 2>/dev/null \
+      && [[ -n "${sup_start}" && "$(LC_ALL=C ps -o lstart= -p "${sup}" 2>/dev/null | tr -s ' ' '_')" == "${sup_start}" ]]; then
+      return 0
+    fi
+  fi
+  pid="$(cat "$1/.git/syncalibur.pid" 2>/dev/null || true)"
+  [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null && [[ "$(ps -o args= -p "${pid}" 2>/dev/null)" == *syncalibur* ]]
+}
 
 # Processes working for this test's sandbox: everything carries its HOME
 sandbox_pids() {
-  local f
-  for f in /proc/[0-9]*/environ; do
-    # Not grep -q: with pipefail its early exit counts as a failure of tr
-    tr '\0' '\n' 2>/dev/null < "${f}" | grep -xF "HOME=${HOME}" >/dev/null || continue
-    f="${f#/proc/}"
-    f="${f%/environ}"
-    [[ "${f}" == "$$" || "${f}" == "${BASHPID}" ]] || echo "${f}"
-  done 2>/dev/null
+  if [[ -d /proc/self ]]; then
+    local f
+    for f in /proc/[0-9]*/environ; do
+      # Not grep -q: with pipefail its early exit counts as a failure of tr
+      tr '\0' '\n' 2>/dev/null < "${f}" | grep -xF "HOME=${HOME}" >/dev/null || continue
+      f="${f#/proc/}"
+      f="${f%/environ}"
+      [[ "${f}" == "$$" || "${f}" == "${BASHPID}" ]] || echo "${f}"
+    done 2>/dev/null
+    return 0
+  fi
+  ps -A -wwE -o pid=,command= 2>/dev/null | awk -v self="$$" -v bpid="${BASHPID}" '
+    BEGIN { needle = "HOME=" ENVIRON["HOME"] }
+    {
+      pid = $1
+      if (pid == self || pid == bpid) next
+      pos = index($0, needle)
+      if (pos > 0) {
+        after = substr($0, pos + length(needle), 1)
+        if (after == "" || after == " ") print pid
+      }
+    }'
 }
 
 # Daemons of this sandbox: only the daemon itself keeps a lock file open, and its subshells inherit that
 daemon_count() {
-  local fd n=0 pid holders=" "
-  for fd in /proc/[0-9]*/fd/*; do
-    [[ "$(readlink "${fd}" 2>/dev/null)" == "${S}/"*"/syncalibur.lock" ]] || continue
-    pid="${fd#/proc/}"
-    pid="${pid%%/*}"
-    [[ "${holders}" == *" ${pid} "* ]] || holders="${holders}${pid} "
-  done
-  for pid in ${holders}; do
-    # Gone already: was a subshell
-    fd="$(awk '{ sub(/^.*\) /, ""); print $2 }' "/proc/${pid}/stat" 2>/dev/null)"
-    [[ -z "${fd}" || "${holders}" == *" ${fd} "* ]] || n=$(( n + 1 ))
-  done
-  echo "${n}"
+  if [[ -d /proc/self/fd ]]; then
+    local fd n=0 pid holders=" "
+    for fd in /proc/[0-9]*/fd/*; do
+      [[ "$(readlink "${fd}" 2>/dev/null)" == "${S}/"*"/syncalibur.lock" ]] || continue
+      pid="${fd#/proc/}"
+      pid="${pid%%/*}"
+      [[ "${holders}" == *" ${pid} "* ]] || holders="${holders}${pid} "
+    done
+    for pid in ${holders}; do
+      # Gone already: was a subshell
+      fd="$(awk '{ sub(/^.*\) /, ""); print $2 }' "/proc/${pid}/stat" 2>/dev/null)"
+      [[ -z "${fd}" || "${holders}" == *" ${fd} "* ]] || n=$(( n + 1 ))
+    done
+    echo "${n}"
+    return 0
+  fi
+  ps -A -ww -o pid=,ppid=,args= 2>/dev/null | awk '
+    BEGIN { s = ENVIRON["S"] "/"; tag = "syncalibur.sh" " run" }
+    {
+      pid = $1; ppid = $2
+      if (index($0, s) > 0 && index($0, tag) > 0) {
+        seen[pid] = ppid
+      }
+    }
+    END {
+      n = 0
+      for (p in seen) {
+        if (!(seen[p] in seen)) n++
+      }
+      print n
+    }'
 }
 
 teardown() {
@@ -164,6 +284,7 @@ run_tests() {
   done
 
   TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/syncalibur-test.XXXXXX")" || exit 2
+  TEST_TMP="$(cd "${TEST_TMP}" && pwd -P)"
   TEST_GOCACHE="$(go env GOCACHE)"
   export TEST_TMP TEST_GOCACHE
   trap finish EXIT
@@ -199,7 +320,7 @@ run_tests() {
   local next
   for next in "${tests[@]}"; do
     while (( ${#RUNNING[@]} >= jobs )); do reap; done
-    TEST_CHILD=1 bash "${self}" "${next}" > "${TEST_TMP}/${next}.out" 2>&1 < /dev/null &
+    TEST_CHILD=1 "${BASH}" "${self}" "${next}" > "${TEST_TMP}/${next}.out" 2>&1 < /dev/null &
     RUNNING[$!]="${next}"
   done
   while (( ${#RUNNING[@]} )); do reap; done

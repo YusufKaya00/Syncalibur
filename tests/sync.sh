@@ -462,7 +462,7 @@ PY
 }
 
 test_reconnect_flushes_soon() {
-  sed -i.orig '/RETRY_BASE\|RETRY_MAX\|PULL_INTERVAL/d' "${S}/a.env"
+  sed -i.orig -e '/RETRY_BASE/d' -e '/RETRY_MAX/d' -e '/PULL_INTERVAL/d' "${S}/a.env"
   start a
   net_down
   echo one > "${DIR[a]}/one.txt"
@@ -620,7 +620,7 @@ test_stop_during_push() {
   sleep 1
   kill -TERM "${DAEMON[a]}"
   wait_for 4 "the daemon to stop during a push" not kill -0 "${DAEMON[a]}"
-  wait_for 4 "the push to end with it" eval '! ps -A -o args= | grep -F "${DIR[a]}/.git/hooks/pre-push" | grep -qv grep; ! ps -A -o args= | grep "[p]re-push" | grep -qF "${S}"'
+  wait_for 4 "the push to end with it" eval '! ps -A -ww -o args= | grep -F "${DIR[a]}/.git/hooks/pre-push" | grep -qv grep; ! ps -A -ww -o args= | grep "[p]re-push" | grep -qF "${S}"'
   rm "${DIR[a]}/.git/hooks/pre-push"
   start a
   wait_for 25 "the commit after a restart" remote_is x.txt x
@@ -772,7 +772,7 @@ EOF2
   local rc=0
   bash "${S}/t.sh" || rc=$?
   expect "failed at step ${rc}" test "${rc}" -eq 0
-  wait_for 3 "the whole process tree to end" not eval 'ps -A -o args= | grep -q "[s]leep 7.77"'
+  wait_for 3 "the whole process tree to end" not eval 'ps -A -ww -o args= | grep -q "[s]leep 7.77"'
 }
 
 # ------------------------------------------------------------------ self-update

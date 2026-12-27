@@ -88,7 +88,7 @@ setup() {
   export HOME="${S}/home" TMPDIR="${S}/tmp" XDG_CONFIG_HOME="${S}/home/.config" XDG_STATE_HOME="${S}/home/.state"
   export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 LC_ALL=C.UTF-8 TERM=dumb
   export SYNCALIBUR_FLEET_LIST="${S}/repos.list"
-  unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN "${!GIT_AUTHOR_@}" "${!GIT_COMMITTER_@}"
+  unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS JOURNAL_STREAM GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN "${!GIT_AUTHOR_@}" "${!GIT_COMMITTER_@}"
   cat > "${HOME}/.gitconfig" <<'EOF'
 [user]
 	name = E2E
@@ -182,7 +182,7 @@ log_of() { printf '%s/.git/syncalibur.log\n' "${DIR[$1]}"; }
 logged() { grep -qF -- "$2" "$(log_of "$1")" 2>/dev/null; }
 
 # logged_new: like logged, but only lines written since the last mark
-mark() { LOG_MARK["$1"]="$(cat "$(log_of "$1")" 2>/dev/null | wc -c)"; }
+mark() { LOG_MARK["$1"]="$(cat "$(log_of "$1")" 2>/dev/null | wc -c | tr -d ' ')"; }
 logged_new() { tail -c "+$(( ${LOG_MARK[$1]:-0} + 1 ))" "$(log_of "$1")" 2>/dev/null | grep -qF -- "$2"; }
 
 start() {
@@ -412,9 +412,15 @@ test_second_daemon_refused() {
   wait_for 25 "the first daemon to keep syncing" remote_is ok.txt ok
 }
 
+touch_ago() {
+  local ts=$(( $(date +%s) - $1 )) stamp
+  stamp="$(date -d "@${ts}" '+%Y%m%d%H%M.%S' 2>/dev/null || date -r "${ts}" '+%Y%m%d%H%M.%S')"
+  touch -t "${stamp}" "$2"
+}
+
 test_stale_index_lock() {
   : > "${DIR[a]}/.git/index.lock"
-  touch -d "20 minutes ago" "${DIR[a]}/.git/index.lock"
+  touch_ago 1200 "${DIR[a]}/.git/index.lock"
   start a
   echo x > "${DIR[a]}/x.txt"
   wait_for 25 "x.txt on the remote despite a stale lock" remote_is x.txt x
@@ -428,7 +434,7 @@ test_live_index_lock() {
   PIDS+=("$!")
   local holder=$!
   exec 7>&-
-  touch -d "20 minutes ago" "${DIR[a]}/.git/index.lock"
+  touch_ago 1200 "${DIR[a]}/.git/index.lock"
   echo x > "${DIR[a]}/x.txt"
   wait_for 15 "the daemon to notice the lock" logged a "Git operation in progress (index.lock)"
   holds_for 4 "a live index.lock is left alone" test -e "${DIR[a]}/.git/index.lock"
@@ -814,7 +820,7 @@ reap() {
 for t in "${TESTS[@]}"; do
   while (( ${#RUNNING[@]} >= JOBS )); do reap; done
   STARTED["${t}"]=${SECONDS}
-  E2E_CHILD=1 bash "${SELF}" "${t}" > "${E2E_TMP}/${t}.out" 2>&1 < /dev/null &
+  E2E_CHILD=1 "${BASH}" "${SELF}" "${t}" > "${E2E_TMP}/${t}.out" 2>&1 < /dev/null &
   RUNNING[$!]="${t}"
 done
 while (( ${#RUNNING[@]} > 0 )); do reap; done

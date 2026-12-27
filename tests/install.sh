@@ -26,14 +26,12 @@ new_version() {
 inst() { bash -s -- "$@" < "${ROOT}/install.sh"; }
 
 without_go() {
-  local d kept=""
-  local IFS=:
-  for d in ${PATH}; do
-    [[ -x "${d}/go" ]] || kept="${kept}${kept:+:}${d}"
-  done
-  PATH="${kept}"
-  # The real go is in a folder that syncalibur.sh and install.sh look into themselves
-  sed 's#/usr/local/go/bin#/nonexistent#g' "${ROOT}/install.sh" > "${S}/install.sh"
+  path_without go
+  # The real go may also sit in a fallback folder that syncalibur.sh and install.sh append themselves
+  sed -e 's#/usr/local/go/bin#/nonexistent#g' \
+      -e 's#/opt/homebrew/bin#/nonexistent#g' \
+      -e 's#/usr/local/bin#/nonexistent#g' \
+      -e 's#/snap/bin#/nonexistent#g' "${ROOT}/install.sh" > "${S}/install.sh"
 }
 
 works() { "${APP}/syncalibur.sh" version >/dev/null 2>&1 && [[ -x "${APP}/bin/syncalibur" ]]; }
@@ -57,6 +55,8 @@ test_fresh_from_home() {
 
 test_fresh_in_a_repository() {
   upstream; repo "${S}/notes"; mkdir "${S}/notes/sub"
+  # On macOS the installer loads a LaunchAgent; make the stub start the daemon just like launchd does
+  stub launchctl '[[ "$1" == load ]] && { SYNCALIBUR_BACKGROUND=1 nohup bash "$HOME/Syncalibur/syncalibur.sh" run >/dev/null 2>&1 & }; exit 0'
   cd "${S}/notes/sub" || die cd
   local out
   out="$(inst 2>&1)" || die "installer failed: ${out}"
@@ -146,7 +146,11 @@ test_update_that_does_not_build() {
 test_without_go() {
   upstream
   without_go
-  sed -i 's#/usr/local/go/bin#/nonexistent#g' "${U}/syncalibur.sh"
+  sed -e 's#/usr/local/go/bin#/nonexistent#g' \
+      -e 's#/opt/homebrew/bin#/nonexistent#g' \
+      -e 's#/usr/local/bin#/nonexistent#g' \
+      -e 's#/snap/bin#/nonexistent#g' "${U}/syncalibur.sh" > "${U}/syncalibur.sh.tmp" \
+    && mv -f "${U}/syncalibur.sh.tmp" "${U}/syncalibur.sh"
   git -C "${U}" commit -qam "test: no go"
   local out
   out="$(bash "${S}/install.sh" 2>&1)" || die "installer failed: ${out}"
@@ -168,7 +172,7 @@ test_path_line() {
   expect "fish export line" has "${out}" "fish_add_path"
   out="$(PATH="${HOME}/.local/bin:${PATH}" inst 2>&1)" || die bash
   expect "a needless hint" lacks "${out}" "This terminal doesn't know"
-  expect "a needless .bashrc" test ! -e "${HOME}/.bashrc"
+  expect "a needless .bashrc" test ! -e "${HOME}/.bashrc" -a ! -e "${HOME}/.bash_profile"
 }
 
 run_tests "${BASH_SOURCE[0]}" "$@"

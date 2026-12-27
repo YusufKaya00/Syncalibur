@@ -52,7 +52,7 @@ setup() {
   mkdir -p "${S}/home/.local/bin" "${S}/tmp"
   export HOME="${S}/home" TMPDIR="${S}/tmp" XDG_CONFIG_HOME="${S}/home/.config" XDG_STATE_HOME="${S}/home/.state"
   export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 LC_ALL=C.UTF-8 TERM=dumb
-  unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN "${!GIT_AUTHOR_@}" "${!GIT_COMMITTER_@}"
+  unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS JOURNAL_STREAM GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN "${!GIT_AUTHOR_@}" "${!GIT_COMMITTER_@}"
   cat > "${HOME}/.gitconfig" <<'EOT'
 [user]
 	name = E2E
@@ -123,7 +123,7 @@ in_history() { git log --all -p --format= --text 2>/dev/null | grep -qaF -- "$1"
 logged() { grep -qF -- "$1" .git/syncalibur.log 2>/dev/null; }
 log_count() { grep -cF -- "$1" .git/syncalibur.log 2>/dev/null; }
 state() { cut -d'|' -f1 .git/syncalibur.push_state 2>/dev/null; }
-alerts() { cat "${S}/alerts" 2>/dev/null | wc -l; }
+alerts() { cat "${S}/alerts" 2>/dev/null | wc -l | tr -d ' '; }
 
 SECRET="ghp_""Zk3vR8mQ1xT6bN9cW2yL5dF7hJ0sP4gA8eUq"
 # A file with a secret in it
@@ -147,7 +147,12 @@ hook() {
 
 test_odd_names() {
   local -a names=("Meeting, Monday.md" 'say "hi".md' $'tab\there.md' $'line\nbreak.md' " lead.md" "trail.md " 'back\slash.md'
-    "-dash.md" ":(top)magic.md" "star*.md" "[x].md" "a|b.md" $'latin\xfe.md' "türkçe ğ.md" "😀.md")
+    "-dash.md" ":(top)magic.md" "star*.md" "[x].md" "a|b.md" "türkçe ğ.md" "😀.md")
+  # APFS rejects non-UTF-8 file names at the kernel level; include one only where the filesystem allows it
+  if ( : > "${S}/probe"$'\xfe' ) 2>/dev/null; then
+    rm -f "${S}/probe"$'\xfe'
+    names+=($'latin\xfe.md')
+  fi
   local n
   mkdir src
   for n in "${names[@]}"; do echo "x" > "${n}"; done
@@ -165,7 +170,11 @@ test_odd_names() {
 }
 
 test_secret_in_odd_names() {
-  local -a names=('my "prod".conf' $'tab\there.conf' $'line\nbreak.conf' " lead.conf" "trail.conf " 'back\slash.conf' "a, b.conf" $'latin\xfe.conf')
+  local -a names=('my "prod".conf' $'tab\there.conf' $'line\nbreak.conf' " lead.conf" "trail.conf " 'back\slash.conf' "a, b.conf")
+  if ( : > "${S}/probe"$'\xfe' ) 2>/dev/null; then
+    rm -f "${S}/probe"$'\xfe'
+    names+=($'latin\xfe.conf')
+  fi
   local n
   for n in "${names[@]}"; do leak "${n}"; done
   echo "x" > ok.md
@@ -722,7 +731,11 @@ test_snapshot_sees_content() {
 
 # ------------------------------------------------------------------ locks
 
-old() { touch -d "${2:-20 minutes ago}" "$1"; }
+old() {
+  local ts=$(( $(date +%s) - ${2:-1200} )) stamp
+  stamp="$(date -d "@${ts}" '+%Y%m%d%H%M.%S' 2>/dev/null || date -r "${ts}" '+%Y%m%d%H%M.%S')"
+  touch -t "${stamp}" "$1"
+}
 
 test_stale_locks_are_removed() {
   git branch feature/x
@@ -734,7 +747,7 @@ test_stale_locks_are_removed() {
   app 'repo_busy' && die "still busy"
   expect "left: $(find .git -name '*.lock')" test -z "$(find .git -name '*.lock')"
   : > .git/index.lock
-  old .git/index.lock "5 minutes ago"
+  old .git/index.lock 300
   expect "a five minute old lock was removed" test "$(app repo_busy)" = index.lock
 }
 
@@ -746,7 +759,7 @@ test_lock_of_an_open_commit_editor() {
   wait_for 10 "the editor" test -s "${S}/git.pid"
   PIDS+=("$(cat "${S}/git.pid")")
   expect "git holds no lock" test -e .git/index.lock
-  old .git/index.lock "2 hours ago"
+  old .git/index.lock 7200
   expect "the live lock was removed" test "$(app repo_busy)" = index.lock
 }
 
@@ -818,7 +831,9 @@ test_tag_named_like_the_branch() {
 
 test_push_state_is_one_line() {
   app 'record_push_state FAILED "$(printf "a\nb|c")"'
-  expect "$(wc -l < .git/syncalibur.push_state) lines" test "$(wc -l < .git/syncalibur.push_state)" = 1
+  local lines
+  lines="$(wc -l < .git/syncalibur.push_state | tr -d ' ')"
+  expect "${lines} lines" test "${lines}" -eq 1
   expect "details got lost" grep -q 'a b|c$' .git/syncalibur.push_state
   app 'record_push_state BLOCKED_CONFLICT "story.txt"; get_push_status_summary' > "${S}/out"
   expect "a conflict is not shown: $(cat "${S}/out")" grep -qi conflict "${S}/out"
@@ -922,7 +937,7 @@ reap() {
 for t in "${TESTS[@]}"; do
   while (( ${#RUNNING[@]} >= JOBS )); do reap; done
   STARTED["${t}"]=${SECONDS}
-  E2E_CHILD=1 bash "${SELF}" "${t}" > "${E2E_TMP}/${t}.out" 2>&1 < /dev/null &
+  E2E_CHILD=1 "${BASH}" "${SELF}" "${t}" > "${E2E_TMP}/${t}.out" 2>&1 < /dev/null &
   RUNNING[$!]="${t}"
 done
 while (( ${#RUNNING[@]} > 0 )); do reap; done

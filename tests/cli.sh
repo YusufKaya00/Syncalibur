@@ -43,7 +43,7 @@ setup() {
   export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 LC_ALL=C.UTF-8 TERM=dumb
   export SYNCALIBUR_FLEET_LIST="${S}/repos.list" SYNCALIBUR_ALERT_TERMINAL=false SYNCALIBUR_SELF_AUTO_UPDATE=false
   export SYNCALIBUR_CONFIG="${S}/main.env"
-  unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN "${!GIT_AUTHOR_@}" "${!GIT_COMMITTER_@}"
+  unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS JOURNAL_STREAM GH_TOKEN GITHUB_TOKEN GITLAB_TOKEN "${!GIT_AUTHOR_@}" "${!GIT_COMMITTER_@}"
   git config --global user.name Tester
   git config --global user.email tester@example.invalid
   git config --global init.defaultBranch main
@@ -533,7 +533,7 @@ test_hook_commit_message() {
   grep -q '^# Please enter' "${S}/seen" || die "git's template is gone: $(cat "${S}/seen")"
   OUT="$(git -C "${A}" log -1 --format=%B)"
   silent_on "syncalibur"
-  [[ "$(sed '/^$/d' <<< "${OUT}" | wc -l)" == 1 && "${OUT}" == *:* ]] || die "not a one-line message"
+  (( $(sed '/^$/d' <<< "${OUT}" | wc -l) == 1 )) && [[ "${OUT}" == *:* ]] || die "not a one-line message"
   echo y > "${A}/y.txt"
   git -C "${A}" add y.txt
   git -C "${A}" commit -qm "mine" 2>/dev/null
@@ -1101,7 +1101,7 @@ test_pr() {
   commit "${A}" 2.txt 2
   stub_gh 'echo "a pull request for branch already exists" >&2; exit 1'
   ok "${A}" pr
-  [[ "$(git -C "${R}" for-each-ref 'refs/heads/sync/*' | wc -l)" == 1 ]] || die "a second branch was made"
+  (( $(git -C "${R}" for-each-ref 'refs/heads/sync/*' | wc -l) == 1 )) || die "a second branch was made"
   stub_gh 'echo "gh: not logged in" >&2; exit 1'
   fails 1 "${A}" pr
   says "not logged in"
@@ -1204,7 +1204,7 @@ reap() {
 }
 for t in "${TESTS[@]}"; do
   while (( ${#RUNNING[@]} >= JOBS )); do reap; done
-  CLI_CHILD=1 bash "${SELF}" "${t}" > "${CLI_TMP}/${t}.out" 2>&1 < /dev/null &
+  CLI_CHILD=1 "${BASH}" "${SELF}" "${t}" > "${CLI_TMP}/${t}.out" 2>&1 < /dev/null &
   RUNNING[$!]="${t}"
 done
 while (( ${#RUNNING[@]} > 0 )); do reap; done

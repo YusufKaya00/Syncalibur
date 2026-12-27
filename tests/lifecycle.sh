@@ -69,7 +69,7 @@ test_config_example_is_quiet() {
   local err
   err="$(sc version 2>&1 >/dev/null)"
   expect "warnings with the shipped config: ${err}" test -z "${err}"
-  expect "the config is readable by others" test "$(stat -c %a "${APP}/syncalibur.env")" = 600
+  expect "the config is readable by others" test "$(file_mode "${APP}/syncalibur.env")" = 600
 }
 
 # ------------------------------------------------------------------ start-up of the script
@@ -78,7 +78,7 @@ test_old_bash_uses_newer_one() {
   app
   stub bash 'if [[ "$1" == "-c" ]]; then exit 0; fi; echo "newer bash runs: $*"'
   # Pretend every bash is too old; the first candidates are the system's, the stub is in HOME
-  sed -i 's/BASH_VERSINFO\[0\]:-0} < 4/BASH_VERSINFO[0]:-0} < 99/' "${APP}/syncalibur.sh"
+  sed_in_place 's/BASH_VERSINFO\[0\]:-0} < 4/BASH_VERSINFO[0]:-0} < 99/' "${APP}/syncalibur.sh"
   expect "not re-run" has "$(/bin/bash "${APP}/syncalibur.sh" status 'a b' 2>&1)" "newer bash runs: ${APP}/syncalibur.sh status a b"
 }
 
@@ -86,7 +86,7 @@ test_symlink_chain() {
   app; mkdir "${S}/l1" "${S}/l2"
   ln -s ../app/syncalibur.sh "${S}/l1/x"
   ln -s ../l1/x "${S}/l2/y"
-  sed -i 's/^SCRIPT_DIR=.*/&; echo "dir=${SCRIPT_DIR}"/' "${APP}/syncalibur.sh"
+  sed_in_place 's/^SCRIPT_DIR=.*/&; echo "dir=${SCRIPT_DIR}"/' "${APP}/syncalibur.sh"
   expect "install folder" has "$(bash "${S}/l2/y" --help)" "dir=${APP}"$'\n'
 }
 
@@ -117,9 +117,9 @@ test_engine_survives_failed_build() {
 
 test_engine_rebuilt_for_any_source() {
   app; repo "${S}/r"; config "${S}/r"; cd "${S}/r" || die cd
-  touch -d '1 hour ago' "${APP}/bin/syncalibur"
+  touch_ago 3600 "${APP}/bin/syncalibur"
   touch "${APP}/cmd/syncalibur-engine/watch.go"
-  touch -d '2 hours ago' "${APP}/cmd/syncalibur-engine/main.go"
+  touch_ago 7200 "${APP}/cmd/syncalibur-engine/main.go"
   stub go "echo x >> \"\$HOME/go-calls\"; exec $(command -v go) \"\$@\""
   local _
   for _ in 1 2 3; do sc version >/dev/null 2>&1 & done
@@ -147,20 +147,6 @@ test_stale_pid_file() {
   expect "stop killed a stranger" kill -0 "${victim}"
 }
 
-# path_without <name...>: a PATH with everything except these
-path_without() {
-  local name
-  mkdir -p "${S}/bin"
-  ln -s /usr/bin/* "${S}/bin/"
-  for name in "$@"; do
-    if [[ -L "${S}/bin/${name}" ]]; then rm "${S:?}/bin/${name}"; fi
-  done
-  PATH="${S}/bin"
-  for name in "$@"; do
-    if command -v "${name}" >/dev/null; then die "${name} is still on PATH"; fi
-  done
-}
-
 start_status_stop() {
   local out
   sc start || die "start failed"
@@ -175,13 +161,20 @@ start_status_stop() {
 }
 
 pgrep_daemon() {
-  local pid
+  local pid cmdline
   for pid in $(sandbox_pids); do
-    [[ "$(tr '\0' ' ' 2>/dev/null < "/proc/${pid}/cmdline")" == *"syncalibur.sh run "* ]] && echo "${pid}"
+    if [[ -r "/proc/${pid}/cmdline" ]]; then
+      cmdline="$(tr '\0' ' ' 2>/dev/null < "/proc/${pid}/cmdline")"
+    else
+      cmdline="$(ps -ww -o args= -p "${pid}" 2>/dev/null || true)"
+    fi
+    [[ "${cmdline}" == *"syncalibur.sh run"* ]] && echo "${pid}"
   done
 }
 
 test_without_ps() {
+  # Without ps, process inspection relies on /proc or flock (Linux containers); stock macOS ships /bin/ps and has neither
+  [[ -d /proc ]] || command -v flock >/dev/null 2>&1 || return 0
   app; repo "${S}/r"; config "${S}/r"
   path_without ps pgrep pkill
   start_status_stop
@@ -202,7 +195,7 @@ test_supervisor_killed() {
   sc start || die start
   local sup bash_pid
   sup="$(cat "${S}/r/.git/syncalibur.pid")"
-  bash_pid="$(ps -o pid= --ppid "${sup}" | tr -d ' ')"
+  bash_pid="$(ps -A -o pid=,ppid= | awk -v p="${sup}" '$2 == p { print $1; exit }')"
   # Stopped, so that it can't notice and end by itself
   kill -STOP "${bash_pid}"
   kill -9 "${sup}"
@@ -221,12 +214,15 @@ test_daemon_of_older_version() {
   sup="$(cat "${S}/r/.git/syncalibur.pid")"
   rm "${S}/r/.git/syncalibur.daemon"
   expect "status" has "$(sc status --static 2>&1)" "ONLINE (PID ${sup})"
-  rm "${S}/r/.git/syncalibur.pid"
+  if command -v flock >/dev/null 2>&1 && [[ -d /proc/self/fd ]]; then
+    rm "${S}/r/.git/syncalibur.pid"
+  fi
   sc stop || die "stop failed"
   expect "still running" not running "${S}/r"
 }
 
 test_unidentified_lock_holder_is_left_alone() {
+  command -v flock >/dev/null 2>&1 || return 0
   app; repo "${S}/r"; config "${S}/r"
   # The command line has no "syncalibur" in it
   (cd "${S}/r/.git" && exec 9> syncalibur.lock && flock 9 && exec sleep 60) &
@@ -244,7 +240,7 @@ serve() {
   PORT=$(( 20000 + RANDOM % 30000 ))
   git daemon --reuseaddr --listen=127.0.0.1 --port="${PORT}" --base-path="${S}/srv" --export-all --enable=receive-pack \
     "${S}/srv" >/dev/null 2>&1 &
-  wait_for 5 "git daemon" git ls-remote "git://127.0.0.1:${PORT}/r.git"
+  wait_for 5 "git daemon" git ls-remote "git://127.0.0.1:${PORT}/r.git" >/dev/null 2>&1
 }
 
 test_restart_during_push() {
@@ -270,6 +266,11 @@ test_log_lines_once() {
   (cd "${S}/r" && exec bash "${APP}/syncalibur.sh" run >> .git/syncalibur.log 2>&1) &
   wait_for 15 "log" grep -q "Poll:" "${S}/r/.git/syncalibur.log"
   expect "logged twice" test "$(grep -c "Syncalibur started" "${S}/r/.git/syncalibur.log")" -eq 1
+  # An inherited JOURNAL_STREAM from a parent service (e.g. CI runner) must not silence piped stdout
+  local out rc=0
+  out="$(cd "${S}/r" && JOURNAL_STREAM=999:999 bash "${APP}/syncalibur.sh" run 2>&1 < /dev/null)" || rc=$?
+  expect "second daemon exited 0" test "${rc}" -ne 0
+  expect "stale JOURNAL_STREAM silenced output" has "${out}" "Another Syncalibur instance"
 }
 
 test_start_with_hanging_ssh() {
@@ -336,7 +337,7 @@ test_alert_once_recovery_once() {
 
   # Six hours later it is worth a reminder
   in_script 'trigger_failure_alert "GIT PUSH (o)" "rejected" "d"' || die run
-  sed -i 's/^[0-9]*|open/1000|open/' .git/syncalibur.alert_sent
+  sed_in_place 's/^[0-9]*|open/1000|open/' .git/syncalibur.alert_sent
   in_script 'trigger_failure_alert "GIT PUSH (o)" "rejected" "d"' || die run
   expect "no reminder" test "$(sent failure)" -eq 4
 }
@@ -404,7 +405,7 @@ test_status_bad_argument() {
   for arg in /nope nope --statik; do
     if sc status --static "${arg}" >/dev/null 2>&1; then die "status ${arg} worked"; fi
   done
-  if timeout 5 bash "${APP}/syncalibur.sh" logs >/dev/null 2>&1; then die "logs worked without a log"; fi
+  if run_timeout 5 bash "${APP}/syncalibur.sh" logs >/dev/null 2>&1; then die "logs worked without a log"; fi
   expect "logs created a log" test ! -e .git/syncalibur.log
 }
 
@@ -450,7 +451,7 @@ test_fleet_names() {
   sc fleet remove "${S}/f/a+b" || die "remove a deleted folder"
   expect "still there" not grep -qF 'a+b' "${S}/repos.list"
   expect "comment lost" grep -q "# my list" "${S}/repos.list"
-  expect "permissions" test "$(stat -c %a "${S}/repos.list")" = 640
+  expect "permissions" test "$(file_mode "${S}/repos.list")" = 640
 }
 
 test_fleet_add_checks() {
@@ -479,6 +480,7 @@ test_fleet_add_checks() {
 
 # A systemd that knows one service, for the repository in a.env
 fake_systemd() {
+  stub uname 'echo Linux'
   mkdir -p "${HOME}/.config/systemd/user"
   printf 'ExecStart=x\n' > "${HOME}/.config/systemd/user/syncalibur-a.service"
   stub systemctl "echo \"\$*\" >> '${S}/systemctl.log'
@@ -532,6 +534,7 @@ test_vanished_repository_leaves_nothing_behind() {
 
 test_install_cron() {
   app; repo "${S}/r"
+  stub uname 'echo Linux'
   echo '@reboot x start # syncalibur:syncalibur-work' > "${HOME}/crontab"
   sc install "${S}/r" >/dev/null || die "install failed"
   expect "not running" running "${S}/r"
@@ -551,8 +554,11 @@ test_install_cron() {
 
 test_install_reports_failure() {
   app; repo "${S}/r"
-  (cd "${S}/r/.git" && exec 9> syncalibur.lock && flock 9 && exec sleep 60) &
-  wait_for 5 lock running "${S}/r"
+  if command -v flock >/dev/null 2>&1; then
+    stub uname 'echo Linux'
+    (cd "${S}/r/.git" && exec 9> syncalibur.lock && flock 9 && exec sleep 60) &
+    wait_for 5 lock running "${S}/r"
+  fi
   local out rc=0
   out="$(sc install "${S}/r" 2>&1)" || rc=$?
   expect "rc" test "${rc}" -ne 0
@@ -576,6 +582,7 @@ test_install_refuses_home() {
 
 test_install_systemd() {
   app; repo "${S}/r 100%"
+  stub uname 'echo Linux'
   stub systemctl 'case "$2" in restart) SYNCALIBUR_BACKGROUND=1 nohup bash "$S/app/syncalibur.sh" run >/dev/null 2>&1 & ;; is-active) exit 1 ;; esac'
   sc install "${S}/r 100%" >/dev/null || die "install failed"
   local unit="${HOME}/.config/systemd/user/syncalibur.service"
