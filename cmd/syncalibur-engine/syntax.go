@@ -184,18 +184,15 @@ func (g *syntaxGate) tool(name string) string {
 	return p
 }
 
-// findToolOutside is exec.LookPath without directories inside root (node_modules/.bin, .venv/bin put on PATH by direnv).
-func findToolOutside(name, root string) string {
+// safePathDirsOutside returns absolute PATH directories that resolve outside root.
+func safePathDirsOutside(root string) []string {
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		realRoot = root
 	}
+	var dirs []string
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if !filepath.IsAbs(dir) {
-			continue
-		}
-		p, err := exec.LookPath(filepath.Join(dir, name))
-		if err != nil {
 			continue
 		}
 		realDir, err := filepath.EvalSymlinks(dir)
@@ -205,6 +202,27 @@ func findToolOutside(name, root string) string {
 		if rel, err := filepath.Rel(realRoot, realDir); err == nil && !leavesRoot(rel) {
 			continue
 		}
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
+// findToolOutside is exec.LookPath without directories inside root (node_modules/.bin, .venv/bin put on PATH by direnv).
+func findToolOutside(name, root string) string {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot = root
+	}
+	for _, dir := range safePathDirsOutside(root) {
+		p, err := exec.LookPath(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		if realP, err := filepath.EvalSymlinks(p); err == nil {
+			if rel, err := filepath.Rel(realRoot, realP); err == nil && !leavesRoot(rel) {
+				continue
+			}
+		}
 		return p
 	}
 	return ""
@@ -213,7 +231,17 @@ func findToolOutside(name, root string) string {
 func (g *syntaxGate) command(bin string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(g.ctx, bin, args...)
 	cmd.Dir = os.TempDir() // version managers read .tool-versions from the current directory
-	cmd.Env = append(cleanProcessEnv(), "LC_ALL=C")
+	safePath := strings.Join(safePathDirsOutside(g.root), string(os.PathListSeparator))
+	env := cleanProcessEnv()
+	filtered := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(strings.ToUpper(kv), "PATH=") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	filtered = append(filtered, "PATH="+safePath, "LC_ALL=C")
+	cmd.Env = filtered
 	cmd.WaitDelay = time.Second
 	return cmd
 }

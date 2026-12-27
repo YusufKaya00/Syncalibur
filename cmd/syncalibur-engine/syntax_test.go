@@ -226,7 +226,11 @@ func TestSyntaxGateNeverRunsRepositoryTools(t *testing.T) {
 	r.write("a.php", "1\n")
 	r.write("a.sh", "echo\n")
 	r.write("A.java", "class A {}\n")
-	t.Setenv("PATH", strings.Join([]string{filepath.Join(r.dir, "bin"), link, "bin", os.Getenv("PATH")}, string(os.PathListSeparator)))
+	shimDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shimDir, "python3"), []byte("#!/usr/bin/env bash\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", strings.Join([]string{filepath.Join(r.dir, "bin"), link, "bin", shimDir, os.Getenv("PATH")}, string(os.PathListSeparator)))
 	if res := r.preflight(); res.code != exitClean {
 		t.Errorf("code %d\n%s", res.code, res.out)
 	}
