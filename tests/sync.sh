@@ -284,6 +284,9 @@ commit_during_pull() {
       ( unset GIT_INDEX_FILE GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE
         echo mine > agent.md; echo edited >> README.md
         "'"${real}"'" add agent.md README.md; "'"${real}"'" commit -qm "made during the pull" )
+    elif [ -e "'"${DIR[a]}"'/.git/lock-next-time" ]; then
+      cd "'"${DIR[a]}"'/.git" && rm lock-next-time && touch index.lock && { (sleep 1; rm index.lock) > /dev/null 2>&1 & }
+      cd ..
     fi ;;
   esac'
   sync a pull > "${S}/pull.out" 2>&1
@@ -327,6 +330,33 @@ test_commit_during_reset() {
   push b
   commit a a1.md 1
   commit_during_pull "reset -q --keep"
+}
+
+# The same, and a lock keeps us from going back at once
+test_commit_during_reset_with_a_lock() {
+  commit b b.md b
+  push b
+  commit a a1.md 1
+  touch "${DIR[a]}/.git/lock-next-time"
+  commit_during_pull "reset -q --keep"
+  expect "test setup: nothing was locked" test ! -e "${DIR[a]}/.git/lock-next-time"
+}
+
+# ... or for too long
+test_commit_during_reset_is_saved() {
+  local put_back rc=0
+  put_back="$(script_function put_back)"
+  [[ -n "${put_back}" ]] || die "put_back not found"
+  commit a a1.md 1
+  local commit now
+  commit="$(head_of "${DIR[a]}")"
+  G a reset -q --hard HEAD~1
+  now="$(head_of "${DIR[a]}")"
+  touch "${DIR[a]}/.git/index.lock"
+  (cd "${DIR[a]}" && bash -c "log() { echo \"\$1\"; }; trigger_failure_alert() { echo ALERT; }; sleep() { :; }; ${put_back}"'; put_back "$1" "$2"' _ "${commit}" "${now}") > "${S}/out" 2>&1 || rc=$?
+  expect "it says that it worked" test "${rc}" = 1
+  expect "no alert" grep -qx ALERT "${S}/out"
+  expect "the commit is not saved" test "$(G a for-each-ref --format='%(objectname)' refs/syncalibur/rescue)" = "${commit}"
 }
 
 test_commit_during_rewritten_history() {

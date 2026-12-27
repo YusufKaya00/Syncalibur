@@ -317,13 +317,13 @@ test_commit_while_the_message_is_written() {
 }
 
 # The same between our last look at HEAD and git's own
-test_commit_in_the_last_moment() {
+commit_in_the_last_moment() {
   local real
   real="$(command -v git)"
   printf '#!/bin/bash
 if [[ "$1" == commit && ! -e "%s/once" ]]; then
   : > "%s/once"
-  (unset GIT_INDEX_FILE; echo theirs > other.txt; %q add other.txt; %q commit -qm "by somebody else" -- other.txt)
+  (unset GIT_INDEX_FILE; echo theirs > other.txt; %q add other.txt; %q commit -qnm "by somebody else" -- other.txt)
 fi
 exec %q "$@"
 ' "${S}" "${S}" "${real}" "${real}" "${real}" > "${HOME}/.local/bin/git"
@@ -335,7 +335,65 @@ exec %q "$@"
   commits 0
   expect "a.md is missing" in_head a.md
   expect "their commit was taken back later" head_is other.txt theirs
+}
+
+test_commit_in_the_last_moment() {
+  commit_in_the_last_moment
   expect "$(git rev-list --count HEAD) commits instead of 3" test "$(git rev-list --count HEAD)" = 3
+}
+
+test_commit_in_the_last_moment_with_a_message_hook() {
+  printf '#!/bin/sh\nsed -i.bak "1s/^/T-1 /" "$1"\n' > .git/hooks/commit-msg
+  chmod +x .git/hooks/commit-msg
+  commit_in_the_last_moment
+}
+
+test_first_commit_in_the_last_moment() {
+  rm -rf "${A:?}/.git" README.md
+  git init -q .
+  commit_in_the_last_moment
+}
+
+# A hook that commits something itself: with the same message, with another one, or nothing at all
+test_post_commit_hook_that_commits() {
+  local kind n=0
+  for kind in '-C HEAD -- log.txt' '-m log -- log.txt' '--allow-empty -m log'; do
+    n=$(( n + 1 ))
+    printf '#!/bin/sh
+[ -z "$IN_HOOK" ] || exit 0
+IN_HOOK=1; export IN_HOOK; unset GIT_INDEX_FILE
+echo x >> log.txt; git add log.txt; git commit -q %s
+' "${kind}" > .git/hooks/post-commit
+    chmod +x .git/hooks/post-commit
+    # Two groups
+    echo x > "n${n}.md"
+    echo "int x${n};" > "m${n}.c"
+    # shellcheck disable=SC2016
+    app 'for i in 1 2 3 4 5; do commit_changes; rc=$?; (( rc == 2 )) && break; done; echo "last=${rc}"' > "${S}/out" 2>&1
+    expect "'${kind}': it never ends" grep -qx "last=2" "${S}/out"
+    expect "'${kind}': a file is missing" in_head "n${n}.md"
+    expect "'${kind}': a file is missing" in_head "m${n}.c"
+    [[ "${kind}" == --allow-empty* ]] || expect "'${kind}': the hook's change was taken back" test "$(git show HEAD:log.txt | wc -l)" -eq "$(wc -l < log.txt)"
+  done
+}
+
+# Between two groups of ours
+test_commit_between_two_groups() {
+  head -c 100 /dev/zero > logo.png
+  printf '#!/bin/sh
+[ ! -e "%s/once" ] || exit 0
+: > "%s/once"
+unset GIT_INDEX_FILE
+git add -f logo.png; git commit -qm "add the logo" -- logo.png
+' "${S}" "${S}" > .git/hooks/post-commit
+  chmod +x .git/hooks/post-commit
+  echo x > n.md
+  echo 'int x;' > m.c
+  commits 0
+  commits 0
+  expect "the logo was taken out again" in_head logo.png
+  expect "n.md is missing" in_head n.md
+  expect "m.c is missing" in_head m.c
 }
 
 # 'git commit -- file' moves HEAD first and then the new index into place
@@ -476,13 +534,13 @@ test_blocked_files_in_a_new_repo() {
 }
 
 test_sensitive_names() {
-  mkdir -p src locales/en a/b certs.key kubeconfigs private secret-notes deploy/keys
-  set_cfg 'SYNCALIBUR_SENSITIVE_PATTERNS="'"$(app 'printf "%s" "${DEFAULT_SENSITIVE_PATTERNS}"')"' private secret* deploy/keys"'
+  mkdir -p .environment src locales/en a/b certs.key kubeconfigs private secret-notes notes/diary app/deploy/keys deploy
+  set_cfg 'SYNCALIBUR_SENSITIVE_PATTERNS="'"$(app 'printf "%s" "${DEFAULT_SENSITIVE_PATTERNS}"')"' private secret* deploy/keys diary/"'
   local f
-  local -a fine=("kubeconfig notes.md" src/app.environment.ts .env.example prod.env.sample archive.zip.md locales/en/oauth.json deploy/keys.md)
+  local -a fine=("kubeconfig notes.md" src/app.environment.ts .env.example prod.env.sample archive.zip.md locales/en/oauth.json)
   local -a blocked=(kubeconfig auth.json a/b/.env .env.local a/server.key certs.key/x.txt old.bak a/b/x.zip
     a/prod.env .env2 gcp-credentials.json kubeconfig-prod.yaml kubeconfigs/a.yaml oauth.json my.netrc.txt
-    private/a.md a/my-private.md secret-notes/a.md deploy/keys/a.txt)
+    private/a.md a/my-private.md secret-notes/a.md app/deploy/keys/a.txt deploy/keys.yaml notes/diary/a.md .environment/x.txt)
   for f in "${fine[@]}" "${blocked[@]}"; do echo '{}' > "${f}"; done
   commits 0
   for f in "${fine[@]}"; do expect "'${f}' was held back" in_head "${f}"; done

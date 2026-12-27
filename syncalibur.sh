@@ -160,11 +160,14 @@ run_with_timeout() {
     trap 'stop_running_child; [[ -z "${watchdog_pid:-}" ]] || kill -TERM "${watchdog_pid}" 2>/dev/null; [[ -z "${timed_out_file:-}" ]] || rm -f "${timed_out_file}" 2>/dev/null; trap - INT; kill -INT "$$"' INT
   fi
 
+  # 0 = no limit, which not every 'timeout' knows
+  local limited="${TIMEOUT_CMD}"
+  (( secs > 0 )) || limited=""
   # shellcheck disable=SC2086
   if { : <&0; } 2>/dev/null; then
-    ${TIMEOUT_CMD:+${TIMEOUT_CMD} "${secs}"} "$@" <&0 &
+    ${limited:+${limited} "${secs}"} "$@" <&0 &
   else
-    ${TIMEOUT_CMD:+${TIMEOUT_CMD} "${secs}"} "$@" < /dev/null &
+    ${limited:+${limited} "${secs}"} "$@" < /dev/null &
   fi
   RUNNING_CHILD_PID=$!
   local cmd_pid="${RUNNING_CHILD_PID}"
@@ -444,7 +447,7 @@ load_config() {
   local file="$1" from_repo="${2:-0}" line key value n=0 is_set=0 loaded=" "
   local line_re='^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$'
   local dquoted_re='^"([^"]*)"[[:space:]]*(#.*)?$' squoted_re="^'([^']*)'[[:space:]]*(#.*)?\$"
-  local short_re='^(MODE|BURST_COOLDOWN|TIDY_THRESHOLD|AUTO_TIDY|AUTO_PR|PROTECT_SYNTAX|SECRET_SHIELD|REMOTE|BIDIRECTIONAL|POLL_INTERVAL|PULL_INTERVAL|DEBOUNCE_WAIT|MAX_DEBOUNCE|SEMANTIC_COMMITS|COMMIT_STYLE|SMART_STAGING)$'
+  local short_re='^(MODE|BURST_COOLDOWN|TIDY_THRESHOLD|AUTO_TIDY|AUTO_PR|PROTECT_SYNTAX|SECRET_SHIELD|REMOTE|BIDIRECTIONAL|POLL_INTERVAL|PULL_INTERVAL|DEBOUNCE_WAIT|MAX_DEBOUNCE|SEMANTIC_COMMITS|COMMIT_STYLE|SMART_STAGING|SENSITIVE_PATTERNS|MAX_FILE_SIZE_MB)$'
   [[ -f "${file}" ]] || return 0
   while IFS= read -r line || [[ -n "${line}" ]]; do
     n=$(( n + 1 ))
@@ -1119,7 +1122,7 @@ get_push_status_summary() {
         ;;
       PUSHING)
         # Older than any push can take: the process that wrote it was killed
-        if (( PUSH_TIMEOUT == 0 || $(date +%s) - s_epoch <= PUSH_TIMEOUT * 4 + 60 )); then
+        if (( $(date +%s) - s_epoch <= (PUSH_TIMEOUT ? PUSH_TIMEOUT * 4 + 60 : 86400) )); then
           echo -e "${C_CYAN}↗ PUSHING TO REMOTE...${C_RESET} ${C_SLATE}(${s_details})${C_RESET}"
           return 0
         fi
@@ -2762,10 +2765,26 @@ replay_commits() {
   REPLAY_TIP="${tip}"
 }
 
+# put_back <commit> <current HEAD>: takes the branch back to a commit that somebody made while we moved it
+put_back() {
+  local commit="$1" now="$2" ref _
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    # Whoever commits at that rate may hold a lock, or be one commit further
+    [[ "$(git rev-parse HEAD)" == "${now}" ]] || break
+    git reset -q --keep "${commit}" 2>/dev/null && return 0
+    sleep 0.5
+  done
+  ref="refs/syncalibur/rescue/$(date +%s)"
+  git update-ref "${ref}" "${commit}"
+  log "✕ A commit made during the pull could not be put back; it is saved in ${ref}. To take it over: git cherry-pick ${commit:0:12}"
+  trigger_failure_alert "BIDIRECTIONAL SYNC" "A commit made during the pull could not be put back; it is saved in ${ref}" "git cherry-pick ${commit:0:12}"
+  return 1
+}
+
 # move_branch_to <commit> <branch> <head>: moves the branch, index and files to a commit that already contains everything
 # up to <head>. Files edited since, or a commit made since, stop it. RUN_OUTPUT has git's message.
 move_branch_to() {
-  local target="$1" branch="$2" before="$3" rc=0
+  local target="$1" branch="$2" before="$3" rc=0 theirs
   if [[ "$(git rev-parse HEAD)" != "${before}" ]]; then
     RUN_OUTPUT="error: a new commit appeared meanwhile"
     return 1
@@ -2776,8 +2795,9 @@ move_branch_to() {
   else
     RUN_OUTPUT="$(LANGUAGE=en GIT_REFLOG_ACTION="syncalibur pull" git reset -q --keep "${target}" 2>&1)" || rc=1
     # Somebody committed between our last look and the reset: put that commit back, the next round takes it along
-    if (( rc == 0 )) && [[ "$(git rev-parse -q --verify ORIG_HEAD)" != "${before}" ]]; then
-      git reset -q --keep ORIG_HEAD
+    theirs="$(git rev-parse -q --verify ORIG_HEAD)"
+    if (( rc == 0 )) && [[ "${theirs}" != "${before}" ]]; then
+      put_back "${theirs}" "$(git rev-parse HEAD)"
       RUN_OUTPUT="error: a new commit appeared meanwhile"
       rc=1
     fi
@@ -4036,7 +4056,7 @@ looks_sensitive() {
   [[ "$2" == *[*?[/]* || "$1" != *"$2"* ]] && return 1
   case "$1" in *.md | *.markdown | *.rst) return 1 ;; esac
   # Angular's app.environment.ts
-  [[ "$2" != ".env" || "${1//.environment/}" == *.env* ]]
+  [[ "$2" != ".env" || "$1" != *.environment*.[jt]s ]]
 }
 
 # matches_sensitive <path> <pattern>: the same for a path. A plain word that somebody added to SENSITIVE_PATTERNS, like
@@ -4045,7 +4065,7 @@ matches_sensitive() {
   # shellcheck disable=SC2053
   looks_sensitive "${1##*/}" "$2" || [[ "$1" == $2 ]] && return 0
   case "$2" in
-    */*) [[ "$1" == ${2%/}/* ]] ;;
+    */*) [[ "$1" == ${2%/}/* || "$1" == *"$2"* ]] ;;
     *[*?[]*) return 1 ;;
     *) [[ " ${DEFAULT_SENSITIVE_PATTERNS} " != *" $2 "* && "$1" == *"$2"* ]] ;;
   esac
@@ -4068,7 +4088,7 @@ blocked_by_name() {
         for pattern in "${SENSITIVE_PATTERNS[@]}"; do
           matches_sensitive "${path}" "${pattern}" || continue
           # The texts of a login page, not Composer's or a CLI's saved login
-          [[ "${name}" == *auth.json && "/${path}" =~ /(locales?|i18n|langs?|languages|translations|messages)/ ]] && continue
+          [[ "${pattern}" == auth.json && "${name}" == *auth.json && "/${path}" =~ /(locales?|i18n|langs?|languages|translations|messages)/ ]] && continue
           BLOCK_REASON="looks sensitive (matches '${pattern}')"
           return 0
         done
@@ -4351,6 +4371,7 @@ lock_commits() {
         rm -rf "${dir:?}.stale.$$"
         continue
       fi
+      (( stale && waited >= 5 )) && [[ ! -w "${dir%/*}" ]] && return 2
       (( waited >= 300 )) && return 1
     else
       # Not there and still impossible to make. Not at once: its owner may have removed it this very moment
@@ -4770,16 +4791,20 @@ head_moved() {
   [[ "$(git rev-parse -q --verify HEAD 2>/dev/null)" != "${head}" || "$(git symbolic-ref -q HEAD || true)" != "${head_ref}" ]]
 }
 
+# made_from_index <commit>: does it hold exactly what we committed?
+made_from_index() {
+  [[ "$(git rev-parse -q --verify "$1^{tree}" 2>/dev/null)" == "$(GIT_INDEX_FILE="${index}" git write-tree 2>/dev/null)" ]]
+}
+
 # Between that look and git's own there are still some milliseconds. Is our commit on top of somebody else's, it undoes
 # theirs: take ours off again. Only the commit goes, the files and the index stay as they are.
 took_back_another() {
-  local ours theirs text
-  [[ -n "${head}" ]] || return 1
+  local ours theirs
   ours="$(git rev-parse HEAD)"
-  theirs="$(git rev-parse -q --verify HEAD^ 2>/dev/null)"
-  text="$(git log -1 --format=%B "${ours}")"
-  # A hook of the user may have added a commit after ours
-  [[ -n "${theirs}" && "${theirs}" != "${head}" && "${text%%$'\n'*}" == "${msg%%$'\n'*}" ]] || return 1
+  theirs="$(git rev-parse -q --verify HEAD^ 2>/dev/null)" || return 1
+  [[ "${theirs}" != "${head}" ]] && made_from_index HEAD || return 1
+  # A hook has added an empty commit to ours
+  made_from_index "${theirs}" && return 1
   git update-ref -m "syncalibur: commit again on top of the new one" HEAD "${theirs}" "${ours}" 2>/dev/null
 }
 
@@ -4832,6 +4857,8 @@ commit_index() {
   fi
   if (( rc == 0 )); then
     head="$(git rev-parse -q --verify HEAD 2>/dev/null)"
+    # Something else is on top already, of a hook or another program. The copies for the next groups don't have it.
+    made_from_index "${head}" || head="moved"
     log "✓ ${label}Committed ${count} file(s): ${msg%%$'\n'*}"
     record_timeline_checkpoint
     return 0
@@ -7280,7 +7307,8 @@ process_start_id() {
     printf '%s-%s\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "${20:-}"
     return 0
   fi
-  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '_' || true
+  # Without TZ=UTC0 it would depend on the time zone of whoever asks
+  TZ=UTC0 LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' '_' || true
 }
 
 process_command() {

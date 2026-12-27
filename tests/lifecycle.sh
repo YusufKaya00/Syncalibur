@@ -69,7 +69,7 @@ test_config_bad_numbers() {
 test_config_repo_may_be_stricter() {
   app; repo "${S}/r"; config "${S}/r" SYNCALIBUR_MAX_FILE_SIZE_MB=5; cd "${S}/r" || die cd
   local out show='echo "[${MAX_FILE_SIZE_MB}]"; for f in x.private notes/diary/a.md .env ok.md; do block_reason "$f" > /dev/null && echo "held $f"; done'
-  printf 'SYNCALIBUR_MAX_FILE_SIZE_MB=1\nSYNCALIBUR_SENSITIVE_PATTERNS="*.private diary"\n' > .syncalibur
+  printf 'MAX_FILE_SIZE_MB=1\nSENSITIVE_PATTERNS="*.private diary"\n' > .syncalibur
   out="$(in_script "${show}" 2>&1)"
   expect "smaller: ${out}" test "${out}" = $'[1]\nheld x.private\nheld notes/diary/a.md\nheld .env'
   printf 'SYNCALIBUR_MAX_FILE_SIZE_MB=99\n' > .syncalibur
