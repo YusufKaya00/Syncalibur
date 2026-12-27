@@ -304,8 +304,8 @@ test_status_leaves_config_alone() {
 # The engine is replaced by one that writes down what it is asked to send
 record_webhooks() {
   mv "${APP}/bin/syncalibur" "${APP}/bin/real"
-  printf '#!/bin/bash\nif [[ "$1" == webhook ]]; then shift; printf "%%q " "$@" >> "%s/sent"; echo >> "%s/sent"; exit 0; fi\nexec "%s/bin/real" "$@"\n' \
-    "${S}" "${S}" "${APP}" > "${APP}/bin/syncalibur"
+  printf '#!/bin/bash\nif [[ "$1" == webhook ]]; then shift; line="$(printf "%%q " "$@")"; printf "%%s\\n" "${line}" >> "%s/sent"; exit 0; fi\nexec "%s/bin/real" "$@"\n' \
+    "${S}" "${APP}" > "${APP}/bin/syncalibur"
   chmod +x "${APP}/bin/syncalibur"
 }
 
@@ -350,7 +350,7 @@ test_alert_has_no_file_contents() {
     trigger_failure_alert "GIT COMMIT" "git commit failed for x" "hook says: my private line"' || die run
   expect "$(sent failure) messages" test "$(sent failure)" -eq 2
   expect "a source line was sent" not grep -q private "${S}/sent"
-  expect "the file name is missing" grep -qF 'a.sh' "${S}/sent"
+  expect "the file name is missing; sent: $(cat "${S}/sent" 2>/dev/null)" grep -qF 'a.sh' "${S}/sent"
 }
 
 test_masking() {

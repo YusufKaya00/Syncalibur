@@ -966,12 +966,50 @@ UPD_TRIGGER_FILE="${GIT_DIR}/syncalibur.upd"
 PUSH_STATE_FILE="${GIT_DIR}/syncalibur.push_state"
 
 # launchd services installed by older versions send the output to the log, which log() writes as well; systemd keeps
-# its own copy in the journal. Either way each line would be stored twice. Compare dev:ino against JOURNAL_STREAM so a
-# child process with redirected stdout (pipe/file) does not silence its own output merely by inheriting the variable.
+# its own copy in the journal. Either way each line would be stored twice. Save fd 1 on fd 3 before command substitution
+# redirects stdout, and use BSD stat's fstat(stdin) on macOS where stat(/dev/stdout) sees the devfs node, not the file.
+stdout_dev_ino() {
+  case "${OS_KERNEL}" in
+    Darwin*|*BSD*)
+      if [[ -x /usr/bin/stat ]]; then
+        /usr/bin/stat -f '%d:%i' <&3 2>/dev/null
+      else
+        stat -f '%d:%i' <&3 2>/dev/null
+      fi
+      ;;
+    *)
+      stat -L -c '%d:%i' /dev/fd/3 2>/dev/null
+      ;;
+  esac
+}
+
 if [[ "${SYNCALIBUR_CMD}" == "run" && ! -t 1 ]]; then
-  if [[ /dev/stdout -ef "${LOG_FILE}" ]] \
-    || { [[ -n "${JOURNAL_STREAM:-}" ]] && [[ "$(stat -L -c '%d:%i' /dev/stdout 2>/dev/null)" == "${JOURNAL_STREAM}" ]]; }; then
+  if [[ /dev/stdout -ef "${LOG_FILE}" ]]; then
     export SYNCALIBUR_BACKGROUND=1
+  else
+    _stdout_id=""
+    { _stdout_id="$(stdout_dev_ino || true)"; } 3<&1
+    if [[ -n "${_stdout_id}" ]]; then
+      if [[ -n "${JOURNAL_STREAM:-}" && "${_stdout_id}" == "${JOURNAL_STREAM}" ]]; then
+        export SYNCALIBUR_BACKGROUND=1
+      elif [[ -e "${LOG_FILE}" ]]; then
+        _log_id=""
+        case "${OS_KERNEL}" in
+          Darwin*|*BSD*)
+            if [[ -x /usr/bin/stat ]]; then
+              _log_id="$(/usr/bin/stat -L -f '%d:%i' "${LOG_FILE}" 2>/dev/null || true)"
+            else
+              _log_id="$(stat -L -f '%d:%i' "${LOG_FILE}" 2>/dev/null || true)"
+            fi
+            ;;
+          *)
+            _log_id="$(stat -L -c '%d:%i' "${LOG_FILE}" 2>/dev/null || true)"
+            ;;
+        esac
+        [[ -n "${_log_id}" && "${_stdout_id}" == "${_log_id}" ]] && export SYNCALIBUR_BACKGROUND=1
+      fi
+    fi
+    unset _stdout_id _log_id
   fi
 fi
 
