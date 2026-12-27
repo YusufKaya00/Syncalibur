@@ -119,7 +119,7 @@ A file that is held back stays on your disk and is not committed. All other file
 
 | Held back | Examples | How to sync it anyway |
 | :--- | :--- | :--- |
-| **Sensitive names** | `.env`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `*.tfstate`, `.npmrc`, `*.bak` | `SYNCALIBUR_SENSITIVE_PATTERNS`, or shields off |
+| **Sensitive names** | `.env`, `prod.env`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `*.tfstate`, `.npmrc`, `*.bak` | `SYNCALIBUR_SENSITIVE_PATTERNS`, or shields off |
 | **Files with a password or key in them** | tokens of GitHub, AWS, OpenAI, Slack, Stripe and others, private keys, passwords in URLs, long random values | shields off |
 | **Half-written code, conflict markers** | an open bracket or string, `<<<<<<<` | `SYNCALIBUR_PROTECT_SYNTAX="false"` for the syntax check, or shields off |
 | **Images, PDFs and other binary files** | `*.png`, `*.jpg`, most `*.pdf` | `SYNCALIBUR_SYNC_BINARY="true"` |
@@ -300,7 +300,7 @@ BIDIRECTIONAL=false
 PULL_INTERVAL=300
 ```
 
-Everybody who can push can change this file. So it can set the mode, direction, times, remote name and commit style, but not the shields, tokens, webhooks, automatic pull requests or the creation of remotes.
+Everybody who can push can change this file. So it can set the mode, direction, times, remote name, commit style and automatic pull requests, but not the shields, tokens, webhooks or the creation of remotes. It can also hold back more than your own settings do: its `SENSITIVE_PATTERNS` are added to yours, and a smaller `MAX_FILE_SIZE_MB` counts.
 
 ---
 
@@ -316,7 +316,7 @@ The log and all state are in the repository's `.git` folder (`syncalibur.*`), so
 
 - `go test ./...` covers the engine: secret and syntax scan, file lists, commit messages, dashboards, releases.
 - The scripts in `tests/` run the real program in throwaway home folders with local remotes: `commit.sh` (what gets committed), `sync.sh` (pull, push, the daemon), `cli.sh` (each command), `lifecycle.sh` (start, stop, services, fleet), `install.sh` (the installer) and `e2e.sh` (two machines and one remote, with crashes and conflicts).
-- They run on Linux. macOS and Windows are supported, but the shell tests don't run there.
+- They run on Linux and macOS. Windows is supported, but the shell tests don't run there.
 
 ---
 

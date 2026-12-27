@@ -45,7 +45,7 @@ Process tree: service or `start` → `bin/syncalibur daemon-exec syncalibur.sh r
 
 A command is about one repository, decided once at the start (`resolve_command_repo`), before any state path is derived: a path argument, else the repository of the current folder, else `SYNCALIBUR_REPO_PATH`. `install`, `uninstall`, `start`, `stop`, `restart`, `run` and `fleet` always mean the configured one. If the watched path is a subfolder, `SCOPE` is that subfolder and only it is committed.
 
-**Config order:** environment, then `syncalibur.env` (or the file in `SYNCALIBUR_CONFIG`), then the default. Keys in the repository's own file (`.syncalibur`, else `.syncalibur.env`, else `syncalibur.env` in its root) win over all of these, but only the keys in `REPO_CONFIG_KEYS` are accepted there, because everybody who can push can change that file. `REMOTE` must name an existing remote. Files are parsed line by line, never sourced.
+**Config order:** environment, then `syncalibur.env` (or the file in `SYNCALIBUR_CONFIG`), then the default. Keys in the repository's own file (`.syncalibur`, else `.syncalibur.env`, else `syncalibur.env` in its root) win over all of these, but only the keys in `REPO_CONFIG_KEYS` are accepted there, because everybody who can push can change that file. `REMOTE` must name an existing remote; `SENSITIVE_PATTERNS` are added to the user's and `MAX_FILE_SIZE_MB` counts only when it is smaller. Files are parsed line by line, never sourced. A key that is there twice: the first line counts, in a repository's file the last one.
 
 **Mode order** (`find_repo_mode` and `resolveEffectiveRepoMode` must agree): `git config --local syncalibur.mode`, the repository's file, `repos.list`, environment, `syncalibur.env`, `autopilot`. There are two modes, `autopilot` and `manual`; `idle` and `sentinel` mean manual, any other old name means autopilot. The daemon looks the mode up in every cycle.
 
@@ -69,7 +69,9 @@ Each cycle: self-update check → pause, detached HEAD or git busy? → mode →
 3. Copy the index. From here on only the copy counts: sort out what must not go, scan its blobs (`--staged-only --secrets-only`), commit it group by group.
 4. The real index keeps what is staged, minus what is held back.
 
-Held back by the shell (`block_reason`): sensitive names, `BINARY_PATTERNS`, size limit, null bytes in the first 8000 bytes (unless `SYNC_BINARY=true`; UTF-16 is text). `shield off` skips the scan and the sensitive names, not the other three.
+A commit is only made on the `HEAD` and branch the copy was made from (`head_moved`, checked again after the message is written); otherwise the rest waits for the next round.
+
+Held back by the shell (`block_reason`): sensitive names (`matches_sensitive`: a pattern without wildcards also counts as part of a name, except in `.md` files), `BINARY_PATTERNS`, size limit, null bytes in the first 8000 bytes (unless `SYNC_BINARY=true`; UTF-16 is text). `shield off` skips the scan and the sensitive names, not the other three.
 
 `commit_changes [message]` returns 0 = committed something, 2 = nothing to commit, 1 = failed or the scan could not run. It sets `QUARANTINED`, `HELD` and `SKIPPED_PATHS`. With a message everything goes into one commit. All commit paths go through it.
 
@@ -94,6 +96,7 @@ Checks for Kubernetes, Dockerfile and Terraform exist in `main.go`, but they are
 - Behind only: fast-forward.
 - Both sides moved: test the merge in memory (`git merge-tree --write-tree`, git 2.38), then replay the local commits in memory (`replay_commits`, git 2.40) and move the branch once. Older git uses rebase or merge, undone on failure.
 - One merge commit instead of a replay when there are local merges or commits that are on some remote already.
+- Everything is computed for the `HEAD` at the start and `move_branch_to` refuses when it has changed since, so a commit made meanwhile is never dropped.
 - `paths_in_the_way`: uncommitted, untracked and ignored files are never overwritten.
 - A force-push on the remote is followed; the old tip goes to `refs/syncalibur/before-rewrite/`.
 - `begin_history_change` marks an operation in `syncalibur.merging`; `recover_interrupted_sync` undoes it after a crash. It never touches an operation the user started.
@@ -196,17 +199,17 @@ Git config: `syncalibur.mode`, `syncalibur.<remote>.seenurl`.
 | `SYNCALIBUR_SMART_STAGING` | `true` | ✓ | Separate commits per concern |
 | `SYNCALIBUR_AUTO_TIDY` | `false` | ✓ | Squash unpushed commits before a push |
 | `SYNCALIBUR_TIDY_THRESHOLD` | `3` | ✓ | From this many commits on (at least 2); also what `AUTO_PR="burst"` counts |
-| `SYNCALIBUR_AUTO_PR` | `false` | | `true`, or `burst` (from the threshold on) |
+| `SYNCALIBUR_AUTO_PR` | `false` | ✓ | `true`, or `burst` (from the threshold on) |
 | `SYNCALIBUR_AI_COMMIT` | `false` | | Commit messages by a local Ollama model |
 | `SYNCALIBUR_OLLAMA_MODEL` | `qwen2.5-coder:1.5b` | | Its name |
 | `SYNCALIBUR_COMMIT_TIMEOUT` | `300` | | Seconds for `git commit` with hooks; `0` = no limit |
 | `SYNCALIBUR_SECRET_SHIELD` | `true` | | `false` turns off secret and syntax checks |
 | `SYNCALIBUR_PROTECT_SYNTAX` | `true` | | Syntax check only |
 | `SYNCALIBUR_DISABLE_SHIELDS` | `false` | | `true` = both off. `SYNCALIBUR_SHIELD=false` is an alias |
-| `SYNCALIBUR_SENSITIVE_PATTERNS` | list | | Names that are never committed |
+| `SYNCALIBUR_SENSITIVE_PATTERNS` | list | adds | Names that are never committed |
 | `SYNCALIBUR_SYNC_BINARY` | `false` | | Sync files with null bytes |
 | `SYNCALIBUR_BINARY_PATTERNS` | list | | Archives, programs, databases |
-| `SYNCALIBUR_MAX_FILE_SIZE_MB` | `50` | | Size limit in MiB |
+| `SYNCALIBUR_MAX_FILE_SIZE_MB` | `50` | smaller | Size limit in MiB; `0` = no limit |
 | `SYNCALIBUR_ALERT_TERMINAL` | `true` | | Window on a failure |
 | `SYNCALIBUR_ALERT_COOLDOWN` | `600` | | Seconds between windows |
 | `SYNCALIBUR_TELEGRAM_BOT_TOKEN`, `SYNCALIBUR_TELEGRAM_CHAT_ID` | empty | | Telegram |
@@ -219,7 +222,7 @@ Git config: `syncalibur.mode`, `syncalibur.<remote>.seenurl`.
 | `SYNCALIBUR_REPO_VISIBILITY` | `private` | | or `public` |
 | `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN` | empty | | Login without `gh` or `glab` |
 | `SYNCALIBUR_RETRY_BASE`, `SYNCALIBUR_RETRY_MAX` | `30`, `900` | | Pause after a failed push, doubling |
-| `SYNCALIBUR_PUSH_TIMEOUT` | `120` | | Seconds for a push |
+| `SYNCALIBUR_PUSH_TIMEOUT` | `120` | | Seconds for a push; `0` = no limit |
 | `SYNCALIBUR_LOG_MAX_KB` | `1024` | | Log size |
 | `SYNCALIBUR_SERVICE_NAME` | `syncalibur` | | Service name |
 

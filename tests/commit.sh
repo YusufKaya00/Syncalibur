@@ -300,6 +300,68 @@ test_short_lived_lock() {
   expect "something was left behind" clean
 }
 
+# Writing the message takes seconds with AI. A commit made meanwhile must not be taken back by ours.
+test_commit_while_the_message_is_written() {
+  engine_wrapper 'if [[ "$1" == commit-msg && ! -e "${S}/once" ]]; then
+    : > "${S}/once"
+    (unset GIT_INDEX_FILE; cd "${S}/a" && echo theirs > other.txt && git add other.txt && git commit -qm "by somebody else" -- other.txt)
+  fi
+  exec "$REAL" "$@"'
+  echo x > a.md
+  commits 1
+  expect "their commit was taken back" head_is other.txt theirs
+  expect "ours was not put off" not in_head a.md
+  commits 0
+  expect "ours is missing" in_head a.md
+  expect "their commit was taken back later" head_is other.txt theirs
+}
+
+test_branch_switch_while_the_message_is_written() {
+  engine_wrapper '[[ "$1" == commit-msg ]] && (unset GIT_INDEX_FILE; cd "${S}/a" && git checkout -q -b topic)
+  exec "$REAL" "$@"'
+  echo x > a.md
+  local before
+  before="$(git rev-parse HEAD)"
+  commits 1
+  expect "it was committed to the other branch" test "$(git rev-parse HEAD)" = "${before}"
+}
+
+# Full disk, read-only file system, files of another user
+test_unwritable_git_dir() {
+  echo x > a.md
+  app 'mkdir() { case "$*" in *syncalibur.commit*) return 1 ;; esac; command mkdir "$@"; }
+    commit_changes' > "${S}/out" 2>&1 &
+  local job=$!
+  PIDS+=("${job}")
+  wait_for 30 "commit_changes gives up" not kill -0 "${job}"
+  expect "it was committed" not in_head a.md
+  expect "the log does not say why" logged "can't be written"
+  expect "no alert" test "$(alerts)" -ge 1
+  commits 0
+  expect "a.md is missing" in_head a.md
+}
+
+test_leftover_commit_lock() {
+  local lock=.git/syncalibur.commit pid i=0
+  sleep 300 &
+  pid=$!
+  PIDS+=("${pid}")
+  # Owner: gone, not written yet, a process with a reused number, ourselves in an earlier life
+  for owner in '2147483000|x' '' "${pid}|another start time" 'self'; do
+    mkdir "${lock}"
+    printf '%s\n' "${owner}" > "${lock}/pid"
+    # Some file systems give 0 for a time they don't know
+    [[ -n "${owner}" ]] || { rm "${lock}/pid"; TZ=UTC0 touch -t 197001010000 "${lock}"; }
+    i=$(( i + 1 ))
+    echo x > "f${i}.md"
+    # shellcheck disable=SC2016
+    app '[[ "$1" != self ]] || echo "$$|x" > .git/syncalibur.commit/pid; commit_changes' "${owner}" > "${S}/out" 2>&1 ||
+      { cat "${S}/out"; die "owner '${owner}': not committed"; }
+    expect "owner '${owner}'" in_head "f${i}.md"
+    expect "the lock is still there" test ! -e "${lock}"
+  done
+}
+
 test_nothing_to_commit() {
   commits 2
   echo x > big.zip
@@ -370,11 +432,14 @@ test_blocked_files_in_a_new_repo() {
   for f in big.txt data.sqlite syncalibur.env x.dat k.conf; do expect "app/${f} was committed" not in_head "app/${f}"; done
 }
 
-test_patterns_match_whole_names() {
-  mkdir -p src locales/en a/b certs.key
+test_sensitive_names() {
+  mkdir -p src locales/en a/b certs.key kubeconfigs private secret-notes deploy/keys
+  set_cfg 'SYNCALIBUR_SENSITIVE_PATTERNS="'"$(app 'printf "%s" "${DEFAULT_SENSITIVE_PATTERNS}"')"' private secret* deploy/keys"'
   local f
-  local -a fine=("kubeconfig notes.md" oauth.json src/app.environment.ts .env.example archive.zip.md)
-  local -a blocked=(kubeconfig auth.json a/b/.env .env.local a/server.key certs.key/x.txt old.bak a/b/x.zip)
+  local -a fine=("kubeconfig notes.md" src/app.environment.ts .env.example prod.env.sample archive.zip.md locales/en/oauth.json deploy/keys.md)
+  local -a blocked=(kubeconfig auth.json a/b/.env .env.local a/server.key certs.key/x.txt old.bak a/b/x.zip
+    a/prod.env .env2 gcp-credentials.json kubeconfig-prod.yaml kubeconfigs/a.yaml oauth.json my.netrc.txt
+    private/a.md a/my-private.md secret-notes/a.md deploy/keys/a.txt)
   for f in "${fine[@]}" "${blocked[@]}"; do echo '{}' > "${f}"; done
   commits 0
   for f in "${fine[@]}"; do expect "'${f}' was held back" in_head "${f}"; done
@@ -505,7 +570,12 @@ test_no_engine_holds_everything() {
   leak k.conf
   echo x > a.md
   # shellcheck disable=SC2016
-  app 'ensure_go_engine() { return 1; }; commit_changes; echo "rc=$?"; commit_changes; echo "rc=$?"' > "${S}/out" 2>&1
+  app 'ensure_go_engine() { return 1; }; commit_changes' > "${S}/out" 2>&1
+  expect "the log does not say that the build failed" logged "could not be built"
+  rm -f .git/syncalibur.log .git/syncalibur.push_state "${S}/alerts"
+  # shellcheck disable=SC2016
+  app 'command() { [[ "$*" != "-v go" ]] && builtin command "$@"; }
+    ensure_go_engine() { return 1; }; commit_changes; echo "rc=$?"; commit_changes; echo "rc=$?"' > "${S}/out" 2>&1
   expect "return codes: $(cat "${S}/out")" test "$(grep -c 'rc=1' "${S}/out")" = 2
   expect "something was committed" test "$(git rev-list --count HEAD)" = 1
   expect "the log does not say what to do" logged "Install Go"

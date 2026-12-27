@@ -8,7 +8,7 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 ### What you may notice after updating
 - Images, most PDFs and other binary files are still not synced. `SYNCALIBUR_SYNC_BINARY="true"` now turns that on.
 - Go is required: without the scan that is written in Go, nothing is committed, unless you run `syncalibur shield off`.
-- A repository's `.syncalibur` can only set the mode, direction, times, remote name and commit style. Shields, tokens, webhooks and pull requests belong in your own `syncalibur.env`.
+- A repository's `.syncalibur` can only set the mode, direction, times, remote name, commit style and pull requests, or hold back more than you do. Shields, tokens, webhooks and everything else belong in your own `syncalibur.env`.
 - Exit codes mean something: 1 when a command failed or held everything back, 2 for an unknown command, `check` returns 2 or 3 for findings, `doctor` 1 for a failure.
 - The shell prompt shows nothing in repositories Syncalibur doesn't manage, and `○ OFF` when the daemon is not running.
 - Undo, abort and shields off in the dashboard need a second key press.
@@ -17,6 +17,8 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 ### Data safety
 - The installer no longer turns the home folder into a repository when you run it there, and never deletes an existing folder.
 - Local files that are not committed, or not tracked by git, are never overwritten by a pull.
+- A commit that you or another program makes while Syncalibur is pulling or writing its own commit is never lost or taken back.
+- A full disk or a `.git` folder that can't be written is reported, instead of keeping a CPU core busy.
 - After a crash or power cut in the middle of a pull, the next start goes back to the state before it.
 - Locks of git commands that are still running, such as an open commit editor, are no longer removed.
 - `tidy` can no longer drop commits of another machine, and `undo` handles commits that are already pushed.

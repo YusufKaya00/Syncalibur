@@ -396,15 +396,18 @@ CONFIG_KEYS=" SYNCALIBUR_REPO_PATH SYNCALIBUR_REPO_DIR SYNCALIBUR_AUTO_CREATE_RE
   AUTO_SYNC_RETRY_BASE AUTO_SYNC_RETRY_MAX AUTO_SYNC_PUSH_TIMEOUT AUTO_SYNC_LOG_MAX_KB "
 
 # What a repository's own .syncalibur may set. That file is synced and anyone who can push can change it, so it gets
-# preferences only: nothing that weakens the shields, sends data elsewhere, opens PRs or creates remotes.
+# preferences only: nothing that weakens the shields, sends data elsewhere or creates remotes. SENSITIVE_PATTERNS are
+# added to yours, and MAX_FILE_SIZE_MB counts only when it is smaller.
 REPO_CONFIG_KEYS=" SYNCALIBUR_MODE SYNCALIBUR_BIDIRECTIONAL SYNCALIBUR_REMOTE
   SYNCALIBUR_POLL_INTERVAL SYNCALIBUR_PULL_INTERVAL SYNCALIBUR_DEBOUNCE_WAIT SYNCALIBUR_MAX_DEBOUNCE SYNCALIBUR_BURST_COOLDOWN
-  SYNCALIBUR_SEMANTIC_COMMITS SYNCALIBUR_COMMIT_STYLE SYNCALIBUR_SMART_STAGING SYNCALIBUR_AUTO_TIDY SYNCALIBUR_TIDY_THRESHOLD "
+  SYNCALIBUR_SEMANTIC_COMMITS SYNCALIBUR_COMMIT_STYLE SYNCALIBUR_SMART_STAGING SYNCALIBUR_AUTO_TIDY SYNCALIBUR_TIDY_THRESHOLD
+  SYNCALIBUR_AUTO_PR SYNCALIBUR_SENSITIVE_PATTERNS SYNCALIBUR_MAX_FILE_SIZE_MB "
 
 # Config warnings would show up in every shell prompt
 CONFIG_QUIET=0
 [[ "${1:-}" == "prompt" ]] && CONFIG_QUIET=1
 
+REPO_SENSITIVE_PATTERNS="" REPO_MAX_FILE_SIZE_MB=""
 CONFIG_WARNED=""
 config_warn() {
   (( CONFIG_QUIET )) && return 0
@@ -480,10 +483,18 @@ load_config() {
         config_warn "${file}:${n}: REMOTE must be the name of a remote of this repository (ignored)."
         continue
       fi
+      case "${key}" in
+        SYNCALIBUR_SENSITIVE_PATTERNS) REPO_SENSITIVE_PATTERNS="${value}"; continue ;;
+        SYNCALIBUR_MAX_FILE_SIZE_MB) REPO_MAX_FILE_SIZE_MB="${value}"; continue ;;
+      esac
     else
-      # The environment wins over the file; inside the file the last line wins
+      # The environment wins over the file; inside the file the first line wins
       eval "[[ -n \"\${${key}+x}\" ]] && is_set=1 || is_set=0"
-      (( is_set )) && [[ "${loaded}" != *" ${key} "* ]] && continue
+      if (( is_set )); then
+        [[ "${loaded}" != *" ${key} "* || "${!key}" == "${value}" ]] ||
+          config_warn "${file}:${n}: '${key}' is already set further up; that line counts."
+        continue
+      fi
     fi
     loaded="${loaded}${key} "
     printf -v "${key}" '%s' "${value}"
@@ -1108,7 +1119,7 @@ get_push_status_summary() {
         ;;
       PUSHING)
         # Older than any push can take: the process that wrote it was killed
-        if (( $(date +%s) - s_epoch <= PUSH_TIMEOUT * 4 + 60 )); then
+        if (( PUSH_TIMEOUT == 0 || $(date +%s) - s_epoch <= PUSH_TIMEOUT * 4 + 60 )); then
           echo -e "${C_CYAN}↗ PUSHING TO REMOTE...${C_RESET} ${C_SLATE}(${s_details})${C_RESET}"
           return 0
         fi
@@ -1174,10 +1185,16 @@ win_startup_vbs_path() {
 number_setting POLL_INTERVAL SYNCALIBUR_POLL_INTERVAL "${SYNCALIBUR_POLL_INTERVAL:-${AUTO_SYNC_POLL_INTERVAL:-3}}" 3 1
 number_setting DEBOUNCE_WAIT SYNCALIBUR_DEBOUNCE_WAIT "${SYNCALIBUR_DEBOUNCE_WAIT:-${AUTO_SYNC_DEBOUNCE_WAIT:-5}}" 5 1
 number_setting MAX_DEBOUNCE SYNCALIBUR_MAX_DEBOUNCE "${SYNCALIBUR_MAX_DEBOUNCE:-${AUTO_SYNC_MAX_DEBOUNCE:-60}}" 60 1
-number_setting MAX_FILE_SIZE_MB SYNCALIBUR_MAX_FILE_SIZE_MB "${SYNCALIBUR_MAX_FILE_SIZE_MB:-${AUTO_SYNC_MAX_FILE_SIZE_MB:-50}}" 50 1
+number_setting MAX_FILE_SIZE_MB SYNCALIBUR_MAX_FILE_SIZE_MB "${SYNCALIBUR_MAX_FILE_SIZE_MB:-${AUTO_SYNC_MAX_FILE_SIZE_MB:-50}}" 50 0
+if [[ -n "${REPO_MAX_FILE_SIZE_MB}" ]]; then
+  number_setting REPO_MAX_FILE_SIZE_MB MAX_FILE_SIZE_MB "${REPO_MAX_FILE_SIZE_MB}" 0 0
+  if (( REPO_MAX_FILE_SIZE_MB > 0 && (MAX_FILE_SIZE_MB == 0 || REPO_MAX_FILE_SIZE_MB < MAX_FILE_SIZE_MB) )); then
+    MAX_FILE_SIZE_MB="${REPO_MAX_FILE_SIZE_MB}"
+  fi
+fi
 number_setting RETRY_BASE SYNCALIBUR_RETRY_BASE "${SYNCALIBUR_RETRY_BASE:-${AUTO_SYNC_RETRY_BASE:-30}}" 30 1
 number_setting RETRY_MAX SYNCALIBUR_RETRY_MAX "${SYNCALIBUR_RETRY_MAX:-${AUTO_SYNC_RETRY_MAX:-900}}" 900 1
-number_setting PUSH_TIMEOUT SYNCALIBUR_PUSH_TIMEOUT "${SYNCALIBUR_PUSH_TIMEOUT:-${AUTO_SYNC_PUSH_TIMEOUT:-120}}" 120 1
+number_setting PUSH_TIMEOUT SYNCALIBUR_PUSH_TIMEOUT "${SYNCALIBUR_PUSH_TIMEOUT:-${AUTO_SYNC_PUSH_TIMEOUT:-120}}" 120 0
 number_setting LOG_MAX_KB SYNCALIBUR_LOG_MAX_KB "${SYNCALIBUR_LOG_MAX_KB:-${AUTO_SYNC_LOG_MAX_KB:-1024}}" 1024 1
 REMOTE_OVERRIDE="${SYNCALIBUR_REMOTE:-${AUTO_SYNC_REMOTE:-}}"
 if [[ "${REMOTE_OVERRIDE}" == -* ]]; then
@@ -1203,7 +1220,7 @@ TIDY_THRESHOLD="${SYNCALIBUR_TIDY_THRESHOLD:-3}"
 
 DEFAULT_SENSITIVE_PATTERNS='.env .env.* *.tfstate *.tfstate.* *.tfvars *.tfvars.json credentials.json client_secret*.json service-account*.json service_account*.json *serviceaccount*.json azureProfile.json *.pem *.key *.p12 *.pfx *.pkcs12 *.jks *.keystore id_rsa* id_ecdsa* id_ed25519* id_dsa* *.asc secring.gpg *.kdbx kubeconfig *.kubeconfig *.ovpn *.tblk auth.json .netrc .npmrc .pypirc *.htpasswd *.dump *.rdb *.bak *.backup'
 EFFECTIVE_SENSITIVE="${SYNCALIBUR_SENSITIVE_PATTERNS-${AUTO_SYNC_SENSITIVE_PATTERNS-${DEFAULT_SENSITIVE_PATTERNS}}}"
-read -r -a SENSITIVE_PATTERNS <<< "${EFFECTIVE_SENSITIVE}"
+read -r -a SENSITIVE_PATTERNS <<< "${EFFECTIVE_SENSITIVE} ${REPO_SENSITIVE_PATTERNS}"
 
 DEFAULT_BINARY_PATTERNS='*.iso *.img *.vmdk *.qcow2 *.tar *.gz *.tgz *.bz2 *.xz *.zip *.7z *.rar *.jar *.war *.ear *.exe *.dll *.so *.dylib *.bin *.o *.a *.pyc *.pyo *.class *.parquet *.avro *.db *.sqlite *.sqlite3'
 EFFECTIVE_BINARY="${SYNCALIBUR_BINARY_PATTERNS-${DEFAULT_BINARY_PATTERNS}}"
@@ -1506,7 +1523,7 @@ auto_create_or_bind_remote() {
     local name_only="${slug##*/}"
     if command -v gh >/dev/null 2>&1 && [[ -n "${gh_user}" ]]; then
       local existing
-      existing="$(run_with_timeout 15 gh repo view -- "${slug}" --json isEmpty,isPrivate -q '"\(.isEmpty) \(.isPrivate)"' 2>/dev/null </dev/null || true)"
+      existing="$(run_with_timeout 15 gh repo view "${slug}" --json isEmpty,isPrivate -q '"\(.isEmpty) \(.isPrivate)"' 2>/dev/null </dev/null || true)"
       if [[ -n "${existing}" && "${existing}" != "true ${is_private}" ]]; then
         # Same folder name, different project: pushing there would mix or publish it
         notice "▲ GitHub repository '${slug}' already exists and is not an empty ${REPO_VISIBILITY} one, so nothing is pushed there. If it is the right one: git remote add origin git@github.com:${slug}.git"
@@ -1917,7 +1934,9 @@ print_syncalibur_dashboard() {
     d_idx=$(( d_idx + 1 ))
   done
 
-  local shield_desc="${C_SLATE}Poll ${POLL_INTERVAL}s • Debounce ${DEBOUNCE_WAIT}s • ≤ ${MAX_FILE_SIZE_MB} MiB & Secret Guard${C_RESET}"
+  local size_desc="any size"
+  (( MAX_FILE_SIZE_MB == 0 )) || size_desc="≤ ${MAX_FILE_SIZE_MB} MiB"
+  local shield_desc="${C_SLATE}Poll ${POLL_INTERVAL}s • Debounce ${DEBOUNCE_WAIT}s • ${size_desc} & Secret Guard${C_RESET}"
   if ! ensure_go_engine; then
     shield_desc="${C_RED}${C_BOLD}✕ No secret scan: engine missing${C_RESET} ${C_AMBER}(commits are held; install Go: $(go_install_hint))${C_RESET}"
   fi
@@ -2428,6 +2447,7 @@ LAST_BI_SYNC_TS=0
 # 1 while a pull is stopped by something a person has to decide; nothing is pushed meanwhile
 PULL_BLOCKED=0
 LAST_BLOCKED=""
+PATHS_SEEN_IN_THE_WAY=""
 FETCH_LIMIT=""
 FETCH_FAILS=0
 LAST_FETCH_ERROR=""
@@ -2571,6 +2591,7 @@ block_pull() {
 }
 
 pull_is_clear() {
+  PATHS_SEEN_IN_THE_WAY=""
   PULL_BLOCKED=0
   LAST_BLOCKED=""
 }
@@ -2689,7 +2710,7 @@ tracked_files_clean() { git diff --quiet --ignore-submodules=dirty HEAD -- 2>/de
 # Marks a merge, rebase or reset as ours, so that recover_interrupted_sync can clean up after a crash or power cut
 begin_history_change() {
   git update-ref refs/syncalibur/pre-pull HEAD 2>/dev/null || true
-  atomic_write_file "${MERGE_MARKER_FILE}" "$1|$(date +%s)|$(git rev-parse HEAD)|$2|$$"
+  atomic_write_file "${MERGE_MARKER_FILE}" "$1|$(date +%s)|$(git rev-parse HEAD)|$2|$$|$(process_start_id "$$")"
 }
 
 end_history_change() { rm -f "${MERGE_MARKER_FILE}" 2>/dev/null || true; }
@@ -2717,8 +2738,8 @@ commit_tree() {
   git commit-tree ${sign[@]+"${sign[@]}"} "$@"
 }
 
-# replay_commits <onto> <base>: rebases <base>..HEAD onto <onto> without touching the working tree, so there is nothing
-# to clean up after a crash and nothing to lose when a file is saved meanwhile. The new tip is in REPLAY_TIP.
+# replay_commits <onto> <base> <head>: rebases <base>..<head> onto <onto> without touching the working tree, so there is
+# nothing to clean up after a crash and nothing to lose when a file is saved meanwhile. The new tip is in REPLAY_TIP.
 # 1 = conflict, 2 = can't be done this way (git < 2.40, signing failed)
 replay_commits() {
   local tip="$1" commit tree rc name email date message
@@ -2737,15 +2758,18 @@ replay_commits() {
     tip="$(printf '%s\n' "${message}" \
       | GIT_AUTHOR_NAME="${name}" GIT_AUTHOR_EMAIL="${email}" GIT_AUTHOR_DATE="${date}" commit_tree "${tree}" -p "${tip}" -F - 2>/dev/null)"
     [[ -n "${tip}" ]] || return 2
-  done < <(git rev-list --reverse --topo-order HEAD "^$2" "^$1")
+  done < <(git rev-list --reverse --topo-order "$3" "^$2" "^$1")
   REPLAY_TIP="${tip}"
 }
 
-# move_branch_to <commit> <branch>: moves the branch, index and files to a commit that already contains our work. Files
-# edited since stop it. RUN_OUTPUT has git's message.
+# move_branch_to <commit> <branch> <head>: moves the branch, index and files to a commit that already contains everything
+# up to <head>. Files edited since, or a commit made since, stop it. RUN_OUTPUT has git's message.
 move_branch_to() {
-  local target="$1" branch="$2" before rc=0
-  before="$(git rev-parse HEAD)"
+  local target="$1" branch="$2" before="$3" rc=0
+  if [[ "$(git rev-parse HEAD)" != "${before}" ]]; then
+    RUN_OUTPUT="error: a new commit appeared meanwhile"
+    return 1
+  fi
   begin_history_change merge "${branch}"
   if git merge-base --is-ancestor HEAD "${target}"; then
     RUN_OUTPUT="$(LANGUAGE=en git merge --ff-only --no-overwrite-ignore "${target}" 2>&1)" || rc=1
@@ -2827,11 +2851,12 @@ git_is_running_here() {
 # A daemon killed in the middle of its own merge or rebase leaves the repository on a detached HEAD. Undo exactly that
 # operation (which also brings back a rebase's autostash). 1 = it is still running, or can't be undone.
 recover_interrupted_sync() {
-  local kind epoch head branch pid in_progress="" rescued lock out dir
+  local kind epoch head branch pid start in_progress="" rescued lock out dir
   [[ -f "${MERGE_MARKER_FILE}" ]] || return 0
-  IFS='|' read -r kind epoch head branch pid < "${MERGE_MARKER_FILE}"
+  IFS='|' read -r kind epoch head branch pid start < "${MERGE_MARKER_FILE}"
   [[ "${epoch}" =~ ^[0-9]+$ ]] || epoch=0
-  if [[ -n "${pid}" && "${pid}" != "$$" ]] && kill -0 "${pid}" 2>/dev/null && (( $(date +%s) - epoch < 3600 )); then
+  if [[ -n "${pid}" && "${pid}" != "$$" ]] && kill -0 "${pid}" 2>/dev/null && (( $(date +%s) - epoch < 3600 )) \
+    && [[ -z "${start}" || "$(process_start_id "${pid}")" == "${start}" ]]; then
     return 1
   fi
   git_is_running_here && return 1
@@ -2971,10 +2996,19 @@ safe_bidirectional_sync() {
   return 0
 }
 
+# Usually the file was saved a moment ago and the next round commits it: the daemon asks for a person only when the same
+# files are in the way twice. Returns what the pull returns.
 block_paths_in_the_way() {
+  if [[ -n "${DAEMON_RUNNING:-}" && "${LAST_BLOCKED}" != "Pull from '$1' would overwrite local file(s): ${PATHS_IN_THE_WAY}" \
+    && "${PATHS_SEEN_IN_THE_WAY}" != "${PATHS_IN_THE_WAY}" ]]; then
+    PATHS_SEEN_IN_THE_WAY="${PATHS_IN_THE_WAY}"
+    LAST_BI_SYNC_TS=0
+    return 3
+  fi
   block_pull "BLOCKED_CONFLICT" "BIDIRECTIONAL SYNC (LOCAL FILE)" \
     "Pull from '$1' would overwrite local file(s): ${PATHS_IN_THE_WAY}" \
     "These files are edited but not committed, or not tracked by git, and '$1' has its own version. Commit, move or rename them; the next sync then continues." "$2" "$3"
+  return 1
 }
 
 block_conflict() {
@@ -2984,26 +3018,29 @@ block_conflict() {
 
 # take_upstream <commit> <name> <remote> <branch>
 take_upstream() {
-  local upstream="$1" name="$2" remote="$3" branch="$4" ahead behind rc=0 merged="" details="" target="" how="" keep_ids=0
-  behind="$(git rev-list --count "HEAD..${upstream}")"
-  ahead="$(git rev-list --count "${upstream}..HEAD")"
+  local upstream="$1" name="$2" remote="$3" branch="$4" ahead behind rc=0 merged="" details="" target="" how="" keep_ids=0 head
+  # Working all this out takes a while; everything below is about this commit, whatever somebody commits meanwhile
+  head="$(git rev-parse HEAD)"
+  behind="$(git rev-list --count "${head}..${upstream}")"
+  ahead="$(git rev-list --count "${upstream}..${head}")"
 
   if (( ahead == 0 )); then
     if paths_in_the_way "${upstream}"; then
       block_paths_in_the_way "${name}" "${remote}" "${branch}"
-      return 1
+      return $?
     fi
     log "↙ Bidirectional Sync: Remote '${name}' has ${behind} new commit(s). Fast-forwarding..."
-    if move_branch_to "${upstream}" "${branch}"; then
+    if move_branch_to "${upstream}" "${branch}" "${head}"; then
       log "✓ Fast-forward pull succeeded (HEAD @ $(git rev-parse --short HEAD))."
       return 0
     fi
+    [[ "$(git rev-parse HEAD)" == "${head}" ]] || return 3
     block_pull "FAILED" "GIT PULL (${name})" "Cannot pull '${name}': $(push_error_summary "${RUN_OUTPUT}")" "${RUN_OUTPUT}" "${remote}" "${branch}"
     return 1
   fi
 
   # Do the end results merge? Computed without touching a file. Only 1 means conflict; git before 2.38 can't do this.
-  merged="$(git -c core.quotePath=false merge-tree --write-tree --name-only HEAD "${upstream}" 2>&1)" || rc=$?
+  merged="$(git -c core.quotePath=false merge-tree --write-tree --name-only "${head}" "${upstream}" 2>&1)" || rc=$?
   if (( rc == 1 )); then
     block_conflict "$(sed -n '2,/^$/p' <<< "${merged}" | sed '/^$/d' | tr '\n' ' ')" "${name}" "${remote}" "${branch}" "${merged#*$'\n'}"
     return 1
@@ -3013,7 +3050,7 @@ take_upstream() {
     merged="${merged%%$'\n'*}"
     if paths_in_the_way "${merged}"; then
       block_paths_in_the_way "${name}" "${remote}" "${branch}"
-      return 1
+      return $?
     fi
   fi
 
@@ -3022,7 +3059,7 @@ take_upstream() {
   if has_merges "^${upstream}" || range_is_published "${upstream}"; then keep_ids=1; fi
   if (( ! keep_ids )); then
     rc=0
-    replay_commits "${upstream}" "${upstream}" || rc=$?
+    replay_commits "${upstream}" "${upstream}" "${head}" || rc=$?
     if (( rc == 0 )); then
       target="${REPLAY_TIP}"
       how="✓ Rebase succeeded! Replayed ${ahead} local commit(s) onto '${name}'."
@@ -3036,7 +3073,7 @@ take_upstream() {
   fi
 
   if [[ -z "${target}" && -n "${merged}" ]]; then
-    details="$(commit_tree "${merged}" -p HEAD -p "${upstream}" -m "Merge remote-tracking branch '${name}'" 2>&1)"
+    details="$(commit_tree "${merged}" -p "${head}" -p "${upstream}" -m "Merge remote-tracking branch '${name}'" 2>&1)"
     target="${details##*$'\n'}"
     if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
       block_pull "FAILED" "GIT PULL (${name})" "Cannot merge '${name}': $(push_error_summary "${details}")" "${details}" "${remote}" "${branch}"
@@ -3048,9 +3085,9 @@ take_upstream() {
     on_branch "${branch}" || return 3
     if paths_in_the_way "${target}"; then
       block_paths_in_the_way "${name}" "${remote}" "${branch}"
-      return 1
+      return $?
     fi
-    if move_branch_to "${target}" "${branch}"; then
+    if move_branch_to "${target}" "${branch}" "${head}"; then
       log "${how}"
       return 0
     fi
@@ -3062,7 +3099,7 @@ take_upstream() {
   # Old git
   if paths_in_the_way "${upstream}"; then
     block_paths_in_the_way "${name}" "${remote}" "${branch}"
-    return 1
+    return $?
   fi
   if git_operation merge "${branch}" merge --no-edit --no-ff "${upstream}"; then
     log "✓ Merged '${name}' (${ahead} local, ${behind} remote commit(s))."
@@ -3080,12 +3117,13 @@ take_upstream() {
 # Commits were removed or replaced on the remote (force-push). Follow it: pushing the old ones back would undo what may
 # be the removal of a leaked secret.
 take_rewritten_upstream() {
-  local old="$1" new="$2" name="$3" remote="$4" branch="$5" own target rc=0 backup
-  own="$(git rev-list --count HEAD "^${old}" "^${new}")"
+  local old="$1" new="$2" name="$3" remote="$4" branch="$5" own target rc=0 backup head
+  head="$(git rev-parse HEAD)"
+  own="$(git rev-list --count "${head}" "^${old}" "^${new}")"
   target="${new}"
   backup="refs/syncalibur/before-rewrite/$(date +%s)"
   if (( own > 0 )); then
-    if has_merges "^${old}" "^${new}"; then rc=1; else replay_commits "${new}" "${old}" || rc=$?; fi
+    if has_merges "^${old}" "^${new}"; then rc=1; else replay_commits "${new}" "${old}" "${head}" || rc=$?; fi
     target="${REPLAY_TIP:-}"
     if (( rc == 2 )) && tracked_files_clean && ! paths_in_the_way "${new}" "${old}..HEAD"; then
       git update-ref "${backup}" HEAD
@@ -3102,11 +3140,11 @@ take_rewritten_upstream() {
   if [[ -n "${target}" ]]; then
     if paths_in_the_way "${target}"; then
       block_paths_in_the_way "${name}" "${remote}" "${branch}"
-      return 1
+      return $?
     fi
     on_branch "${branch}" || return 3
     git update-ref "${backup}" HEAD
-    if ! move_branch_to "${target}" "${branch}"; then
+    if ! move_branch_to "${target}" "${branch}" "${head}"; then
       log "▲ Could not follow the rewritten '${name}' this time: $(push_error_summary "${RUN_OUTPUT}")"
       return 3
     fi
@@ -3990,8 +4028,31 @@ changed_paths() {
   done < <(git --literal-pathspecs status --porcelain -z -uall -- "${SCOPE}" 2>/dev/null)
 }
 
-# blocked_by_name <path>: sets BLOCK_REASON if the name alone keeps a file out of git. A pattern means a whole name: the
-# file's own or, for sensitive ones, also that of a folder above it. With a slash it means a path. Never part of a name.
+# looks_sensitive <name> <pattern>, for one name in a path. A pattern without wildcards also counts as part of a name:
+# '.env' means prod.env too, and 'credentials.json' gcp-credentials.json, but not a document about it.
+looks_sensitive() {
+  # shellcheck disable=SC2053
+  [[ "$1" == $2 ]] && return 0
+  [[ "$2" == *[*?[/]* || "$1" != *"$2"* ]] && return 1
+  case "$1" in *.md | *.markdown | *.rst) return 1 ;; esac
+  # Angular's app.environment.ts
+  [[ "$2" != ".env" || "${1//.environment/}" == *.env* ]]
+}
+
+# matches_sensitive <path> <pattern>: the same for a path. A plain word that somebody added to SENSITIVE_PATTERNS, like
+# 'private', counts anywhere in it.
+matches_sensitive() {
+  # shellcheck disable=SC2053
+  looks_sensitive "${1##*/}" "$2" || [[ "$1" == $2 ]] && return 0
+  case "$2" in
+    */*) [[ "$1" == ${2%/}/* ]] ;;
+    *[*?[]*) return 1 ;;
+    *) [[ " ${DEFAULT_SENSITIVE_PATTERNS} " != *" $2 "* && "$1" == *"$2"* ]] ;;
+  esac
+}
+
+# blocked_by_name <path>: sets BLOCK_REASON if the name alone keeps a file out of git: its own, or that of a folder
+# above it for sensitive ones.
 BLOCK_REASON=""
 blocked_by_name() {
   local path="$1" name="${1##*/}" pattern
@@ -4005,10 +4066,9 @@ blocked_by_name() {
       *.example | *.sample | *.template | *.dist | *.default | *.skel) ;;
       *)
         for pattern in "${SENSITIVE_PATTERNS[@]}"; do
-          # shellcheck disable=SC2053
-          [[ "${name}" == ${pattern} ]] || { [[ "${pattern}" == */* ]] && [[ "${path}" == ${pattern} || "${path}" == ${pattern%/}/* ]]; } || continue
+          matches_sensitive "${path}" "${pattern}" || continue
           # The texts of a login page, not Composer's or a CLI's saved login
-          [[ "${name}" == "auth.json" && "/${path}" =~ /(locales?|i18n|langs?|languages|translations|messages)/ ]] && continue
+          [[ "${name}" == *auth.json && "/${path}" =~ /(locales?|i18n|langs?|languages|translations|messages)/ ]] && continue
           BLOCK_REASON="looks sensitive (matches '${pattern}')"
           return 0
         done
@@ -4041,8 +4101,7 @@ in_sensitive_folder() {
       segment="${rest%%/*}"
       rest="${rest#*/}"
       for pattern in "${SENSITIVE_PATTERNS[@]}"; do
-        # shellcheck disable=SC2053
-        [[ "${segment}" == ${pattern} ]] && { SENSITIVE_FOLDER_PATTERN="${pattern}"; break; }
+        looks_sensitive "${segment}" "${pattern}" && { SENSITIVE_FOLDER_PATTERN="${pattern}"; break; }
       done
     done
   fi
@@ -4269,31 +4328,41 @@ in_list() {
 }
 
 # Only one commit_changes at a time per repository ('save' in a terminal next to the daemon). The directory is both the
-# lock and the place for its scratch files.
+# lock and the place for its scratch files. 1 = somebody else keeps it, 2 = it can't be written.
 lock_commits() {
-  local dir="$1" waited=0 owner mtime age
+  local dir="$1" waited=0 owner start age stale
   until mkdir "${dir}" 2>/dev/null; do
-    owner=""
-    [[ -f "${dir}/pid" ]] && IFS= read -r owner < "${dir}/pid"
-    mtime="$(file_mtime_epoch "${dir}")"
-    if (( mtime == 0 )); then
-      continue
-    fi
-    age=$(( $(date +%s) - mtime ))
-    # No pid: its owner is just starting, or was killed right there
-    if { [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2>/dev/null && ! ps -p "${owner}" >/dev/null 2>&1; } || { [[ -z "${owner}" ]] && (( age > 60 )); } ||
-      (( age > COMMIT_TIMEOUT + 3600 )); then
-      if mv "${dir}" "${dir}.stale.$$" 2>/dev/null; then
-        rm -rf "${dir:?}.stale.$$"
+    if [[ -d "${dir}" ]]; then
+      owner="" start="" stale=0
+      [[ -f "${dir}/pid" ]] && IFS='|' read -r owner start < "${dir}/pid"
+      age=$(( $(date +%s) - $(file_mtime_epoch "${dir}") ))
+      if [[ -z "${owner}" ]]; then
+        # Its owner is just starting, or was killed right there
+        (( age > 60 )) && stale=1
+      elif [[ "${owner}" == "$$" ]] || (( age > COMMIT_TIMEOUT + 3600 )); then
+        # Our own number: left by an earlier process, which is common in containers
+        stale=1
+      elif ! kill -0 "${owner}" 2>/dev/null && ! ps -p "${owner}" >/dev/null 2>&1; then
+        stale=1
+      elif [[ -n "${start}" && "$(process_start_id "${owner}")" != "${start}" ]]; then
+        stale=1
       fi
-      continue
+      if (( stale )) && mv "${dir}" "${dir}.stale.$$" 2>/dev/null; then
+        rm -rf "${dir:?}.stale.$$"
+        continue
+      fi
+      (( waited >= 300 )) && return 1
+    else
+      # Not there and still impossible to make. Not at once: its owner may have removed it this very moment
+      (( waited >= 5 )) && return 2
     fi
-    (( waited >= 300 )) && return 1
-    [[ -d "${GIT_DIR}" && -w "${GIT_DIR}" ]] || return 1
-    sleep 0.2
     waited=$(( waited + 1 ))
+    sleep 0.2
   done
-  echo "$$" > "${dir}/pid"
+  if ! printf '%s|%s\n' "$$" "$(process_start_id "$$")" 2>/dev/null > "${dir}/pid"; then
+    rm -rf "${dir:?}"
+    return 2
+  fi
 }
 
 # git_commit <index file> <message> <output file>: 'git commit' of exactly that index. A hook or signing prompt that waits
@@ -4381,7 +4450,12 @@ unpushable_submodule_commit() {
 commit_changes() {
   local rc=0 work="${GIT_DIR}/syncalibur.commit"
   cd "${REPO_ROOT}" || return 1
-  if ! lock_commits "${work}"; then
+  lock_commits "${work}" || rc=$?
+  if (( rc == 2 )); then
+    commit_problem "GIT STAGE" "Nothing can be committed: '${GIT_DIR}' can't be written (disk full, read-only, or another owner)" \
+      "$(df -h "${GIT_DIR}" 2>/dev/null; ls -ld "${GIT_DIR}" 2>/dev/null)"
+    return 1
+  elif (( rc )); then
     log "▲ Another Syncalibur command is still committing in this repository; try again in a moment."
     return 1
   fi
@@ -4392,7 +4466,7 @@ commit_changes() {
 
 commit_changes_locked() {
   local work="$1" message="$2"
-  local path reason meta mode sha size err rc i n base_i base head engine=0 shield=1 add_failed=0
+  local path reason meta mode sha size err rc i n base_i base head head_ref engine=0 shield=1 add_failed=0
   local -a flags=() fields=() outs=() paths=() news=() olds=()
   QUARANTINED=()
   HELD=()
@@ -4403,7 +4477,11 @@ commit_changes_locked() {
   ensure_go_engine && engine=1
   are_shields_disabled && shield=0
   if (( shield && ! engine )); then
-    hold_everything "the file scan needs the Go engine, which is missing. Install Go (https://go.dev/dl), or sync without the scan: 'syncalibur shield off'"
+    if command -v go >/dev/null 2>&1; then
+      hold_everything "the Go engine, which scans the files, could not be built; it is tried again every 10 minutes" "$(head -n 20 "${GO_ENGINE_BIN%/*}/.build-failed" 2>/dev/null)"
+    else
+      hold_everything "the file scan needs the Go engine, which is missing. Install Go (https://go.dev/dl), or sync without the scan: 'syncalibur shield off'"
+    fi
     return 1
   fi
   : > "${work}/scan.out"
@@ -4448,6 +4526,7 @@ commit_changes_locked() {
   # stages meanwhile can't slip in unscanned.
   [[ -f "${GIT_DIR}/index" ]] || { announce_holds "${work}/scan.out"; return $(( add_failed ? 1 : 2 )); }
   cp "${GIT_DIR}/index" "${work}/full" || return 1
+  head_ref="$(git symbolic-ref -q HEAD || true)"
   if head="$(git rev-parse -q --verify HEAD 2>/dev/null)"; then base="${head}"; else base="$(git hash-object -t tree /dev/null)"; fi
   if ! GIT_INDEX_FILE="${work}/full" git diff-index --cached --raw -z --no-renames --no-abbrev --ignore-submodules=none "${base}" -- > "${work}/raw" 2> "${work}/err"; then
     commit_problem "GIT STAGE" "Could not read what is staged" "$(cat "${work}/err")"
@@ -4676,22 +4755,25 @@ drop_outs() {
 
 # commit_index <index file> <message or ""> <log label>: one commit, made on top of the last one.
 # 0 = done, 2 = nothing in it, 1 = failed, 3 = failed and so would the next one. Uses the variables of commit_changes_locked.
+# The copy was made for "head": once somebody else has committed or switched branches, committing it would take that back
+head_moved() {
+  [[ "$(git rev-parse -q --verify HEAD 2>/dev/null)" != "${head}" || "$(git symbolic-ref -q HEAD || true)" != "${head_ref}" ]]
+}
+
 commit_index() {
-  local index="$1" msg="$2" label="$3" now count first="" second="" rc=0 attempt out="${work}/commit.out" busy="" why
+  local index="$1" msg="$2" label="$3" count first="" second="" rc=0 attempt out="${work}/commit.out" busy="" why
   # A lock is usually gone in a moment ('git status' takes one too)
   for attempt in 1 2 3 4 5 6 7 8 9 10; do
     busy="$(repo_busy)" || busy=""
     [[ "${busy}" == *.lock ]] || break
     sleep 0.5
   done
-  now="$(git rev-parse -q --verify HEAD 2>/dev/null)"
-  if [[ -n "${busy}" || "${now}" != "${head}" ]]; then
-    # The copy was made for the old HEAD: committing it now would take back what somebody else just did
+  if [[ -n "${busy}" ]] || head_moved; then
     log "▲ Someone else is using git here (${busy:-new commit}); committing the rest in the next round."
     return 3
   fi
   touch "${work}"
-  GIT_INDEX_FILE="${index}" git diff-index --cached --name-only -z --no-renames "${now:-${base}}" -- > "${work}/files" 2>/dev/null
+  GIT_INDEX_FILE="${index}" git diff-index --cached --name-only -z --no-renames "${head:-${base}}" -- > "${work}/files" 2>/dev/null
   [[ -s "${work}/files" ]] || return 2
   count="$(tr -dc '\0' < "${work}/files" | wc -c)"
   count=$(( count ))
@@ -4708,6 +4790,11 @@ commit_index() {
   fi
 
   for attempt in 1 2 3; do
+    # Again: writing the message (with AI) and waiting for a lock take seconds
+    if head_moved; then
+      log "▲ Someone else is using git here (new commit); committing the rest in the next round."
+      return 3
+    fi
     rc=0
     git_commit "${index}" "${msg}" "${out}" || rc=$?
     (( rc == 0 || rc == 124 )) && break
@@ -5333,13 +5420,12 @@ check_staged() {
     printf '%s\n' "${out}"
   fi
   # The engine does not know the user's own SYNCALIBUR_SENSITIVE_PATTERNS
-  if (( rc == 0 || rc == 2 || rc == 4 )) && ! are_shields_disabled && [[ "${EFFECTIVE_SENSITIVE}" != "${DEFAULT_SENSITIVE_PATTERNS}" ]]; then
+  if (( rc == 0 || rc == 2 || rc == 4 )) && ! are_shields_disabled && [[ "${EFFECTIVE_SENSITIVE}${REPO_SENSITIVE_PATTERNS}" != "${DEFAULT_SENSITIVE_PATTERNS}" ]]; then
     while IFS= read -r -d '' path; do
       name="${path##*/}"
       case "${name}" in *.example | *.sample | *.template | *.dist | *.default | *.skel) continue ;; esac
       for pattern in ${SENSITIVE_PATTERNS[@]+"${SENSITIVE_PATTERNS[@]}"}; do
-        # shellcheck disable=SC2053 # these are globs
-        if [[ "${name}" == ${pattern} || "${path}" == ${pattern} ]]; then
+        if matches_sensitive "${path}" "${pattern}"; then
           printf '⛨ %s: looks sensitive (matches %s)\n' "${path}" "${pattern}"
           found=1
           break
@@ -7472,6 +7558,10 @@ run_daemon() {
   log "◆ Identity: ${git_user} <${git_email}> (GitHub: ${gh_user:-n/a}, GitLab: ${gl_user:-n/a}, Key: ${ssh_cred})"
   if [[ "${SELF_AUTO_UPDATE}" == "true" && -n "${SELF_REPO_ROOT}" ]]; then
     log "⇄ Self-Update: Watching Syncalibur repo (${SELF_REPO_ROOT}) for local & upstream updates every ${SELF_CHECK_INTERVAL}s."
+  fi
+  if [[ -n "${CONFIG_WARNED}" ]]; then
+    local config_problem
+    while IFS= read -r config_problem; do [[ -z "${config_problem}" ]] || log "▲ ${config_problem}"; done <<< "${CONFIG_WARNED}"
   fi
   log "◆  Poll: ${POLL_INTERVAL}s | Debounce: ${DEBOUNCE_WAIT}s | Burst Cooldown: ${BURST_COOLDOWN}s (auto-tidy: ${AUTO_TIDY}, auto-pr: ${AUTO_PR})"
 

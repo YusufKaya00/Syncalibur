@@ -45,23 +45,37 @@ test_config_values() {
   app; repo "${S}/r"; config "${S}/r"
   printf '%s\r\n' 'SYNCALIBUR_REMOTE=   # leave empty' 'SYNCALIBUR_OLLAMA_MODEL="a:b" # was "c"' \
     "export SYNCALIBUR_SERVICE_NAME='x y#z'   # note" 'SYNCALIBUR_WEBHOOK_URL=http://h/p?a=b#frag # note' \
-    'SYNCALIBUR_MODE=autopilot' 'SYNCALIBUR_MODE=manual' >> "${SYNCALIBUR_CONFIG}"
+    'SYNCALIBUR_MODE=manual' 'SYNCALIBUR_MODE=autopilot' >> "${SYNCALIBUR_CONFIG}"
   cd "${S}/r" || die cd
   local out
   out="$(in_script 'echo "[${REMOTE_OVERRIDE}|${OLLAMA_MODEL}|${SERVICE_NAME}|${WEBHOOK_URL}|${MODE}]"' 2>&1)"
   expect "values" has "${out}" "[|a:b|x y#z|http://h/p?a=b#frag|manual]"
+  expect "no word about the second MODE" has "${out}" "'SYNCALIBUR_MODE' is already set further up"
 }
 
 test_config_bad_numbers() {
-  app; repo "${S}/r"; config "${S}/r" SYNCALIBUR_PUSH_TIMEOUT=0
+  app; repo "${S}/r"; config "${S}/r" SYNCALIBUR_PUSH_TIMEOUT=0 SYNCALIBUR_MAX_FILE_SIZE_MB=0
   printf 'POLL_INTERVAL=fast\nDEBOUNCE_WAIT=08\n' > "${S}/r/.syncalibur"
   cd "${S}/r" || die cd
   local out
-  out="$(in_script 'echo "[${POLL_INTERVAL} ${DEBOUNCE_WAIT} ${PUSH_TIMEOUT}]"' 2>&1)"
-  expect "values" has "${out}" "[3 8 1]"
+  out="$(in_script 'echo "[${POLL_INTERVAL} ${DEBOUNCE_WAIT} ${PUSH_TIMEOUT} ${MAX_FILE_SIZE_MB}]"' 2>&1)"
+  expect "values" has "${out}" "[3 8 0 0]"
   expect "one warning" test "$(grep -c "POLL_INTERVAL='fast'" <<< "${out}")" -eq 1
   sc start || die "the daemon did not start"
   expect "not running" running "${S}/r"
+  expect "the daemon's log does not say it" grep -qF "POLL_INTERVAL='fast'" "${S}/r/.git/syncalibur.log"
+}
+
+test_config_repo_may_be_stricter() {
+  app; repo "${S}/r"; config "${S}/r" SYNCALIBUR_MAX_FILE_SIZE_MB=5; cd "${S}/r" || die cd
+  local out show='echo "[${MAX_FILE_SIZE_MB}]"; for f in x.private notes/diary/a.md .env ok.md; do block_reason "$f" > /dev/null && echo "held $f"; done'
+  printf 'SYNCALIBUR_MAX_FILE_SIZE_MB=1\nSYNCALIBUR_SENSITIVE_PATTERNS="*.private diary"\n' > .syncalibur
+  out="$(in_script "${show}" 2>&1)"
+  expect "smaller: ${out}" test "${out}" = $'[1]\nheld x.private\nheld notes/diary/a.md\nheld .env'
+  printf 'SYNCALIBUR_MAX_FILE_SIZE_MB=99\n' > .syncalibur
+  expect "larger" has "$(in_script "${show}" 2>&1)" "[5]"
+  printf 'SYNCALIBUR_MAX_FILE_SIZE_MB=0\n' > .syncalibur
+  expect "no limit" has "$(in_script "${show}" 2>&1)" "[5]"
 }
 
 test_config_example_is_quiet() {

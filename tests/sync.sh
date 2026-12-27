@@ -273,6 +273,73 @@ test_branch_switch_during_pull() {
   expect "'pull' says main is up to date" not grep -q "✓" "${S}/pull.out"
 }
 
+# commit_during_pull <what git is doing>: commits agent.md in a's repository at that moment
+commit_during_pull() {
+  local real
+  real="$(command -v git)"
+  wrap_git 'case " $* " in *" '"$1"' "*)
+    if [ ! -e "'"${S}"'/once" ]; then
+      : > "'"${S}"'/once"
+      cd "'"${DIR[a]}"'" || exit 1
+      ( unset GIT_INDEX_FILE GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE
+        echo mine > agent.md; echo edited >> README.md
+        "'"${real}"'" add agent.md README.md; "'"${real}"'" commit -qm "made during the pull" )
+    fi ;;
+  esac'
+  sync a pull > "${S}/pull.out" 2>&1
+  expect "test setup: nothing was committed during the pull" test -e "${S}/once"
+  expect "the commit made during the pull is gone" grep -qF "made during the pull" <<< "$(G a log --format=%s)"
+  expect "agent.md is gone" test -s "${DIR[a]}/agent.md"
+  save a
+  expect "a could not finish" synced_with a
+  expect "the commit is not on the remote" grep -qF "made during the pull" <<< "$(git -C "${R}" log --format=%s main)"
+  expect "README.md lost the edit" grep -qx edited <<< "$(git -C "${R}" show main:README.md)"
+  expect "b's file is missing" grep -qx b.md <<< "$(git -C "${R}" ls-tree -r --name-only main)"
+}
+
+test_commit_during_replay() {
+  commit b b.md b
+  push b
+  commit a a1.md 1
+  commit a a2.md 2
+  commit_during_pull commit-tree
+}
+
+test_commit_during_merge() {
+  commit b b.md b
+  push b
+  G a checkout -qb side
+  commit a side.md 1
+  G a checkout -q main
+  commit a a1.md 1
+  G a merge -q --no-ff -m "merge side" side
+  commit_during_pull merge-tree
+}
+
+test_commit_during_fast_forward() {
+  commit b b.md b
+  push b
+  commit_during_pull "merge --ff-only"
+}
+
+test_commit_during_reset() {
+  commit b b.md b
+  push b
+  commit a a1.md 1
+  commit_during_pull "reset -q --keep"
+}
+
+test_commit_during_rewritten_history() {
+  commit a a0.md 0
+  push a
+  G b pull -q origin main
+  G b reset -q --hard HEAD~1
+  commit b b.md b
+  G b push -qf origin main 2> /dev/null || die "test setup: push failed"
+  commit a a1.md 1
+  commit_during_pull commit-tree
+}
+
 test_pull_tag_named_like_branch() {
   G a tag main
   commit b b.md b
