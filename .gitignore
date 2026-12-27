@@ -3,6 +3,9 @@ syncalibur.env
 repos.list
 .env
 .env.*
+# Half-written copies of them, left behind by a crash
+syncalibur.env.*
+repos.list.*
 !syncalibur.env.example
 !repos.list.example
 !.env.example
@@ -11,6 +14,7 @@ repos.list
 bin/
 /syncalibur-engine
 /syncalibur-engine.exe
+/dist/
 
 # Syncalibur runtime state files
 *.pid
