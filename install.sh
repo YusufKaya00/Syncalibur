@@ -78,7 +78,10 @@ build_engine() {
     printf '%s\n' "${out:-the new engine did not start}" | head -n 15 | sed 's/^/    /' >&2
     return 1
   fi
-  mv -f "${new}" "${dir}/bin/syncalibur${ext}" || { rm -f "${new}"; return 1; }
+  if ! mv -f "${new}" "${dir}/bin/syncalibur${ext}" 2>/dev/null; then
+    mv -f "${dir}/bin/syncalibur${ext}" "${dir}/bin/syncalibur.old${ext}" 2>/dev/null || true
+    mv -f "${new}" "${dir}/bin/syncalibur${ext}" || { rm -f "${new}"; return 1; }
+  fi
   ln -sf "syncalibur${ext}" "${dir}/bin/syncalibur-engine${ext}" 2>/dev/null || true
   printf '  %s✓ Built the engine%s\n' "${C_GREEN}" "${C_RESET}"
 }
@@ -96,7 +99,7 @@ fresh_install() {
   parent="$(dirname "${INSTALL_DIR}")"
   mkdir -p "${parent}"
   NEW_DIR="$(mktemp -d "${parent}/.syncalibur-install.XXXXXX")"
-  git clone --quiet --depth 1 "${REPO_URL}" "${NEW_DIR}/clone" || fail "Could not download Syncalibur (git's message is above). Nothing was installed."
+  git clone --quiet --depth 1 -- "${REPO_URL}" "${NEW_DIR}/clone" || fail "Could not download Syncalibur (git's message is above). Nothing was installed."
   if (( HAVE_GO )); then build_engine "${NEW_DIR}/clone" || BUILD_FAILED=1; fi
   # Only works when it is empty
   if [[ -d "${INSTALL_DIR}" ]]; then rmdir "${INSTALL_DIR}"; fi
@@ -104,7 +107,8 @@ fresh_install() {
 }
 
 update_install() {
-  local old new
+  local old new ext=""
+  case "$(uname -s 2>/dev/null)" in MINGW* | MSYS* | CYGWIN*) ext=".exe" ;; esac
   if [[ ! -f "${INSTALL_DIR}/syncalibur.sh" || ! -d "${INSTALL_DIR}/cmd/syncalibur-engine" ]]; then
     fail "'${INSTALL_DIR}' is a different git repository, so nothing was touched." \
       "Install somewhere else: SYNCALIBUR_HOME=/other/folder"
@@ -116,7 +120,7 @@ update_install() {
     printf '▲ Could not update (git'\''s message is above). Kept the current version %s.\n' "${old:0:7}" >&2
     UPDATE_FAILED=1
     # The version that is there still needs an engine
-    if (( HAVE_GO )) && [[ ! -x "${INSTALL_DIR}/bin/syncalibur" && ! -x "${INSTALL_DIR}/bin/syncalibur.exe" ]]; then
+    if (( HAVE_GO )) && [[ ! -x "${INSTALL_DIR}/bin/syncalibur${ext}" ]]; then
       build_engine "${INSTALL_DIR}" || BUILD_FAILED=1
     fi
     return 0
@@ -124,7 +128,7 @@ update_install() {
   new="$(git -C "${INSTALL_DIR}" rev-parse HEAD)"
   if (( HAVE_GO )); then
     build_engine "${INSTALL_DIR}" && { printf '  %s✓ Now at %s%s\n' "${C_GREEN}" "${new:0:7}" "${C_RESET}"; return 0; }
-  elif [[ ! -x "${INSTALL_DIR}/bin/syncalibur" ]] || git -C "${INSTALL_DIR}" diff --quiet "${old}" "${new}" -- cmd go.mod; then
+  elif [[ ! -x "${INSTALL_DIR}/bin/syncalibur${ext}" ]] || git -C "${INSTALL_DIR}" diff --quiet "${old}" "${new}" -- cmd go.mod; then
     return 0
   else
     printf '▲ The new version needs its engine rebuilt, and Go is not installed: %s\n' "$(go_hint)" >&2
@@ -135,7 +139,7 @@ update_install() {
     BUILD_FAILED=1
   elif git -C "${INSTALL_DIR}" reset --quiet --keep "${old}"; then
     # The old sources were just written again, which would make the old engine look outdated
-    if [[ -x "${INSTALL_DIR}/bin/syncalibur" ]]; then touch "${INSTALL_DIR}/bin/syncalibur"; else BUILD_FAILED=1; fi
+    if [[ -x "${INSTALL_DIR}/bin/syncalibur${ext}" ]]; then touch "${INSTALL_DIR}/bin/syncalibur${ext}"; else BUILD_FAILED=1; fi
     printf '▲ Went back to the version that worked (%s).\n' "${old:0:7}" >&2
   fi
 }
@@ -189,6 +193,7 @@ main() {
 
   # Asked while the current folder is still the user's
   current="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 
   if [[ -d "${INSTALL_DIR}/.git" ]]; then update_install; else fresh_install; fi
 

@@ -1088,10 +1088,13 @@ test_pr() {
   stub_gh 'echo https://example.invalid/pr/1'
   fails 1 "${A}" pr
   says "nothing to propose"
+  commit "${A}" base.txt b "chore: base-only-commit"
+  push "${A}"
   commit "${A}" 1.txt 1 "feat: one"
   echo x > "${A}/dirty.txt"
   ok "${A}" pr --preview
   says "feat: one"
+  silent_on "chore: base-only-commit"
   silent_on "[x]"
   ok "${A}" pr
   says "uncommitted changes"

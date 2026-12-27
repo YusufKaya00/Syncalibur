@@ -144,7 +144,7 @@ stop_running_child() {
 # The command runs in the background: bash only runs traps between commands or during `wait`, so a daemon that
 # waits for a foreground push cannot be stopped.
 run_with_timeout() {
-  local secs="$1" rc=0 watchdog_pid="" own_int_trap=0
+  local secs="$1" rc=0 watchdog_pid="" timed_out_file="" own_int_trap=0
   shift
   if [[ -z "${TIMEOUT_CMD+x}" ]]; then
     TIMEOUT_CMD=""
@@ -157,7 +157,7 @@ run_with_timeout() {
   # Background jobs ignore Ctrl+C, so pass it on
   if [[ -z "${DAEMON_RUNNING:-}" && -z "$(trap -p INT)" ]]; then
     own_int_trap=1
-    trap 'stop_running_child; trap - INT; kill -INT "$$"' INT
+    trap 'stop_running_child; [[ -z "${watchdog_pid:-}" ]] || kill -TERM "${watchdog_pid}" 2>/dev/null; [[ -z "${timed_out_file:-}" ]] || rm -f "${timed_out_file}" 2>/dev/null; trap - INT; kill -INT "$$"' INT
   fi
 
   # shellcheck disable=SC2086
@@ -170,6 +170,8 @@ run_with_timeout() {
   local cmd_pid="${RUNNING_CHILD_PID}"
 
   if [[ -z "${TIMEOUT_CMD}" ]] && (( secs > 0 )); then
+    timed_out_file="${TMPDIR:-/tmp}/.syncalibur-to.$$.${cmd_pid}"
+    rm -f "${timed_out_file}" 2>/dev/null || true
     # Output to /dev/null: a sleep that outlives us must not keep the pipe of a $(...) open
     (
       sleeper=""
@@ -177,6 +179,7 @@ run_with_timeout() {
       sleep "${secs}" &
       sleeper=$!
       wait "${sleeper}"
+      : > "${timed_out_file}" 2>/dev/null || true
       kill_process_tree TERM "${cmd_pid}"
       sleep 5 &
       sleeper=$!
@@ -194,7 +197,13 @@ run_with_timeout() {
   fi
   (( own_int_trap )) && trap - INT
 
-  (( rc > 128 )) && [[ -z "${TIMEOUT_CMD}" ]] && return 124
+  if [[ -n "${timed_out_file}" ]]; then
+    if [[ -f "${timed_out_file}" ]]; then
+      rm -f "${timed_out_file}" 2>/dev/null || true
+      return 124
+    fi
+    return "${rc}"
+  fi
   (( rc == 137 )) && return 124
   return "${rc}"
 }
@@ -608,6 +617,7 @@ SYNCALIBUR_AUTO_CREATE_REMOTE="false"
 SYNCALIBUR_REPO_VISIBILITY="private"
 SYNCALIBUR_ALERT_TERMINAL="true"
 EOF
+    chmod 600 "${env_file}" 2>/dev/null || true
   fi
   CONFIG_FILE="$(resolve_path "${env_file}")"
   SYNCALIBUR_REPO_PATH="${target_path}"
@@ -742,6 +752,7 @@ if [[ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}" ]]; then
   env_git_dir="$(git rev-parse --absolute-git-dir 2>/dev/null || true)"
   unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_PREFIX
   SELF_REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
+  [[ -n "${SELF_REPO_ROOT}" && "${SELF_REPO_ROOT}" -ef "${SCRIPT_DIR}" ]] || SELF_REPO_ROOT=""
   if [[ "${env_git_dir}" != "$(git rev-parse --absolute-git-dir 2>/dev/null || true)" ]] && (( ! HELP_REQUESTED )); then
     echo "✕ GIT_DIR or GIT_WORK_TREE is set and points at another repository than the folder you are in. Unset it first." >&2
     exit 2
@@ -1269,8 +1280,12 @@ get_remote() {
     *$'\nall\n'*)    echo "all" ;;
     *$'\norigin\n'*) echo "origin" ;;
     *)
-      remotes="${remotes#$'\n'}"
-      echo "${remotes%%$'\n'*}"
+      local r
+      while IFS= read -r r; do
+        [[ -n "${r}" && "${r}" != -* ]] || continue
+        echo "${r}"
+        return 0
+      done <<< "${remotes}"
       ;;
   esac
 }
@@ -1483,19 +1498,22 @@ auto_create_or_bind_remote() {
   auth_line="$(probe_provider_auth)"
   IFS='|' read -r gh_user gh_via gl_user gl_via <<< "${auth_line}"
 
+  local slug_re='^[A-Za-z0-9._][A-Za-z0-9._-]*(/[A-Za-z0-9._][A-Za-z0-9._-]*)+$'
+
   if [[ "${target_provider}" == "GitHub" || ( -z "${target_provider}" && -n "${gh_user}" ) ]]; then
     local slug="${target_slug:-${gh_user}/${repo_name}}"
-    local name_only="${slug#*/}"
+    [[ "${slug}" =~ ${slug_re} ]] || return 1
+    local name_only="${slug##*/}"
     if command -v gh >/dev/null 2>&1 && [[ -n "${gh_user}" ]]; then
       local existing
-      existing="$(run_with_timeout 15 gh repo view "${slug}" --json isEmpty,isPrivate -q '"\(.isEmpty) \(.isPrivate)"' 2>/dev/null </dev/null || true)"
+      existing="$(run_with_timeout 15 gh repo view -- "${slug}" --json isEmpty,isPrivate -q '"\(.isEmpty) \(.isPrivate)"' 2>/dev/null </dev/null || true)"
       if [[ -n "${existing}" && "${existing}" != "true ${is_private}" ]]; then
         # Same folder name, different project: pushing there would mix or publish it
         notice "▲ GitHub repository '${slug}' already exists and is not an empty ${REPO_VISIBILITY} one, so nothing is pushed there. If it is the right one: git remote add origin git@github.com:${slug}.git"
         return 1
       fi
       [[ -n "${existing}" ]] || log "✦ Creating ${REPO_VISIBILITY} GitHub repository '${slug}' via GitHub CLI..."
-      if [[ -n "${existing}" ]] || run_with_timeout 30 gh repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1 </dev/null; then
+      if [[ -n "${existing}" ]] || run_with_timeout 30 gh repo create "--${REPO_VISIBILITY}" -- "${slug}" >/dev/null 2>&1 </dev/null; then
         if ! git -C "${REPO_ROOT}" remote get-url origin >/dev/null 2>&1; then
           git -C "${REPO_ROOT}" remote add origin "git@github.com:${slug}.git" 2>/dev/null || true
         fi
@@ -1507,7 +1525,7 @@ auto_create_or_bind_remote() {
       local _ght="${GH_TOKEN:-${GITHUB_TOKEN}}"
       if printf 'header = "Authorization: token %s"\nheader = "Accept: application/vnd.github+json"\n' "${_ght}" | \
         curl -fsSL -m 10 -X POST -K - https://api.github.com/user/repos \
-        -d "{\"name\":\"${name_only}\",\"private\":${is_private}}" >/dev/null 2>&1; then
+        -d "{\"name\":$(json_string "${name_only}"),\"private\":${is_private}}" >/dev/null 2>&1; then
         if ! git -C "${REPO_ROOT}" remote get-url origin >/dev/null 2>&1; then
           git -C "${REPO_ROOT}" remote add origin "git@github.com:${slug}.git" 2>/dev/null || true
         fi
@@ -1519,15 +1537,18 @@ auto_create_or_bind_remote() {
 
   if [[ "${target_provider}" == "GitLab" || ( -z "${target_provider}" && -n "${gl_user}" ) ]]; then
     local slug="${target_slug:-${gl_user}/${repo_name}}"
-    local name_only="${slug#*/}"
+    [[ "${slug}" =~ ${slug_re} ]] || return 1
+    local name_only="${slug##*/}"
     if command -v glab >/dev/null 2>&1 && [[ -n "${gl_user}" ]]; then
       log "✦ Creating ${REPO_VISIBILITY} GitLab project '${slug}' via GitLab CLI..."
-      run_with_timeout 30 glab repo create "${slug}" "--${REPO_VISIBILITY}" >/dev/null 2>&1 </dev/null || true
+      run_with_timeout 30 glab repo create "--${REPO_VISIBILITY}" -- "${slug}" >/dev/null 2>&1 </dev/null || true
     elif [[ -n "${GITLAB_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
       log "✦ Creating ${REPO_VISIBILITY} GitLab project '${slug}' via GitLab API..."
       printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" | \
         curl -fsSL -m 10 -X POST -K - \
-        "https://gitlab.com/api/v4/projects?name=${name_only}&visibility=${REPO_VISIBILITY}" >/dev/null 2>&1 || true
+        --data-urlencode "name=${name_only}" \
+        --data-urlencode "visibility=${REPO_VISIBILITY}" \
+        "https://gitlab.com/api/v4/projects" >/dev/null 2>&1 || true
     fi
     if [[ -n "${gl_user}" ]] && ! git -C "${REPO_ROOT}" remote get-url origin >/dev/null 2>&1; then
       git -C "${REPO_ROOT}" remote add origin "git@gitlab.com:${slug}.git" 2>/dev/null || true
@@ -3101,6 +3122,9 @@ render_auto_pr_body() {
   stat_summary="$(git -C "${repo_dir}" diff --shortstat "${diff_range}" 2>/dev/null || true)"
   stat_summary="${stat_summary#"${stat_summary%%[![:space:]]*}"}"
 
+  local -a log_range=(--max-count=1)
+  [[ -n "${base_ref}" ]] && log_range=("${base_ref}..HEAD")
+
   cat << EOT
 ## ◈ Summary
 
@@ -3114,7 +3138,7 @@ render_auto_pr_body() {
 
 ## ◆ Commits
 
-$(git -C "${repo_dir}" log --max-count=50 --pretty=format:'- %h %s' ${base_ref:+"${base_ref}..HEAD"} ${base_ref:---max-count=1} 2>/dev/null)
+$(git -C "${repo_dir}" log --max-count=50 --pretty=format:'- %h %s' "${log_range[@]}" 2>/dev/null)
 
 ## ◆ Changed Files
 
@@ -3159,7 +3183,7 @@ cmd_pr() {
     base_branch="$(git symbolic-ref -q --short "refs/remotes/${remote}/HEAD" 2>/dev/null || true)"
     base_branch="${base_branch#"${remote}"/}"
     if [[ -z "${base_branch}" ]]; then
-      base_branch="$(run_with_timeout 15 git ls-remote --symref "${remote}" HEAD 2>/dev/null | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p' | head -n 1)"
+      base_branch="$(run_with_timeout 15 git ls-remote --symref -- "${remote}" HEAD 2>/dev/null | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p' | head -n 1)"
     fi
     if [[ -z "${base_branch}" ]]; then
       echo -e "${C_RED}✕ Could not find out the default branch of '${remote}'.${C_RESET} Name it: syncalibur pr <base branch>" >&2
@@ -3201,13 +3225,13 @@ cmd_pr() {
 
   echo "↗ Pushing to branch '${pr_branch}' on ${remote}..."
   # No -u: it would make the current branch pull from the request's branch from now on
-  if ! run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand "${remote}" "HEAD:refs/heads/${pr_branch}"; then
+  if ! run_with_timeout "${PUSH_TIMEOUT}" git push --recurse-submodules=on-demand -- "${remote}" "HEAD:refs/heads/${pr_branch}"; then
     echo -e "${C_RED}✕ The push failed; no pull request was opened.${C_RESET}" >&2
     return 1
   fi
 
   local tool=""
-  if command -v gh >/dev/null 2>&1 && ! [[ "$(git remote get-url "${remote}" 2>/dev/null)" == *gitlab* ]]; then
+  if command -v gh >/dev/null 2>&1 && ! [[ "$(git remote get-url -- "${remote}" 2>/dev/null)" == *gitlab* ]]; then
     tool="gh"
     out="$(gh pr create --base "${base_branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" 2>&1)" || rc=$?
   elif command -v glab >/dev/null 2>&1; then
@@ -3317,7 +3341,7 @@ self_update_problem() {
 
 stop_self_update() {
   [[ -n "${SELF_UPDATE_PID}" ]] || return 0
-  if kill -0 "${SELF_UPDATE_PID}" 2>/dev/null; then
+  if kill -0 "${SELF_UPDATE_PID}" 2>/dev/null && [[ "$(process_parent "${SELF_UPDATE_PID}")" == "$$" ]]; then
     kill_process_tree TERM "${SELF_UPDATE_PID}"
     rmdir "${SELF_UPDATE_LOCK}" 2>/dev/null
   fi
@@ -3357,8 +3381,13 @@ sync_and_update_self_repo() {
   # keep SELF_UPDATE_PENDING so an explicit trigger is retried once the lock clears.
   SELF_UPDATE_LOCK="${SELF_REPO_ROOT}/.git/syncalibur.updating"
   if ! mkdir "${SELF_UPDATE_LOCK}" 2>/dev/null; then
-    (( now - $(file_mtime_epoch "${SELF_UPDATE_LOCK}") > 1800 )) || return 0
-    touch "${SELF_UPDATE_LOCK}" 2>/dev/null || return 0
+    local lock_mtime
+    lock_mtime="$(file_mtime_epoch "${SELF_UPDATE_LOCK}")"
+    (( lock_mtime > 0 && now - lock_mtime > 1800 )) || return 0
+    if mv "${SELF_UPDATE_LOCK}" "${SELF_UPDATE_LOCK}.stale.$$" 2>/dev/null; then
+      rm -rf "${SELF_UPDATE_LOCK:?}.stale.$$" 2>/dev/null || true
+    fi
+    mkdir "${SELF_UPDATE_LOCK}" 2>/dev/null || return 0
   fi
   SELF_UPDATE_PENDING=0
   LAST_SELF_CHECK_TS="${now}"
@@ -3394,7 +3423,9 @@ update_self_repo() {
     if command -v go >/dev/null 2>&1; then
       # Don't build a version again that failed already
       (( $3 )) || ! grep -qs "^${remote_sha} .*does not build" "${SELF_UPDATE_NOTE_FILE}" || return 1
-      new_engine="${GO_ENGINE_BIN}.new.$$"
+      local eng_ext=""
+      [[ "${GO_ENGINE_BIN}" == *.exe ]] && eng_ext=".exe"
+      new_engine="${GO_ENGINE_BIN%.exe}.new.$$${eng_ext}"
       mkdir -p "$(dirname "${GO_ENGINE_BIN}")" 2>/dev/null || true
       log "⇄ Self-Update: ${behind} new commit(s) (${local_sha:0:7} -> ${remote_sha:0:7}). Building the new engine..."
       if ! build_engine "${upstream}" "${new_engine}"; then
@@ -3535,7 +3566,7 @@ trim_log() {
   [[ -f "${LOG_FILE}" ]] || return 0
   size="$(file_size_bytes "${LOG_FILE}")"
   (( size > max_bytes )) || return 0
-  tmp="$(mktemp)" || return 0
+  tmp="$(mktemp "${TMPDIR:-/tmp}/syncalibur-log.XXXXXX")" || return 0
   if tail -c "$(( max_bytes / 2 ))" "${LOG_FILE}" | tail -n +2 > "${tmp}"; then
     cat "${tmp}" > "${LOG_FILE}"
   fi
@@ -4229,11 +4260,15 @@ in_list() {
 # Only one commit_changes at a time per repository ('save' in a terminal next to the daemon). The directory is both the
 # lock and the place for its scratch files.
 lock_commits() {
-  local dir="$1" waited=0 owner age
+  local dir="$1" waited=0 owner mtime age
   until mkdir "${dir}" 2>/dev/null; do
     owner=""
     [[ -f "${dir}/pid" ]] && IFS= read -r owner < "${dir}/pid"
-    age=$(( $(date +%s) - $(file_mtime_epoch "${dir}") ))
+    mtime="$(file_mtime_epoch "${dir}")"
+    if (( mtime == 0 )); then
+      continue
+    fi
+    age=$(( $(date +%s) - mtime ))
     # No pid: its owner is just starting, or was killed right there
     if { [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2>/dev/null && ! ps -p "${owner}" >/dev/null 2>&1; } || { [[ -z "${owner}" ]] && (( age > 60 )); } ||
       (( age > COMMIT_TIMEOUT + 3600 )); then
@@ -6624,7 +6659,7 @@ resolve_diverged() {
     echo -e "${C_GREEN}✓ Nothing to resolve: ${name} has no remote and no merge in progress.${C_RESET}"
     return 0
   fi
-  if ! out="$(run_with_timeout 30 git fetch -q "${remote}" 2>&1)"; then
+  if ! out="$(run_with_timeout 30 git fetch -q -- "${remote}" 2>&1)"; then
     printf '%s\n' "${out}" >&2
     echo -e "${C_RED}✕ Could not reach '${remote}', so there is nothing to compare with. Try again when it is back.${C_RESET}" >&2
     return 1
