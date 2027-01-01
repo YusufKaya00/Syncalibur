@@ -27,9 +27,9 @@ type finding struct {
 
 // suspect: a file with a token that its committed version may have as well.
 type suspect struct {
-	item  int
-	token string
-	data  []byte
+	item int
+	hit  *secretHit
+	data []byte
 }
 
 type repoScan struct {
@@ -140,14 +140,19 @@ func (s *repoScan) forgiveKnownTokens() error {
 		if err != nil {
 			return err
 		}
-		i, token, data := s.suspects[k].item, s.suspects[k].token, s.suspects[k].data
-		for range 50 {
-			if !bytes.Contains(old, []byte(token)) {
+		i, hit, data := s.suspects[k].item, s.suspects[k].hit, s.suspects[k].data
+		resume := bytes.IndexByte(data, 0) < 0 // or the rest may look like another encoding
+		from, line := 0, 1
+		for range 200 {
+			known := []byte(hit.known)
+			if len(known) < minKnownToken || !bytes.Contains(old, known) {
 				return nil
 			}
-			data = bytes.ReplaceAll(data, []byte(token), bytes.Repeat([]byte(" "), len(token)))
-			hit, err := contentVerdict(s.items[i].path, bytes.NewReader(data))
-			if err != nil {
+			if resume && hit.from > 0 { // no need to look at the clean part again
+				from, line = from+hit.from, hit.fromLine
+			}
+			data = bytes.ReplaceAll(data, known, blank(known))
+			if hit, err = scanContentFrom(s.items[i].path, bytes.NewReader(data[from:]), line); err != nil {
 				return err
 			}
 			if hit == nil {
@@ -155,12 +160,21 @@ func (s *repoScan) forgiveKnownTokens() error {
 				s.checkLater(i, s.suspects[k].data)
 				return nil
 			}
-			if token = hit.token; len(token) < minKnownToken {
-				return nil
-			}
+			s.findings[i].secret = hit.String() // the one that is new
 		}
 		return nil
 	})
+}
+
+// blank returns as many spaces, with the line breaks where they were.
+func blank(text []byte) []byte {
+	out := bytes.Repeat([]byte(" "), len(text))
+	for i, c := range text {
+		if c == '\n' {
+			out[i] = c
+		}
+	}
+	return out
 }
 
 func (s *repoScan) scanFile(i int) {
@@ -257,10 +271,10 @@ func (s *repoScan) scanData(i int, data []byte) {
 	if s.secrets {
 		if hit, _ := contentVerdict(it.path, bytes.NewReader(data)); hit != nil {
 			s.findings[i].secret = hit.String()
-			if it.headOID != "" && len(hit.token) >= minKnownToken {
+			if it.headOID != "" && len(hit.known) >= minKnownToken {
 				s.mu.Lock()
 				if s.suspectBytes += len(data); s.suspectBytes < syntaxBuffer {
-					s.suspects = append(s.suspects, suspect{i, hit.token, data})
+					s.suspects = append(s.suspects, suspect{i, hit, data})
 				}
 				s.mu.Unlock()
 			}

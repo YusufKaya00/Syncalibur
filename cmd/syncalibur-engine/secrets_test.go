@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -249,6 +250,84 @@ func TestKnownTokensAreForgiven(t *testing.T) {
 	wantNames(t, "its syntax", res.held, "d.yaml")
 	repo.git("add", "-A")
 	wantNames(t, "index", repo.preflight("--staged-only").quarantined, "b.md", "new.md")
+}
+
+// Keys of one kind all begin with the same line (and, in base64, with the same hundred characters).
+func TestNewKeysAreNotForgiven(t *testing.T) {
+	r := rand.New(rand.NewSource(8))
+	begin, end := "-----BEGIN OPENSSH PRIVATE "+"KEY-----\n", "-----END OPENSSH PRIVATE "+"KEY-----\n"
+	pem := func() string {
+		body := "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACC"
+		return begin + body + randomText(r, base62, 57) + "\n" + randomText(r, base62, 70) + "\n" + randomText(r, base62, 30) + "\n" + end
+	}
+	encoded := func() string { return base64.StdEncoding.EncodeToString([]byte(pem())) }
+	approved, approvedEncoded := pem(), encoded()
+	repo := newTestRepo(t)
+	repo.write("setup.md", "Paste it here:\n"+begin+"...\n"+end)
+	repo.write("replaced.txt", pem())
+	repo.write("edited.md", "an example\n"+approved)
+	repo.write("both.md", approved)
+	repo.write("ci.md", "key "+encoded()+"\n")
+	repo.write("same.md", "key "+approvedEncoded+"\n")
+	repo.write("old/README.md", begin+"...\n"+end)
+	repo.commit("approved")
+	repo.write("setup.md", "Paste it here:\n"+pem())
+	repo.write("replaced.txt", pem())
+	repo.write("edited.md", "an example, explained\n"+approved+"more\n")
+	repo.write("both.md", approved+pem())
+	repo.write("ci.md", "key "+encoded()+"\n")
+	if err := os.RemoveAll(filepath.Join(repo.dir, "old")); err != nil {
+		t.Fatal(err)
+	}
+	repo.write("new/README.md", pem())
+	wantNames(t, "working tree", repo.preflight().quarantined, "both.md", "ci.md", "new/README.md", "replaced.txt", "setup.md")
+}
+
+// Many known tokens in a big file: one look at each part of it has to be enough.
+func TestManyKnownTokens(t *testing.T) {
+	r := rand.New(rand.NewSource(9))
+	var b strings.Builder
+	for i := range 60 {
+		fmt.Fprintf(&b, "token: %s\n", randomText(r, base62, 40))
+		for range 400 {
+			fmt.Fprintf(&b, "%d just an ordinary line of text that says nothing of interest\n", i)
+		}
+	}
+	repo := newTestRepo(t)
+	repo.write("big.md", b.String())
+	repo.write("bad.md", b.String())
+	repo.commit("approved")
+	repo.write("big.md", b.String()+"an edit\n")
+	repo.write("bad.md", b.String()+"an edit\ntoken: "+randomText(r, base62, 40)+"\n")
+	started := time.Now()
+	res := repo.preflight()
+	wantNames(t, "working tree", res.quarantined, "bad.md")
+	if want := fmt.Sprintf("line %d", 60*401+2); !strings.Contains(res.out, want) {
+		t.Errorf("the report does not name the new one (%s):\n%s", want, res.out)
+	}
+	if took := time.Since(started); took > 20*time.Second {
+		t.Errorf("took %s", took)
+	}
+}
+
+func TestSecretsFilesWithoutSecrets(t *testing.T) {
+	for file, text := range map[string]string{
+		"locales/en/secrets.json": `{"password_label": "Password", "token_hint": "Paste-it-here", "password": "Password"}`,
+		"secrets.toml":            "token_uri = \"https://oauth2.example.com/token\"\ntoken_type = \"bearer\"\n",
+		"secret.json":             `{"secret_name": "prod/database"}`,
+		"k8s/secret.yaml":         "  secretName: my-app-tls\n  tokenFile: /run/secrets/token\n",
+	} {
+		if hit := scanText(t, file, text+"\n"); hit != nil {
+			t.Errorf("%s: %s", file, hit)
+		}
+	}
+	repo := newTestRepo(t)
+	repo.write("secrets.json", `{"password": "Kedi`+`Mama2026"}`)
+	repo.commit("approved")
+	repo.write("secrets.json", `{"password": "Kedi`+`Mama2026", "more": 1}`)
+	wantNames(t, "approved", repo.preflight().quarantined)
+	repo.write("secrets.json", `{"password": "Kedi`+`Mama2027", "more": 1}`)
+	wantNames(t, "a new one", repo.preflight().quarantined, "secrets.json")
 }
 
 func TestCredentialAssignments(t *testing.T) {

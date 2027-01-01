@@ -32,7 +32,8 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - Two-way sync works with git older than 2.38, where every divergence used to look like a conflict.
 - A force-push on the remote is followed, and the old state is kept.
 - With several push URLs, each is tracked on its own; one that is down or refuses doesn't hide, stop or delay the others.
-- Writing without a break, a clock that is set back, or one slow connection no longer hold up pulls and pushes.
+- Writing without a break, two computers that push at the same moment, a clock that is set back, or one slow connection no longer hold up pulls and pushes.
+- A computer that goes to sleep during a push, or a file saved during a pull, no longer raises an alert.
 - A git repository inside yours is left out and named, instead of being committed as an empty link.
 - Edits made during a commit, a push or a pause are no longer forgotten, and files with unusual names are synced.
 - Remotes behind an SSH alias, a proxy or a local path no longer count as offline.

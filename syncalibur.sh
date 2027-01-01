@@ -2565,6 +2565,17 @@ is_offline_error() {
   grep -qiE 'Could not resolve|Temporary failure in name resolution|Name or service not known|nodename nor servname|No address associated|Network is (unreachable|down)|No route to host|Host is (unreachable|down)|Connection (refused|timed out|reset)|Operation timed out|Failed to connect|Could(n.t| not) connect|unable to connect to|ssh: connect to host' <<< "$1"
 }
 
+# The connection broke off in the middle of a push: a computer that goes to sleep, Wi-Fi that ends. Once is no reason to
+# call anybody. But some servers hang up on what they don't want, so a second time in a row is a failure.
+CONNECTION_CUTS=0
+connection_was_cut() {
+  [[ -n "${DAEMON_RUNNING:-}" ]] || return 1
+  grep -qiE 'remote rejected|remote: (fatal|error)|returned error: [1-5][0-9][0-9]|Permission denied|Authentication failed|Host key verification failed|not found|does not exist' <<< "$1" && return 1
+  grep -qiE 'Broken pipe|Connection (to .* )?closed by|hung up unexpectedly|not responding|SSL_ERROR_SYSCALL|recv error|Operation too slow|unexpected disconnect|not closed cleanly|Could not read from remote repository' <<< "$1" || return 1
+  CONNECTION_CUTS=$(( CONNECTION_CUTS + 1 ))
+  (( CONNECTION_CUTS == 1 ))
+}
+
 record_push_state_once() {
   local state="" details="" want="${2//$'\n'/ }"
   [[ -f "${PUSH_STATE_FILE}" ]] && IFS='|' read -r state _ _ details < "${PUSH_STATE_FILE}"
@@ -2688,7 +2699,14 @@ paths_in_the_way() {
   dirty=$'\n'"$(git -c core.quotePath=false diff --no-renames --ignore-submodules=dirty --name-only HEAD -- 2>/dev/null)"$'\n'
   if [[ "${dirty}" != $'\n\n' ]]; then
     while IFS= read -r path; do
-      [[ -n "${path}" && "${dirty}" == *$'\n'"${path}"$'\n'* ]] && add_path_in_the_way "${path}"
+      [[ -n "${path}" && "${dirty}" == *$'\n'"${path}"$'\n'* ]] || continue
+      # Moved, but its new name is held back, and now there is a newer version of it: back to its old place
+      if [[ "${MOVES_TOLD}" == *$'\002'"${path}"$'\002'* && ! -e "${path}" && ! -L "${path}" ]] \
+        && git --literal-pathspecs checkout -q HEAD -- "${path}" 2>/dev/null; then
+        log "↺ '$(printable "${path}")' is back: another computer changed it, and its new name here is held back."
+        continue
+      fi
+      add_path_in_the_way "${path}"
     done < <(git -c core.quotePath=false diff --no-renames --name-only HEAD "${target}" --)
   fi
 
@@ -3009,7 +3027,7 @@ git_operation() {
   begin_history_change "${kind}" "${branch}"
   RUN_OUTPUT="$(LANGUAGE=en git "$@" 2>&1)" || rc=1
   if (( rc )) && merge_or_rebase_open; then
-    CONFLICT_FILES="$(git -c core.quotePath=false diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ')"
+    CONFLICT_FILES="$(git -c core.quotePath=false diff --name-only --diff-filter=U 2>/dev/null)"
     # Changed but not in conflict: saved by an editor meanwhile
     if [[ -n "$(comm -13 <(git diff --name-only --diff-filter=U 2>/dev/null | sort -u) <(git diff --name-only 2>/dev/null | sort -u))" ]] \
       && rescued="$(rescue_worktree)"; then
@@ -3077,7 +3095,11 @@ recover_interrupted_sync() {
   local rc=0 lock="${GIT_DIR}/syncalibur.recover"
   [[ -f "${MERGE_MARKER_FILE}" ]] || return 0
   RECOVER_PROBLEM="Another Syncalibur command is cleaning up after a pull that was cut off"
-  lock_commits "${lock}" || return 1
+  lock_commits "${lock}" 50 || rc=$?
+  if (( rc )); then
+    (( rc == 2 )) && RECOVER_PROBLEM="A pull was cut off and its files can't be put back yet (is the disk full?)"
+    return 1
+  fi
   recover_locked || rc=$?
   rm -rf "${lock:?}"
   return "${rc}"
@@ -3137,7 +3159,7 @@ recover_locked() {
   return 1
 }
 
-# safe_bidirectional_sync <remote> <branch> [force]: brings in what the remote has. Never loses local work, never
+# safe_bidirectional_sync <remote> <branch> [1 = now | 2 = now, and without waiting until nobody writes]: brings in what the remote has. Never loses local work, never
 # leaves an operation half done, never changes a commit that is on any remote.
 #   0 = up to date, pulled, or not due yet
 #   1 = blocked: a person has to act (conflict, a local file in the way, ...). PULL_BLOCKED is 1; nothing may be pushed.
@@ -3215,7 +3237,7 @@ safe_bidirectional_sync() {
 
   # Commit local edits first. What stays uncommitted (held back files, a failing hook) is protected below.
   if has_changes_in_scope; then
-    wait_for_quiet
+    (( force_now == 2 )) || wait_for_quiet
     if ! on_branch "${branch}" || repo_busy > /dev/null; then return 3; fi
     commit_changes || true
   fi
@@ -3253,18 +3275,21 @@ block_paths_in_the_way() {
   return 1
 }
 
+# block_conflict <files, one per line> <name> <remote> <branch> <details>
 block_conflict() {
-  local files="${1% }"
-  block_pull "BLOCKED_CONFLICT" "BIDIRECTIONAL SYNC (CONFLICT)" "Merge conflict with '$2' in: ${files// /, }" "$5" "$3" "$4"
+  block_pull "BLOCKED_CONFLICT" "BIDIRECTIONAL SYNC (CONFLICT)" "Merge conflict with '$2' in: ${1//$'\n'/, }" "$5" "$3" "$4"
 }
 
 # take_upstream <commit> <name> <remote> <branch>
+REFUSED_UPSTREAM=""
 take_upstream() {
   local upstream="$1" name="$2" remote="$3" branch="$4" ahead behind rc=0 merged="" details="" target="" how="" keep_ids=0 head
   # Working all this out takes a while; everything below is about this commit, whatever somebody commits meanwhile
   head="$(git rev-parse HEAD)"
   behind="$(git rev-list --count "${head}..${upstream}")"
   ahead="$(git rev-list --count "${upstream}..${head}")"
+  # Somebody else pulled while we waited for a quiet moment
+  (( behind == 0 )) && return 0
 
   if (( ahead == 0 )); then
     if paths_in_the_way "${upstream}"; then
@@ -3277,6 +3302,13 @@ take_upstream() {
       return 0
     fi
     [[ "$(git rev-parse HEAD)" == "${head}" ]] || return 3
+    # Usually a file that was saved just now; the next round commits it
+    if [[ -n "${DAEMON_RUNNING:-}" && "${REFUSED_UPSTREAM}" != "${upstream}" ]] \
+      && grep -qiE 'would be overwritten|not uptodate|index\.lock' <<< "${RUN_OUTPUT}"; then
+      REFUSED_UPSTREAM="${upstream}" LAST_BI_SYNC_TS=0
+      log "▲ Could not take in '${name}' this time: $(push_error_summary "${RUN_OUTPUT}")"
+      return 3
+    fi
     block_pull "FAILED" "GIT PULL (${name})" "Cannot pull '${name}': $(push_error_summary "${RUN_OUTPUT}")" "${RUN_OUTPUT}" "${remote}" "${branch}"
     return 1
   fi
@@ -3284,7 +3316,7 @@ take_upstream() {
   # Do the end results merge? Computed without touching a file. Only 1 means conflict; git before 2.38 can't do this.
   merged="$(git -c core.quotePath=false merge-tree --write-tree --name-only "${head}" "${upstream}" 2>&1)" || rc=$?
   if (( rc == 1 )); then
-    block_conflict "$(sed -n '2,/^$/p' <<< "${merged}" | sed '/^$/d' | tr '\n' ' ')" "${name}" "${remote}" "${branch}" "${merged#*$'\n'}"
+    block_conflict "$(sed -n '2,/^$/p' <<< "${merged}" | sed '/^$/d')" "${name}" "${remote}" "${branch}" "${merged#*$'\n'}"
     return 1
   elif (( rc )); then
     merged=""
@@ -4376,8 +4408,10 @@ snapshot() {
 }
 
 
+NEVER_QUIET=0
 wait_for_quiet() {
   local previous current waited=0
+  NEVER_QUIET=0
   previous="$(snapshot)"
   while (( waited < MAX_DEBOUNCE )); do
     nap "${DEBOUNCE_WAIT}"
@@ -4386,6 +4420,7 @@ wait_for_quiet() {
     [[ "${current}" == "${previous}" ]] && return 0
     previous="${current}"
   done
+  NEVER_QUIET=1
   log "▲ Files still changing after ${MAX_DEBOUNCE}s; committing anyway."
 }
 
@@ -4710,7 +4745,7 @@ in_list() {
 # Only one commit_changes at a time per repository ('save' in a terminal next to the daemon). The directory is both the
 # lock and the place for its scratch files. 1 = somebody else keeps it, 2 = it can't be written.
 lock_commits() {
-  local dir="$1" waited=0 owner start age stale
+  local dir="$1" max="${2:-300}" waited=0 owner start age stale
   until mkdir "${dir}" 2>/dev/null; do
     if [[ -d "${dir}" ]]; then
       owner="" start="" stale=0
@@ -4732,7 +4767,7 @@ lock_commits() {
         continue
       fi
       (( stale && waited >= 5 )) && [[ ! -w "${dir%/*}" ]] && return 2
-      (( waited >= 300 )) && return 1
+      (( waited >= max )) && return 1
     else
       # Not there and still impossible to make. Not at once: its owner may have removed it this very moment
       (( waited >= 5 )) && return 2
@@ -4851,11 +4886,11 @@ blocked_link() {
 COMMIT_AGAIN=0
 commit_changes() {
   COMMIT_AGAIN=0
-  local rc=0 work="${GIT_DIR}/syncalibur.commit" tries=0
+  local rc=0 work="${GIT_DIR}/syncalibur.commit" started="${SECONDS}"
   cd "${REPO_ROOT}" || return 1
   # The daemon may be in the middle of a pull, or git of a commit
   until recover_interrupted_sync; do
-    if (( ++tries > 50 )) || [[ "${RECOVER_PROBLEM}" == *"(is the disk full?)" ]]; then
+    if (( SECONDS - started >= 10 )) || [[ "${RECOVER_PROBLEM}" == *"(is the disk full?)" ]]; then
       log "▲ Nothing is committed now: ${RECOVER_PROBLEM}."
       return 1
     fi
@@ -4875,12 +4910,41 @@ commit_changes() {
   return "${rc}"
 }
 
+# file_sizes <file...>: the size of each, one per line
+file_sizes() {
+  local out
+  if [[ "${STAT_FLAVOR}" == "gnu" ]]; then
+    out="$(printf './%s\0' "$@" | xargs -0 stat -c '%s' 2>/dev/null)"
+  else
+    out="$(printf './%s\0' "$@" | xargs -0 stat -f '%z' 2>/dev/null)"
+  fi
+  if (( $(grep -c . <<< "${out}") == $# )); then
+    printf '%s\n' "${out}"
+  else # one is gone: the lines would no longer fit
+    for out in "$@"; do file_size_bytes "./${out}"; done
+  fi
+}
+
+# mostly_the_same <blob> <file>: does the file still have half of the lines? One that was moved and edited has.
+mostly_the_same() {
+  local all common
+  all="$(git cat-file blob "$1" 2>/dev/null | distinct_lines | wc -l)"
+  common="$(LC_ALL=C comm -12 <(git cat-file blob "$1" 2>/dev/null | distinct_lines) <(distinct_lines < "$2") | wc -l)"
+  (( all > 0 && common * 2 >= all ))
+}
+
+distinct_lines() {
+  head -c 1000000 | LC_ALL=C tr -d '\r\000' | LC_ALL=C sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u
+}
+
 # hold_moved_files <work folder> <base commit>: a file was moved, and its new name is held back or blocked. With only the
 # deletion the other computers would lose the file. Works on paths, olds, news, outs and n of commit_changes_locked.
+# MOVES_TOLD = the files that wait.
 MOVES_TOLD=$'\002'
 hold_moved_files() {
-  local work="$1" base="$2" i j path new size told=$'\002' names=$'\002' sizes=" " moved
-  local -a held=() gone=()
+  local work="$1" base="$2" told="${MOVES_TOLD}" i j=0 path size line names=$'\002' wanted=" " wanted_names=$'\002' moved candidate looked=0 waiting=0
+  local -a held=() gone=() sizes=() files=() near=() tracked=() news_held=() same=()
+  MOVES_TOLD=$'\002'
   for (( i = 0; i < n; i++ )); do
     # Gone from git only ('git rm --cached') is no move
     [[ "${news[i]}" == 000000* && ! -e "${paths[i]}" && ! -L "${paths[i]}" ]] && gone+=("${i}")
@@ -4888,38 +4952,58 @@ hold_moved_files() {
   (( ${#gone[@]} > 0 )) || return 0
   while IFS= read -r -d '' path && IFS= read -r -d '' _; do held+=("${path}"); done < "${work}/blocked"
   held+=(${QUARANTINED[@]+"${QUARANTINED[@]}"} ${HELD[@]+"${HELD[@]}"})
-  (( ${#held[@]} > 0 )) || return 0
-  for path in "${held[@]}"; do
-    [[ -f "${path}" && ! -L "${path}" ]] || continue
-    names="${names}${path##*/}"$'\002' sizes="${sizes}$(file_size_bytes "./${path}") "
+  for path in ${held[@]+"${held[@]}"}; do
+    [[ -f "${path}" && ! -L "${path}" && "${path}" != *$'\n'* ]] && files+=("${path}")
   done
+  (( ${#files[@]} > 0 )) || return 0
+
+  while read -r size _; do
+    [[ "${size}" =~ ^[0-9]+$ ]] || size=0
+    sizes+=("${size}")
+    wanted="${wanted}${size} "
+  done < <(for i in "${gone[@]}"; do printf '%s\n' "${olds[i]#* }"; done | git cat-file --batch-check='%(objectsize)' 2>/dev/null)
+  for i in "${gone[@]}"; do wanted_names="${wanted_names}${paths[i]##*/}"$'\002'; done
+
+  # Which of the held files can it be? One with the size or the name of a file that is gone, and new itself
+  while read -r size; do
+    path="${files[j]}" j=$(( j + 1 ))
+    [[ "${wanted}" == *" ${size} "* || "${wanted_names}" == *$'\002'"${path##*/}"$'\002'* ]] && near+=("${path}")
+  done < <(file_sizes "${files[@]}")
+  (( ${#near[@]} > 0 )) || return 0
+  while IFS= read -r line; do tracked+=("${line}"); done < <(printf "${base}:%s\n" "${near[@]}" | git cat-file --batch-check='%(objectname)' 2>/dev/null)
+  for (( j = 0; j < ${#near[@]}; j++ )); do
+    [[ "${tracked[j]:-}" == *" missing" ]] && news_held+=("${near[j]}")
+  done
+  (( ${#news_held[@]} > 0 )) || return 0
+  for path in "${news_held[@]}"; do names="${names}${path##*/}"$'\002'; done
+  # The same content. Many small files are the same by chance
+  while read -r j i; do same[j]="${i}"; done < <(awk 'NR == FNR { if (!($1 in at)) at[$1] = n++; next } $3 >= 32 && $1 in at { print $2, at[$1] }' \
+    <(for path in "${news_held[@]}"; do [[ "${path}" == '"'* ]] && path="./${path}"; printf '%s\n' "${path}"; done | git hash-object --stdin-paths 2>/dev/null) \
+    <(for (( j = 0; j < ${#gone[@]}; j++ )); do printf '%s %s %s\n' "${olds[${gone[j]}]#* }" "${j}" "${sizes[j]:-0}"; done))
 
   : > "${work}/out"
-  j=0
-  while read -r size; do
-    i="${gone[j]}" j=$(( j + 1 ))
+  for (( j = 0; j < ${#gone[@]}; j++ )); do
+    i="${gone[j]}"
     path="${paths[i]}" moved=""
-    [[ "${names}" == *$'\002'"${path##*/}"$'\002'* || "${sizes}" == *" ${size} "* ]] || continue
-    for new in "${held[@]}"; do
-      [[ -f "${new}" && ! -L "${new}" ]] || continue
-      if [[ "${new##*/}" != "${path##*/}" ]]; then
-        # Many small files are the same by chance
-        (( size >= 32 )) || continue
-        [[ "$(file_size_bytes "./${new}")" == "${size}" && "$(git hash-object -- "./${new}" 2>/dev/null)" == "${olds[i]#* }" ]] || continue
-      fi
-      [[ -z "$(git --literal-pathspecs ls-tree "${base}" -- "${new}" 2>/dev/null)" ]] || continue
-      moved="${new}"
-      break
-    done
+    if [[ -n "${same[j]:-}" ]]; then
+      moved="${news_held[${same[j]}]}"
+    elif [[ "${names}" == *$'\002'"${path##*/}"$'\002'* ]]; then
+      for candidate in "${news_held[@]}"; do
+        [[ "${candidate##*/}" == "${path##*/}" ]] || continue
+        (( ++looked <= 200 )) || break
+        if mostly_the_same "${olds[i]#* }" "${candidate}"; then moved="${candidate}"; break; fi
+      done
+    fi
     [[ -n "${moved}" ]] || continue
     outs[i]=1
     printf '%s\t%s\0' "${olds[i]}" "${path}" >> "${work}/out"
     SKIPPED_PATHS="${SKIPPED_PATHS}${path}"$'\002'
-    told="${told}${path}"$'\002'
-    [[ "${MOVES_TOLD}" == *$'\002'"${path}"$'\002'* ]] \
-      || log "▲ '$(printable "${path}")' stays on the other computers for now: it was moved to '$(printable "${moved}")', which is held back."
-  done < <(for i in "${gone[@]}"; do printf '%s\n' "${olds[i]#* }"; done | git cat-file --batch-check='%(objectsize)' 2>/dev/null)
-  MOVES_TOLD="${told}"
+    MOVES_TOLD="${MOVES_TOLD}${path}"$'\002'
+    if [[ "${told}" != *$'\002'"${path}"$'\002'* ]] && (( ++waiting <= 5 )); then
+      log "▲ '$(printable "${path}")' stays on the other computers for now: it was moved to '$(printable "${moved}")', which is held back. Once that is fixed or in .gitignore, the move goes out."
+    fi
+  done
+  (( waiting <= 5 )) || log "  The same goes for $(( waiting - 5 )) more file(s)."
   set_index_entries "${work}/out" "${work}/full"
 }
 
@@ -5420,7 +5504,7 @@ SOMEBODY_WAS_FASTER='fetch first|non-fast-forward|cannot lock ref .* is at [0-9a
 #   4 = there is no remote: commits stay local, which is not an error
 MIRROR_BEHIND=0
 push_changes() {
-  local remote="$1" branch="${2#heads/}" only_main="${3:-0}" main_ok=0 url urls targets_desc last_commit_msg fetch_url="" sha rc
+  local remote="$1" branch="${2#heads/}" only_main="${3:-0}" main_ok=0 url urls targets_desc last_commit_msg fetch_url="" sha rc tries pull_rc
   urls="$(get_push_urls "${remote}")"
   if [[ -z "${urls}" ]]; then
     auto_create_or_bind_remote "" "" || true
@@ -5498,16 +5582,26 @@ push_changes() {
           return 0
         fi
       elif [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] && grep -qiE "${SOMEBODY_WAS_FASTER}" <<< "${RUN_OUTPUT}"; then
-        summary="${RUN_OUTPUT}"
-        if safe_bidirectional_sync "${remote}" "${branch}" 1; then
+        # Take in what came first and push again, without waiting for a quiet moment: whoever types next to a busy
+        # computer would lose every time
+        summary="${RUN_OUTPUT}" tries=0
+        while (( rc && ++tries <= 4 )) && grep -qiE "${SOMEBODY_WAS_FASTER}" <<< "${RUN_OUTPUT}"; do
+          summary="${RUN_OUTPUT}" pull_rc=0
+          safe_bidirectional_sync "${remote}" "${branch}" 2 || pull_rc=$?
+          RUN_OUTPUT="${summary}"
+          (( PULL_BLOCKED )) && return 1
+          if (( pull_rc )); then
+            # Usually a file that was saved in that moment
+            (( FETCH_FAILS == 0 )) && [[ ! -f "${OFFLINE_FLAG_FILE}" ]] || break
+            sleep 1
+            continue
+          fi
+          # Nothing new came in: then it is not about who was faster
+          (( tries > 1 )) && [[ "$(git rev-parse -q --verify "refs/heads/${branch}")" == "${sha}" ]] && break
           sha="$(git rev-parse -q --verify "refs/heads/${branch}")"
           rc=0
           push_to "${dest}" "${branch}" || rc=$?
-        elif (( PULL_BLOCKED )); then
-          return 1
-        else
-          RUN_OUTPUT="${summary}"
-        fi
+        done
       elif [[ "${AUTO_CREATE_REMOTE}" == "true" ]] \
         && grep -qiE 'Repository not found|project you were looking for could not be found|does not appear to be a git repository' <<< "${RUN_OUTPUT}"; then
         summary="${RUN_OUTPUT}"
@@ -5526,7 +5620,7 @@ push_changes() {
         (( first )) && main_ok=1
       fi
       note_pushed "${dest}" "${branch}" "${sha}" "${remote}" "${fetch_url}"
-    elif (( rc != 124 )) && is_offline_error "${RUN_OUTPUT}"; then
+    elif (( rc != 124 )) && { is_offline_error "${RUN_OUTPUT}" || connection_was_cut "${RUN_OUTPUT}"; }; then
       network_result "${dest}" offline
       offline="${offline:+${offline}, }${name}"
     else
@@ -5582,6 +5676,7 @@ push_changes() {
   fi
 
   back_online
+  CONNECTION_CUTS=0
   if (( by_url )); then
     # Only now: unpushed_count looks at this ref, and it must not say 0 while one URL is behind
     git update-ref "refs/remotes/${remote}/${branch}" "${sha}" 2>/dev/null || true
@@ -8269,6 +8364,8 @@ run_daemon() {
               idle_snapshot="" hold_snapshot=""
               last_commit_ts="$(date +%s)"
               (( first_commit_ts )) || first_commit_ts="${last_commit_ts}"
+              # It won't get quiet before the push either
+              (( ! NEVER_QUIET )) || first_commit_ts=$(( last_commit_ts - MAX_DEBOUNCE ))
               ;;
             2) idle_snapshot="${snap}" hold_snapshot="" ;;
             *)

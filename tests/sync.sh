@@ -388,8 +388,8 @@ test_slow_fetch_gets_through() {
 
 # One slow fetch must not give every later connection that hangs all that time
 test_fetch_limit_comes_down() {
-  wrap_git 'case " $* " in *" fetch "*) [[ ! -e "'"${S}"'/slow" ]] || sleep 7 ;; esac'
-  set_cfg a 'SYNCALIBUR_PUSH_TIMEOUT=4'
+  wrap_git 'case " $* " in *" fetch "*) [[ ! -e "'"${S}"'/slow" ]] || sleep 10 ;; esac'
+  set_cfg a 'SYNCALIBUR_PUSH_TIMEOUT=6'
   commit b b.md b
   push b
   touch "${S}/slow"
@@ -401,7 +401,7 @@ test_fetch_limit_comes_down() {
   wait_for 20 "c.md on a" file_is a c.md c
   mark a
   touch "${S}/slow"
-  wait_for 15 "the short limit" logged_new a "No result after 4s"
+  wait_for 25 "the short limit" logged_new a "No result after 6s"
 }
 
 test_pull_keeps_ignored_file() {
@@ -713,6 +713,107 @@ EOF2
   expect "it looks like a failure" not logged a "Push failed"
   expect "a is not on the remote" remote_is a.md a
   expect "b is gone" remote_is b.md b
+}
+
+# race_pushes: before each of the next pushes of a, one of b's commits is on the remote
+race_pushes() {
+  local sha
+  mkdir "${S}/races"
+  G b push -q "${R}" HEAD:refs/heads/elsewhere
+  for sha in "$@"; do echo "${sha}" > "${S}/races/$(ls "${S}/races" | wc -l | tr -d ' ')"; done
+  # shellcheck disable=SC2012
+  wrap_git 'if [[ " $* " == *" push "* && "$PWD" == *"/a" ]]; then
+  next="$(ls "'"${S}"'/races" | head -n 1)"
+  if [[ -n "${next}" ]]; then
+    '"$(command -v git)"' -C "'"${R}"'" update-ref refs/heads/main "$(cat "'"${S}"'/races/${next}")"
+    rm "'"${S}"'/races/${next}"
+  fi
+fi'
+}
+
+test_slower_three_times() {
+  local i
+  local -a theirs=()
+  for i in 1 2 3; do commit b "b${i}.md" "${i}"; theirs+=("$(head_of "${DIR[b]}")"); done
+  commit a a.md a
+  race_pushes "${theirs[@]}"
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "test setup: nobody was faster" test -z "$(ls "${S}/races")"
+  expect "a is not on the remote" remote_is a.md a
+  expect "b3 is gone" remote_is b3.md 3
+  expect "it looks like a failure" not logged a "Push failed"
+}
+
+# Somebody types on a while b pushes: a may not wait for a quiet moment before its second try
+test_slower_while_typing() {
+  set_cfg a 'SYNCALIBUR_MAX_DEBOUNCE=12'
+  change_cfg a DEBOUNCE_WAIT 2
+  local i
+  local -a theirs=()
+  for i in 1 2; do commit b "b${i}.md" "${i}"; theirs+=("$(head_of "${DIR[b]}")"); done
+  commit a a.md a
+  race_pushes "${theirs[@]}"
+  (while sleep 1; do echo x >> "${DIR[a]}/typing.md"; done) &
+  PIDS+=("$!")
+  start a
+  wait_for 25 "the first commit" logged a "Files still changing after 12s"
+  wait_for 18 "a.md on the remote" remote_is a.md a
+  expect "b2 is gone" remote_is b2.md 2
+}
+
+test_file_saved_during_a_pull() {
+  seq 20 > "${DIR[a]}/list.md"
+  save a
+  G b pull -q
+  commit b list.md "$(echo first; seq 2 20)"
+  push b
+  wrap_git 'if [[ " $* " == *" merge --ff-only "* && ! -e "'"${S}"'/saved" ]]; then touch "'"${S}"'/saved"; echo last >> "'"${DIR[a]}"'/list.md"; fi'
+  start a
+  both_lines() { grep -q first "${DIR[a]}/list.md" && grep -q last "${DIR[a]}/list.md"; }
+  wait_for 30 "both edits on a" both_lines
+  wait_for 20 "a on the remote" synced_with a
+  expect "test setup: no file was saved during the pull" logged a "Could not take in 'origin/main' this time"
+  expect "it looks like a failure" not logged a "Cannot pull"
+}
+
+test_moved_file_that_waits_is_changed_elsewhere() {
+  printf 'a\0b%040d' 1 > "${DIR[a]}/pic.png"
+  G a add pic.png
+  G a commit -qm pic
+  push a
+  G b pull -q
+  mkdir "${DIR[a]}/assets"
+  mv "${DIR[a]}/pic.png" "${DIR[a]}/assets/pic.png"
+  printf 'a\0b%040d' 2 > "${DIR[b]}/pic.png"
+  G b add pic.png
+  commit b b.md b
+  push b
+  echo mine > "${DIR[a]}/mine.md"
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "b.md is missing" file_is a b.md b
+  expect "mine.md is not on the remote" remote_is mine.md mine
+  expect "pic.png is not the one of b" cmp -s "${DIR[a]}/pic.png" "${DIR[b]}/pic.png"
+  expect "the moved one is gone" test -e "${DIR[a]}/assets/pic.png"
+  expect "the log does not say why" logged a "'pic.png' is back: another computer changed it"
+}
+
+test_conflict_names_with_spaces() {
+  commit a "meeting notes.md" a
+  commit a "c d.md" a
+  commit b "meeting notes.md" b
+  commit b "c d.md" b
+  push b
+  pull a && die "'pull' says it worked"
+  expect "the files are not named" grep -qF "in: c d.md, meeting notes.md" "$(log_of a)"
+}
+
+test_connection_cut_during_a_push() {
+  wrap_git 'if [[ " $* " == *" push "* && ! -e "'"${S}"'/cut" ]]; then touch "'"${S}"'/cut"; echo "fatal: the remote end hung up unexpectedly" >&2; exit 128; fi'
+  start a
+  echo mine > "${DIR[a]}/mine.md"
+  wait_for 40 "mine.md on the remote" remote_is mine.md mine
+  expect "test setup: nothing was cut" test -e "${S}/cut"
+  expect "it looks like a failure" not logged a "Push failed"
 }
 
 test_backup_url_catches_up() {

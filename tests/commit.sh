@@ -585,6 +585,96 @@ test_moved_files_that_are_held_back() {
   expect "old.dat is gone in the next round" in_head old.dat
 }
 
+# The same file name alone makes no move
+test_deleted_next_to_a_held_file() {
+  printf 'about the whole\nproject\n' > README.md
+  printf 'PORT=80\nNAME=web\n' > env.txt
+  seq 20 > list.md
+  printf 'a\0b%040d' 1 > icon.png
+  git add -A
+  git commit -qm "by hand"
+  mkdir api lists
+  leak api/README.md
+  leak api/env.txt
+  printf 'c\0d%040d' 2 > api/icon.png
+  git rm -q README.md
+  rm env.txt icon.png
+  commits 0
+  local f
+  for f in README.md env.txt icon.png; do expect "${f} is still there" not in_head "${f}"; done
+  # Moved and edited
+  git mv list.md lists/list.md
+  leak extra.txt
+  cat extra.txt >> lists/list.md
+  commits 2
+  expect "list.md is gone on the other computers" in_head list.md
+  echo /lists/ >> .git/info/exclude
+  commits 0
+  expect "list.md is still there" not in_head list.md
+}
+
+test_many_moved_images() {
+  mkdir img
+  local i
+  for i in {1..300}; do printf 'PNG\0%040d' "${i}" > "img/${i} x.png"; done
+  git add -A
+  git commit -qm "by hand"
+  mv img pictures
+  echo x > note.md
+  SECONDS=0
+  commits 0
+  expect "note.md is missing" in_head note.md
+  expect "an image is gone on the other computers" in_head "img/300 x.png"
+  expect "took ${SECONDS}s" test "${SECONDS}" -lt 20
+}
+
+test_upstream_that_is_in_already() {
+  local head
+  echo one > one.md
+  git add -A
+  git commit -qm one
+  echo two > two.md
+  git add -A
+  git commit -qm two
+  head="$(git rev-parse HEAD)"
+  app 'take_upstream "$(git rev-parse HEAD~1)" origin/main origin main' > "${S}/out" 2>&1 || die "take_upstream failed"
+  expect "an empty merge" test "$(git rev-parse HEAD)" = "${head}"
+}
+
+test_connection_that_breaks_off() {
+  # shellcheck disable=SC2016
+  app 'DAEMON_RUNNING=1
+    for m in "fatal: the remote end hung up unexpectedly" "client_loop: send disconnect: Broken pipe" \
+      "Connection to github.com closed by remote host." "Connection closed by 192.0.2.7 port 22" \
+      "error: RPC failed; curl 56 OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 110" "Timeout, server github.com not responding."; do
+      CONNECTION_CUTS=0
+      connection_was_cut "${m}" || { echo "a failure: ${m}"; exit 1; }
+      ! connection_was_cut "${m}" || { echo "never a failure: ${m}"; exit 1; }
+    done
+    for m in "ERROR: Repository not found. fatal: Could not read from remote repository." \
+      "git@github.com: Permission denied (publickey). fatal: Could not read from remote repository." \
+      "error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413 | fatal: the remote end hung up unexpectedly" \
+      "remote: fatal: pack exceeds maximum allowed size | fatal: the remote end hung up unexpectedly"; do
+      CONNECTION_CUTS=0
+      ! connection_was_cut "${m}" || { echo "no failure: ${m}"; exit 1; }
+    done' > "${S}/out" 2>&1 || die "$(cat "${S}/out")"
+}
+
+test_clean_up_that_hangs() {
+  sleep 60 &
+  local pid=$! head
+  head="$(git rev-parse HEAD)"
+  echo x > x.md
+  printf 'merge|%s|%s|main|99999999||%s\n' "$(date +%s)" "${head}" "${head}" > .git/syncalibur.merging
+  mkdir .git/syncalibur.recover
+  echo "${pid}|" > .git/syncalibur.recover/pid
+  SECONDS=0
+  commits 1
+  expect "took ${SECONDS}s" test "${SECONDS}" -lt 40
+  expect "the message does not say why" grep -q "Nothing is committed now: Another Syncalibur command is cleaning up" "${S}/out"
+  kill "${pid}"
+}
+
 test_sensitive_names() {
   mkdir -p .environment src locales/en a/b certs.key kubeconfigs private secret-notes notes/diary app/deploy/keys deploy
   set_cfg 'SYNCALIBUR_SENSITIVE_PATTERNS="'"$(app 'printf "%s" "${DEFAULT_SENSITIVE_PATTERNS}"')"' private secret* deploy/keys diary/"'

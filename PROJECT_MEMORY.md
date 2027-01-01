@@ -78,7 +78,7 @@ A commit is only made on the `HEAD` and branch the copy was made from (`head_mov
 
 Held back by the shell (`block_reason`): sensitive names (`matches_sensitive`: a pattern without wildcards also counts as part of a name, except in `.md` files), `BINARY_PATTERNS`, size limit, null bytes in the first 8000 bytes (unless `SYNC_BINARY=true`; UTF-16 is text), and git repositories that are no submodule (`blocked_link`, `list_blocked`). `shield off` skips the scan and the sensitive names, not the others.
 
-`hold_moved_files`: when a file was moved and its new name is held back or blocked, the deletion waits too. Otherwise the other computers would lose the file.
+`hold_moved_files`: when a file was moved and its new name is held back or blocked, the deletion waits too. Otherwise the other computers would lose the file. "Moved" means the same content, or the same file name with at least half of the lines. When another computer changes a file that waits, `paths_in_the_way` puts it back to its old place.
 
 `commit_changes [message]` returns 0 = committed something, 2 = nothing to commit, 1 = failed or the scan could not run. It sets `QUARANTINED`, `HELD` and `SKIPPED_PATHS`. With a message everything goes into one commit. All commit paths go through it.
 
@@ -86,7 +86,7 @@ Held back by the shell (`block_reason`): sensitive names (`matches_sensitive`: a
 
 - Signatures and credential assignments run on all content of every file. Only the entropy guess (tokens of 24 characters or more, 4.4 bits per character or more, not word-like) skips comments, test files, lock files and generated bundles. In documents it only looks at the value of a credential assignment.
 - Plain hex, UUIDs, paths, URLs, placeholders and documented example keys pass. `*.example`, `*.sample`, `*.template`, `*.dist`, `*.default` and `*.skel` are not judged by name.
-- `forgiveKnownTokens`: a token that the committed version of the file has does not hold back an edit.
+- `forgiveKnownTokens`: a secret that the committed version of the file has does not hold back an edit. It compares the whole secret (`secretHit.known`; for a private key the block up to `-----END`), because keys of one kind all begin the same. Private keys in base64 are never forgiven.
 - Reports name the kind and the line and never contain the secret.
 
 ### Syntax gate
@@ -118,7 +118,8 @@ Checks for Kubernetes, Dockerfile and Terraform exist in `main.go`, but they are
 - Several push URLs are pushed one after another, the one we pull from first, each with its own `refs/syncalibur/pushed/` ref. While the others wait for their next try (`MIRROR_BEHIND`), new commits still go to the first.
 - `FETCH_LIMIT` and `PUSH_LIMIT` grow when git takes too long and go back after a quick one. HTTPS that sends nothing for 180 seconds is cut off (`GIT_HTTP_LOW_SPEED_TIME`).
 - A protected branch (`GH006`) goes to `sync/auto-<time>` with a pull request (`gh` or `glab`).
-- An HTTP error or a refused login is a failure, not "offline". The network probe only saves time: after 5 minutes of "unreachable" the real command is tried anyway.
+- Somebody was faster (`SOMEBODY_WAS_FASTER`): pull without waiting for a quiet moment and push again, up to four times. Nothing new came in = it is another problem, and reported.
+- An HTTP error or a refused login is a failure, not "offline". A connection that breaks off in the middle of a push (`connection_was_cut`) counts as offline once, the second time in a row as a failure. The network probe only saves time: after 5 minutes of "unreachable" the real command is tried anyway.
 
 **Locks:** `is_lock_held_by_process`, `heal_stale_index_lock` and `heal_stale_ref_locks` remove a git lock only after 10 minutes and only when no git process works in the repository.
 
