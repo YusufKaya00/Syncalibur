@@ -231,7 +231,6 @@ async function play(name) {
   const id = ++runId;
   paused = false;
   pauseBtn.textContent = "Pause";
-  pauseBtn.setAttribute("aria-pressed", "false");
   runBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.run === name)));
   reset();
   try { await scenarios[name](id); return true; } catch { return false; /* cancelled by a newer run */ }
@@ -247,7 +246,6 @@ runBtns.forEach((b) => b.addEventListener("click", () => {
 pauseBtn.addEventListener("click", () => {
   paused = !paused;
   pauseBtn.textContent = paused ? "Resume" : "Pause";
-  pauseBtn.setAttribute("aria-pressed", String(paused));
 });
 
 // Play one-way, then two-way, once, when the plate scrolls into view

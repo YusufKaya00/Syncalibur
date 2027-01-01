@@ -19,7 +19,9 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - Local files that are not committed, or not tracked by git, are never overwritten by a pull.
 - A commit that you or another program makes while Syncalibur is pulling or writing its own commit is never lost or taken back.
 - A full disk or a `.git` folder that can't be written is reported, instead of keeping a CPU core busy.
-- After a crash or power cut in the middle of a pull, the next start goes back to the state before it.
+- After a crash, a power cut or a full disk in the middle of a pull, everything goes back to the state before it, file by file. Half-written files are no longer committed, and edits made since then stay.
+- When you move a file and its new name is held back, the other computers keep the old file instead of losing it.
+- `undo` can no longer be taken back by a daemon that was just about to commit.
 - Locks of git commands that are still running, such as an open commit editor, are no longer removed.
 - `tidy` can no longer drop commits of another machine, and `undo` handles commits that are already pushed.
 - When the watched folder is missing, for example an unmounted drive, the daemon waits instead of syncing another folder.
@@ -29,14 +31,17 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `syncalibur resolve` really solves a conflict: it shows the files, takes the version you choose, and pushes.
 - Two-way sync works with git older than 2.38, where every divergence used to look like a conflict.
 - A force-push on the remote is followed, and the old state is kept.
-- With several push URLs, each is tracked on its own; one that is down doesn't hide or stop the others.
+- With several push URLs, each is tracked on its own; one that is down or refuses doesn't hide, stop or delay the others.
+- Writing without a break, a clock that is set back, or one slow connection no longer hold up pulls and pushes.
+- A git repository inside yours is left out and named, instead of being committed as an empty link.
 - Edits made during a commit, a push or a pause are no longer forgotten, and files with unusual names are synced.
 - Remotes behind an SSH alias, a proxy or a local path no longer count as offline.
 
 ### Secret shield
 - Exactly what was scanned gets committed. A file changed or staged in between can't slip through.
-- Every file is scanned to the end, and many more kinds of tokens are recognised.
-- Far fewer false alarms: real parsers decide about syntax, and placeholders, hashes and identifiers pass.
+- Every file is scanned to the end, and many more kinds of tokens are recognised, also private keys in base64, generated passwords, and labels in Turkish.
+- Far fewer false alarms: real parsers decide about syntax, and placeholders, hashes, identifiers, public keys and syntax newer than your interpreter pass.
+- A token that the last commit of a file already has no longer holds back every later edit of it.
 - The git hook stops bad commits (it never did before) and keeps the hooks you already have.
 
 ### Commands
@@ -45,6 +50,8 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - Unknown options and typos such as `mode manuel` are refused instead of doing something else.
 - `start`, `stop` and `restart` also take the path of a repository.
 - `status` says when a repository has no remote, instead of IN SYNC.
+- `install` says when it replaces another repository, and `doctor` names repositories inside yours and updates that could not be installed.
+- `resolve` takes submodules along, and `undo | head` finishes what it began.
 - `AUTO_TIDY` works without setting a threshold: it squashes from 3 unpushed commits on.
 - `release` pushes commit and tag together or takes both back, and moves the notes under "Unreleased" into the new version.
 
@@ -57,6 +64,8 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - Each failure is reported once, then again after 6 hours, with one message when it is over. Credentials are masked in all messages.
 
 ### Performance
+- While nothing changes, the daemon starts no process at all. Before, it was about 50 every three seconds.
+- A file that git ignores and that changes all the time no longer keeps a CPU core busy.
 - 2000 changed files are committed in about 5 seconds instead of 59, and the open dashboard uses about 1% of a CPU core instead of 10 to 17%.
 
 ### Tests

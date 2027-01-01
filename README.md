@@ -50,9 +50,11 @@ syncalibur doctor    # check the installation
 ```
 
 - A folder that is not a git repository yet becomes one. Your home folder and `/` are refused.
+- The service is for one repository; installing another one replaces it. For more than one, see [Several repositories](#several-repositories).
+- In a container without systemd, cron or a desktop, nothing starts it after a restart. Run `syncalibur start` from your start script.
 - Without a remote, commits stay on your computer. Add one with `git remote add origin <url>`.
-- Updates: Syncalibur follows its own `main` branch. It builds and tries a new version before it switches over, and keeps the old one if that fails. `SYNCALIBUR_SELF_AUTO_UPDATE="false"` turns this off; then run the installer again to update.
-- `syncalibur uninstall` stops it and removes the service. Your repositories stay as they are. To remove the program too, delete `~/Syncalibur` and `~/.local/bin/syncalibur`.
+- Updates: Syncalibur follows its own `main` branch. It builds and tries a new version before it switches over, and keeps the old one if that fails. `SYNCALIBUR_SELF_AUTO_UPDATE="false"` turns this off; then run the installer again to update. `syncalibur doctor` says why an update was not installed.
+- `syncalibur uninstall` stops it and removes the service. Daemons started with `fleet start` keep running; stop them first with `syncalibur fleet stop`. Your repositories stay as they are. To remove the program too, delete `~/Syncalibur`, `~/.local/bin/syncalibur` and `~/.local/share/bash-completion/completions/syncalibur`.
 
 ### Requirements
 
@@ -71,11 +73,11 @@ syncalibur doctor    # check the installation
 | :--- | :--- | :--- |
 | **What it does** | Commits and pushes. Takes nothing from the remote on its own. | Commits and pushes, and pulls new remote commits every 45 seconds. |
 | **Good for** | One machine per repository, notes, backups, deploy mirrors | Laptop and server, home and office, a small team |
-| **If the remote has new commits** | The push is refused and you get an alert. `syncalibur pull` takes them in once. | They are pulled and combined with yours. |
+| **If the remote has new commits** | The push is refused and you get an alert. `syncalibur pull` takes them in once, and commits your saved edits first. | They are pulled and combined with yours. |
 | **In a repository's `.syncalibur`** | `BIDIRECTIONAL=false` | `BIDIRECTIONAL=true` |
 | **For all, in `syncalibur.env`** | `SYNCALIBUR_BIDIRECTIONAL="false"` | `SYNCALIBUR_BIDIRECTIONAL="true"` (default) |
 
-In both directions a commit is made when nothing has changed for 5 seconds, and pushed after 5 more, so that several quick commits go out together. Both times [can be changed](#configuration). Syncalibur never force-pushes.
+In both directions a commit is made when nothing has changed for 5 seconds, and pushed after 5 more, so that several quick commits go out together. If you never stop writing, it happens once a minute. These times [can be changed](#configuration). Syncalibur never force-pushes.
 
 ### How two-way sync takes in remote commits
 
@@ -109,7 +111,7 @@ git remote set-url --add --push all git@github.com:you/notes.git
 git remote set-url --add --push all git@gitlab.com:you/notes.git
 ```
 
-They are pushed one after another. If one is down, the others still get the commits, and it catches up later. Pulls come from `origin`.
+They are pushed one after another. If one is down or refuses, the others still get the commits, and it catches up later. Pulls come from `origin`.
 
 ---
 
@@ -119,12 +121,13 @@ A file that is held back stays on your disk and is not committed. All other file
 
 | Held back | Examples | How to sync it anyway |
 | :--- | :--- | :--- |
-| **Sensitive names** | `.env`, `prod.env`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `*.tfstate`, `.npmrc`, `*.bak` | `SYNCALIBUR_SENSITIVE_PATTERNS`, or shields off |
-| **Files with a password or key in them** | tokens of GitHub, AWS, OpenAI, Slack, Stripe and others, private keys, passwords in URLs, long random values | shields off |
+| **Sensitive names** | `.env`, `prod.env`, `*.pem`, `*.key`, `id_rsa*`, `credentials.json`, `*.tfstate`, `.npmrc`, `*.bak` | shields off; for names like `prod.env` and `*.bak` also `SYNCALIBUR_SENSITIVE_PATTERNS` |
+| **Files with a password or key in them** | tokens of GitHub, AWS, OpenAI, Slack, Stripe and others, private keys, passwords in URLs, generated passwords, long random values | shields off |
 | **Half-written code, conflict markers** | an open bracket or string, `<<<<<<<` | `SYNCALIBUR_PROTECT_SYNTAX="false"` for the syntax check, or shields off |
 | **Images, PDFs and other binary files** | `*.png`, `*.jpg`, most `*.pdf` | `SYNCALIBUR_SYNC_BINARY="true"` |
 | **Archives, programs, databases** | `*.zip`, `*.exe`, `*.sqlite` | `SYNCALIBUR_BINARY_PATTERNS` |
 | **Files over 50 MiB** | | `SYNCALIBUR_MAX_FILE_SIZE_MB` |
+| **Git repositories inside yours** | a cloned project in a subfolder | remove its `.git` folder, or make it a submodule |
 
 **Images and other binary files are not synced by default.** If your notes contain pictures, set `SYNCALIBUR_SYNC_BINARY="true"` in `syncalibur.env` and run `syncalibur restart`.
 
@@ -140,6 +143,8 @@ Turning the shields off turns off the secret scan, the list of sensitive names a
 
 - **The scan is a safety net, not a guarantee.** Short passwords, passwords made of words, and plain hex strings can get through. Keep secrets out of the repository, and use `.gitignore`.
 - It looks at exactly what gets committed. If the scan can't run, nothing is committed.
+- A key that the last commit of a file already has doesn't hold back later edits of that file. If a real one got out, replace it at its provider: taking it out of the file is not enough.
+- If you move a file and its new name is held back, your other computers keep the old file.
 - Templates such as `.env.example` pass, and so do documented example keys and placeholders.
 - The syntax check knows Go, Python, JavaScript, TypeScript, JSX, Java, Kotlin, Scala, C, C++, C#, Rust, Swift, Ruby, PHP, Lua, shell scripts, SQL, CSS, JSON, YAML, Terraform and Dockerfiles. A file whose last committed version already fails the check is not held.
 
@@ -191,7 +196,7 @@ Without `--local` the mode is written to the repository's `.syncalibur`. That fi
 syncalibur hook install
 ```
 
-This adds a git hook that runs the same check on every `git commit` and stops it if a staged file has a problem. It needs no daemon. A hook you have already is kept and runs first; `syncalibur hook uninstall` puts everything back.
+This adds a git hook that runs the same check on every `git commit` and stops it if a staged file has a problem. It needs no daemon. A second hook suggests a commit message. A hook you have already is kept and runs first; `syncalibur hook uninstall` puts everything back.
 
 ### Pull requests
 
@@ -225,13 +230,13 @@ When syncing fails, a terminal window opens with the details. For messages on yo
 
 ## 📖 CLI Command Reference
 
-A command is about the repository you are in, or the one you name: `syncalibur status ~/notes`. `install`, `start`, `stop`, `restart` and `uninstall` are about the installed one.
+A command is about the repository you are in, or the one you name: `syncalibur status ~/notes`. `install`, `uninstall` and, without a path, `start`, `stop` and `restart` are about the installed one.
 
 ```text
 Save and sync:
   save | push [msg]         Commit what is safe to commit, pull, push
                               -m <msg>, --tidy (squash first), --no-shield (skip the checks once), --dry-run
-  commit [msg]              Commit only, no push
+  commit [msg]              Commit only, no push (same options, without --tidy)
   pull                      Get the remote's new commits, without overwriting your work
   sync                      Ask the running daemon to sync now
   pause | resume            Stop and restart auto-sync without stopping the daemon
@@ -266,7 +271,7 @@ Look:
 
 Service:
   install [path]            Watch a repository and start with the system
-  start | stop | restart    Control the daemon of the installed repository
+  start | stop | restart    The daemon of the installed repository, or of [repo path]
   fleet <command>           Several repositories: status, add <path>, remove <path>, scan [dir], start, stop
   uninstall                 Stop and remove the service
   version                   Print the version
@@ -308,7 +313,7 @@ Everybody who can push can change this file. So it can set the mode, direction, 
 
 A bash script (`syncalibur.sh`) is the command and the daemon. It calls git, waits for file changes, and commits, pulls and pushes. A small Go program (`cmd/syncalibur-engine`, standard library only) scans for secrets and syntax errors, writes commit messages and draws the dashboards. It is built on your machine during the installation.
 
-On a small Linux test machine, with a repository of a few files, the idle daemon used about 2% of one CPU core and 17 MB of memory. An edit reached the remote after about 11 seconds, most of it the two waiting times above.
+On a small Linux test machine, with a repository of a few files, the idle daemon used about 1% of one CPU core in a two-way repository, less in a one-way one, and 17 MB of memory. While nothing changes it starts no process, except for looking at the remote. An edit reached the remote after about 11 seconds, most of it the two waiting times above.
 
 The log and all state are in the repository's `.git` folder (`syncalibur.*`), so they are never committed.
 
@@ -316,7 +321,7 @@ The log and all state are in the repository's `.git` folder (`syncalibur.*`), so
 
 - `go test ./...` covers the engine: secret and syntax scan, file lists, commit messages, dashboards, releases.
 - The scripts in `tests/` run the real program in throwaway home folders with local remotes: `commit.sh` (what gets committed), `sync.sh` (pull, push, the daemon), `cli.sh` (each command), `lifecycle.sh` (start, stop, services, fleet), `install.sh` (the installer) and `e2e.sh` (two machines and one remote, with crashes and conflicts).
-- They run on Linux and macOS. Windows is supported, but the shell tests don't run there.
+- They run on Linux. The CI also runs them on macOS, but a failure there doesn't block a change yet. Windows is supported, but the shell tests don't run there.
 
 ---
 

@@ -108,7 +108,7 @@ kbd {
   margin: 0 auto;
   padding: 64px 32px;
 }
-.kicker { margin: 0 0 24px; color: var(--text-2); font: 400 13px/1 var(--mono); }
+.kicker { margin: 0 0 24px; color: var(--text-2); font: 400 13px/1.5 var(--mono); }
 .sig { color: var(--sync); }
 h1, h2 { font-family: var(--serif); font-weight: 400; margin: 0; }
 h1 { font-size: 68px; line-height: 1.04; letter-spacing: -0.03em; max-width: 12ch; }
@@ -342,5 +342,6 @@ thead th.us { color: var(--gold-ink); }
 @media (scripting: none) {
   .sketch .ink, .sketch .ink.dash { stroke-dashoffset: 0; opacity: 1; }
   .sketch .dots circle, .sketch .hand text { opacity: 1; transform: none; }
-  #demo .plate, #watch .plate, .copy { display: none; }
+  #demo .plate, #watch .plate, .copy, .tabs { display: none; }
+  .cmd[data-panel][hidden] { display: flex; }
 }

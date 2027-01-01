@@ -43,7 +43,7 @@ Process tree: service or `start` → `bin/syncalibur daemon-exec syncalibur.sh r
 
 ## 3. Which repository, which setting
 
-A command is about one repository, decided once at the start (`resolve_command_repo`), before any state path is derived: a path argument, else the repository of the current folder, else `SYNCALIBUR_REPO_PATH`. `install`, `uninstall`, `start`, `stop`, `restart`, `run` and `fleet` always mean the configured one. If the watched path is a subfolder, `SCOPE` is that subfolder and only it is committed.
+A command is about one repository, decided once at the start (`resolve_command_repo`), before any state path is derived: a path argument, else the repository of the current folder, else `SYNCALIBUR_REPO_PATH`. `install`, `uninstall`, `run` and `fleet` always mean the configured one, and so do `start`, `stop` and `restart` without a path. Texts that tell the user how to start the daemon use `start_command`, which adds the path when it is needed. If the watched path is a subfolder, `SCOPE` is that subfolder and only it is committed.
 
 **Config order:** environment, then `syncalibur.env` (or the file in `SYNCALIBUR_CONFIG`), then the default. Keys in the repository's own file (`.syncalibur`, else `.syncalibur.env`, else `syncalibur.env` in its root) win over all of these, but only the keys in `REPO_CONFIG_KEYS` are accepted there, because everybody who can push can change that file. `REMOTE` must name an existing remote; `SENSITIVE_PATTERNS` are added to the user's and `MAX_FILE_SIZE_MB` counts only when it is smaller. Files are parsed line by line, never sourced. A key that is there twice: the first line counts, in a repository's file the last one.
 
@@ -55,9 +55,14 @@ A command is about one repository, decided once at the start (`resolve_command_r
 
 Each cycle: self-update check → pause, detached HEAD or git busy? → mode → pull (`safe_bidirectional_sync`) → look at the files → commit (`commit_changes`) → push (`push_changes`) → wait for a file event or `POLL_INTERVAL`.
 
-- Events only make it faster. Every cycle that did something is followed by another look, and every 15 seconds there is a full check.
+- Events only make it faster. Every cycle that did something is followed by another look, and there is a full check every 60 seconds while the permanent `inotifywait` runs, otherwise every 15.
+- One `inotifywait -m` lives as long as the daemon and writes into a pipe on fd 8 (bash 4 and newer, whole repositories only; otherwise one is started for each wait). `wait_for_work` starts no process as long as `read_marks` (HEAD, branch, config files, fleet list) and the trigger files stay the same. Keep it that way: there may be a daemon for each of twenty repositories.
+- `noop_looks`: events that lead to nothing (an ignored log file) are answered less and less often.
+- Nothing is committed until `recover_interrupted_sync` has succeeded: until then the files may be half of a pull.
 - The snapshot is taken before the commit, so an edit made during it counts as new.
-- `wait_for_quiet` waits for `DEBOUNCE_WAIT` quiet seconds, at most `MAX_DEBOUNCE`. A push waits `BURST_COOLDOWN` seconds after the last commit.
+- `wait_for_quiet` waits for `DEBOUNCE_WAIT` quiet seconds, at most `MAX_DEBOUNCE`. A push waits `BURST_COOLDOWN` seconds after the last commit, at most `MAX_DEBOUNCE` after the first.
+- `undo` writes the pause file before it moves `HEAD`, so the daemon looks at that file once more right before it commits.
+- All times are forgotten when the clock was set back.
 - A blocked pull (`PULL_BLOCKED=1`) stops pushing, not committing.
 - Ten minutes on a detached HEAD or a busy repository raise one alert.
 - The loop runs with `9>&-`, so that children never inherit the instance lock. Slow commands go through `run_captured`, `net_git` or `run_with_timeout`, so that a stop signal works at once.
@@ -71,7 +76,9 @@ Each cycle: self-update check → pause, detached HEAD or git busy? → mode →
 
 A commit is only made on the `HEAD` and branch the copy was made from (`head_moved`, checked again after the message is written); otherwise the rest waits for the next round.
 
-Held back by the shell (`block_reason`): sensitive names (`matches_sensitive`: a pattern without wildcards also counts as part of a name, except in `.md` files), `BINARY_PATTERNS`, size limit, null bytes in the first 8000 bytes (unless `SYNC_BINARY=true`; UTF-16 is text). `shield off` skips the scan and the sensitive names, not the other three.
+Held back by the shell (`block_reason`): sensitive names (`matches_sensitive`: a pattern without wildcards also counts as part of a name, except in `.md` files), `BINARY_PATTERNS`, size limit, null bytes in the first 8000 bytes (unless `SYNC_BINARY=true`; UTF-16 is text), and git repositories that are no submodule (`blocked_link`, `list_blocked`). `shield off` skips the scan and the sensitive names, not the others.
+
+`hold_moved_files`: when a file was moved and its new name is held back or blocked, the deletion waits too. Otherwise the other computers would lose the file.
 
 `commit_changes [message]` returns 0 = committed something, 2 = nothing to commit, 1 = failed or the scan could not run. It sets `QUARANTINED`, `HELD` and `SKIPPED_PATHS`. With a message everything goes into one commit. All commit paths go through it.
 
@@ -79,15 +86,16 @@ Held back by the shell (`block_reason`): sensitive names (`matches_sensitive`: a
 
 - Signatures and credential assignments run on all content of every file. Only the entropy guess (tokens of 24 characters or more, 4.4 bits per character or more, not word-like) skips comments, test files, lock files and generated bundles. In documents it only looks at the value of a credential assignment.
 - Plain hex, UUIDs, paths, URLs, placeholders and documented example keys pass. `*.example`, `*.sample`, `*.template`, `*.dist`, `*.default` and `*.skel` are not judged by name.
+- `forgiveKnownTokens`: a token that the committed version of the file has does not hold back an edit.
 - Reports name the kind and the line and never contain the secret.
 
 ### Syntax gate
 
-A false hold is worse than a missed typo, so anything uncertain passes. Go, JSON, YAML, CSS, SQL and Dockerfiles are checked by our own code or Go's parser; Python, JavaScript, Ruby, PHP and shell by their interpreter through stdin, when it is installed; the rest by a bracket check. Nothing in the repository is executed or written. A file whose committed version fails the same check is not held. Parsers stop after 20 seconds, the secret scan always completes.
+A false hold is worse than a missed typo, so anything uncertain passes. Go, JSON, YAML, CSS, SQL and Dockerfiles are checked by our own code or Go's parser; Python, JavaScript, Ruby, PHP and shell by their interpreter through stdin, when it is installed; the rest by a bracket check. Nothing in the repository is executed or written. A file whose committed version fails the same check is not held. Syntax that is newer than the installed Python, Node or PHP (`newerSyntax`) gets the bracket check, in PHP none. Parsers stop after 20 seconds, the secret scan always completes.
 
 ### DevOps lint
 
-Checks for Kubernetes, Dockerfile and Terraform exist in `main.go`, but they are advisory and only run when `SYNCALIBUR_MODE=devops` (or `infra`, `k8s`) is in the environment. There is no such mode any more, so in normal use they don't run.
+Checks for Kubernetes, Dockerfile and Terraform exist in `main.go`, but they are advisory. Only `syncalibur doctor` runs them ("DevOps Hints").
 
 ## 6. Pull and push
 
@@ -100,13 +108,15 @@ Checks for Kubernetes, Dockerfile and Terraform exist in `main.go`, but they are
 - `paths_in_the_way`: uncommitted, untracked and ignored files are never overwritten.
 - A force-push on the remote is followed; the old tip goes to `refs/syncalibur/before-rewrite/`.
 - `begin_history_change` marks an operation in `syncalibur.merging`; `recover_interrupted_sync` undoes it after a crash. It never touches an operation the user started.
+- `undo_half_move`: git can stop halfway through the files of a pull (stopped, full disk). Only files that are gone, or equal to the new version or its beginning, are put back; everything else was saved by somebody and stays. Until that has worked the mark stays, and nothing is committed.
 - A conflict only in `.syncalibur` is merged key by key (`merge_config`).
 - `resolve` with a side merges, takes that side for the clashing files only, commits and pushes.
 
 **Push** (`push_changes`); returns 0 = everywhere, 1 = failed, 3 = offline, 4 = no remote.
 
 - Remote: `SYNCALIBUR_REMOTE`, else `all`, else `origin`, else the first. With `all`, pulls come from `origin`.
-- Several push URLs are pushed one after another, the one we pull from first, each with its own `refs/syncalibur/pushed/` ref.
+- Several push URLs are pushed one after another, the one we pull from first, each with its own `refs/syncalibur/pushed/` ref. While the others wait for their next try (`MIRROR_BEHIND`), new commits still go to the first.
+- `FETCH_LIMIT` and `PUSH_LIMIT` grow when git takes too long and go back after a quick one. HTTPS that sends nothing for 180 seconds is cut off (`GIT_HTTP_LOW_SPEED_TIME`).
 - A protected branch (`GH006`) goes to `sync/auto-<time>` with a pull request (`gh` or `glab`).
 - An HTTP error or a refused login is a failure, not "offline". The network probe only saves time: after 5 minutes of "unreachable" the real command is tried anyway.
 
@@ -130,7 +140,9 @@ Checks for Kubernetes, Dockerfile and Terraform exist in `main.go`, but they are
 | `.noshield` | Shields off for this repository |
 | `.sync`, `.upd` | Triggers: sync now, look for an update |
 | `.offline`, `.probe.*`, `.auth` | Offline mark, probe results, cached login check |
-| `.merging`, `.commit/`, `.update-problem` | History change in progress, work folder and lock of `commit_changes`, last self-update problem |
+| `.merging` | History change in progress: `kind\|epoch\|HEAD\|branch\|pid\|start\|target commit` |
+| `.undo/`, `.undo-files`, `.recover/` | Undoing a pull that was cut off: work folder, files that are being put back, lock |
+| `.commit/`, `.update-problem` | Work folder and lock of `commit_changes`, last self-update problem |
 
 Refs under `refs/syncalibur/`: `timeline/` (newest 50 commits), `redo-*`, `checkpoint-*`, `backup-HEAD-*` (tidy), `backup-resolve-*`, `pre-pull`, `rescue`, `before-rewrite/`, `pushed/`, `upstream/`, `pr/`.
 
@@ -160,7 +172,7 @@ Git config: `syncalibur.mode`, `syncalibur.<remote>.seenurl`.
 - The home folder, `/` and folders above home are refused (`is_too_broad_to_watch`; `install --force` overrides).
 - Self-update follows the branch of the clone (normally `main`) every `SELF_CHECK_INTERVAL` seconds: fetch, build the new engine aside, run it, fast-forward, replace, reload in the same process. If the clone has commits of its own, or the build fails, the running version stays.
 - `syncalibur release` works in any repository: it counts from the last `vX.Y.Z` tag, writes the changelog, commits, tags and pushes commit and tag together or takes both back. In this repository it also updates the version in `main.go`, `syncalibur.sh` and `site/`.
-- The changelog section of a release is generated from the commit subjects and goes above the newest `## [vX.Y.Z]`. A `## [Unreleased]` section is not taken into it: it stays on top. Move its text into the new version by hand.
+- The changelog section of a release is generated from the commit subjects and goes above the newest `## [vX.Y.Z]`. A `## [Unreleased]` section moves to the top of the new version.
 - `.github/workflows/release.yml` (started by hand) does this, then builds the engine for six platforms.
 
 ## 9. Tests

@@ -93,6 +93,7 @@
     <p class="ch-num">Plate I</p>
     <h2>One repository, two machines</h2>
     <p class="ch-lede">A laptop and a VPS share <code>origin/main</code>. Watch a one-way push, a two-way sync where both commit at the same time, and a conflict on the same line. The waiting is shortened; the log lines are the real ones.</p>
+    <noscript><p class="ch-lede">This demo needs JavaScript.</p></noscript>
   </header>
 
   <div class="plate">
@@ -103,7 +104,7 @@
         <button type="button" class="btn btn-small" data-run="oneway" aria-pressed="false">One-way push</button>
         <button type="button" class="btn btn-small" data-run="clean" aria-pressed="false">Two-way sync</button>
         <button type="button" class="btn btn-small" data-run="clash" aria-pressed="false">Simulate a conflict</button>
-        <button type="button" class="btn btn-small btn-ghost" data-pause aria-pressed="false">Pause</button>
+        <button type="button" class="btn btn-small btn-ghost" data-pause>Pause</button>
       </div>
     </div>
 
@@ -139,6 +140,7 @@
     <p class="ch-num">Plate II</p>
     <h2>Watch it work</h2>
     <p class="ch-lede"><code>syncalibur watch</code> shows one repository live: the push lane, the pull lane when two-way is on, and what the daemon does. Try it here, with the keys <kbd>s</kbd>, <kbd>p</kbd> and <kbd>q</kbd> or the buttons. Two-way ends in a conflict: quit, then type <code>syncalibur resolve</code>. The repository is made up; the answers are copied from the real commands.</p>
+    <noscript><p class="ch-lede">This demo needs JavaScript.</p></noscript>
   </header>
 
   <div class="plate shell">
@@ -167,7 +169,7 @@
   <header class="ch-head">
     <p class="ch-num">Chapter II</p>
     <h2>Commit, push, and pull if you want</h2>
-    <p class="ch-lede">In both directions, a commit is made five seconds after your last edit and pushed after five more. Two-way repositories also run these four steps, every 45 seconds or right away with <code>syncalibur pull</code>.</p>
+    <p class="ch-lede">In both directions, a commit is made five seconds after your last edit and pushed after five more. Two-way repositories also run these four steps, every 45 seconds or right away with <code>syncalibur save</code>.</p>
   </header>
   <figure class="sketch" tabindex="0" role="img" aria-label="Commit graph: a laptop commits twice while the VPS pushes one commit; Syncalibur checks the merge in memory, replays the laptop commits on top and pushes">
     <svg viewBox="0 0 960 320" aria-hidden="true">
@@ -292,7 +294,7 @@
   <ol class="rules">
     <li><span class="step-n">1</span><p>Force-push over another machine's commits</p></li>
     <li><span class="step-n">2</span><p>Overwrite a file you have not committed</p></li>
-    <li><span class="step-n">3</span><p>Push a file it knows is secret, unless you turn the shield off</p></li>
+    <li><span class="step-n">3</span><p>Commit a new password or key it found, unless you turn the shield off</p></li>
     <li><span class="step-n">4</span><p>Push by itself in a repository you set to <code>manual</code></p></li>
   </ol>
 </section>

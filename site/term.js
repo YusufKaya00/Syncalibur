@@ -125,7 +125,6 @@ if (plate) {
     keyBtns.forEach((b) => { b.hidden = (b.dataset.key === "watch") === watching; });
     if (pauseKeyBtn) {
       pauseKeyBtn.textContent = st.paused ? "Resume" : "Pause";
-      pauseKeyBtn.setAttribute("aria-pressed", String(st.paused));
     }
     scroller.scrollTop = watching ? 0 : scroller.scrollHeight;
   }
@@ -320,7 +319,7 @@ if (plate) {
     for (const f of held) {
       out.push(f.kind === "secret"
         ? log("err", `⛨ [SECRET SHIELD] Quarantined '${f.path}' (credential detected; excluded from commit, other files keep syncing)`)
-        : log("warn", `▲ [SYNTAX HOLD] '${f.path}' looks unfinished (3: expected '}'); holding it back, other files keep syncing`));
+        : log("warn", `▲ [SYNTAX HOLD] '${f.path}' looks unfinished (line 3: expected '}'); holding it back, other files keep syncing`));
     }
     if (good.length) {
       const msg = words.join(" ") || "feat(limit): update Rate() (+1/-1)";
@@ -351,9 +350,8 @@ if (plate) {
     const secret = st.dirty.filter((f) => f.kind === "secret"), broken = st.dirty.filter((f) => f.kind === "syntax");
     const staged = st.undone.length ? 1 : 0;
     const out = [...inspect];
-    if (secret.length) out.push(span("err", "⛨ QUARANTINED FILES (1)"), "  ✕ api/keys.py", ...(broken.length ? [""] : []));
-    if (broken.length) out.push(span("warn", "▲ SYNTAX / CONFLICT ERRORS DETECTED (1)"), "  ✕ api/half.go", "    › api/half.go:3: expected '}'");
-    if (secret.length) out.push("    › api/keys.py: GitHub token, line 1, ghp_…A2");
+    if (secret.length) out.push(span("err", "⛨ QUARANTINED FILES (1)"), "  ✕ api/keys.py: GitHub token, line 1, ghp_…A2", ...(broken.length ? [""] : []));
+    if (broken.length) out.push(span("warn", "▲ SYNTAX / CONFLICT ERRORS DETECTED (1)"), "  ✕ api/half.go:3: expected '}'");
     if (!secret.length && !broken.length) out.push(`  ⛨ Secret Shield : ${span("ok", "Clean")}`, `  ▲ Syntax Hold   : ${span("ok", "Valid")}`);
     out.push(`  ✦ Working Tree  : ${st.dirty.length + staged} changed file(s)`, ...(staged ? ["    • M  api/limit.go"] : []), ...st.dirty.map((f) => `    • ${f.isNew ? "??" : " M"} ${f.path}`));
     if (st.dirty.length + staged) out.push(`  ✦ Proposed Msg  : chore: auto-sync (${time(1)})`);
@@ -375,7 +373,7 @@ if (plate) {
     return [
       "",
       note("  ╭" + "─".repeat(70) + "╮"),
-      `${note("  │")}  ${span("gold", pad(`S Y N C A L I B U R ${VERSION}  •  Zero-Data-Loss Git Sentinel`, 68))}${note("│")}`,
+      `${note("  │")}  ${span("gold", pad(`S Y N C A L I B U R ${VERSION}  •  Git Autopilot, One Way or Both`, 68))}${note("│")}`,
       note("  ╰" + "─".repeat(70) + "╯"),
       line("Status", st.paused ? span("warn", "▲ PAUSED (PID 4211 • continue with 'syncalibur resume')") + "  •  Go Engine + inotifywait"
         : span("ok", "● ONLINE (PID 4211)") + " [syncalibur • CPU 0.0% • RAM 10.0 MB]  •  Go Engine + inotifywait"),
