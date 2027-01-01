@@ -3486,6 +3486,7 @@ installed_version_id() {
 # Starts the daemon again with the script that is on disk now, in the same process (the supervisor stays the same)
 reload_daemon() {
   stop_self_update
+  stop_watcher
   trap - EXIT INT TERM
   cd / || true
   exec -a syncalibur bash "${SCRIPT_PATH}" run
@@ -3702,6 +3703,123 @@ watcher_failed() {
   nap "${POLL_INTERVAL}"
 }
 
+# One inotifywait for as long as the daemon runs: starting it for every wait costs a walk over all folders, and between
+# two of them nobody watches. It writes a line for each event into a pipe that only the daemon has open (fd 8).
+WATCHER_PID="" WATCHER_READY=0 WATCHER_TEXT=""
+start_watcher() {
+  local pipe="${GIT_DIR}/syncalibur.events.$$"
+  [[ -z "${WATCHER_PID}" ]] || return 0
+  # Not for a subfolder: when it is deleted and comes back, nobody would watch the new one. macOS' bash 3.2 can't wait
+  # for a line and say whether one came.
+  (( BASH_VERSINFO[0] >= 4 )) && [[ "${SCOPE}" == "." && -n "${DAEMON_RUNNING:-}" ]] || return 1
+  mkfifo -m 600 "${pipe}" 2>/dev/null || return 1
+  { exec 8<> "${pipe}"; } 2>/dev/null || { rm -f "${pipe}"; return 1; }
+  rm -f "${pipe}"
+  WATCHER_READY=0 WATCHER_TEXT=""
+  inotifywait -m -r --format x -e modify,close_write,move,create,delete,attrib --exclude "$1" -- . >&8 2>&1 8>&- &
+  WATCHER_PID=$!
+}
+
+stop_watcher() {
+  [[ -n "${WATCHER_PID}" ]] || return 0
+  kill "${WATCHER_PID}" 2>/dev/null
+  WATCHER_PID="" WATCHER_READY=0
+  exec 8>&-
+}
+
+# Takes what is in the pipe already: one look at the files answers all of it
+drain_events() {
+  local line n=0
+  [[ -n "${WATCHER_PID}" ]] || return 0
+  while (( n < 20000 )) && read -r -t 0 -u 8 && IFS= read -r -t 1 -u 8 line; do
+    n=$(( n + 1 ))
+    [[ "${line}" == "Watches established"* ]] && WATCHER_READY=1
+  done
+  # The kernel's queue is as long as that. It may have lost a new folder, which then is not watched.
+  (( n < 16000 )) || stop_watcher
+}
+
+# wait_for_event <seconds>: 0 = something changed, 1 = nothing did
+wait_for_event() {
+  local line rc=0 left="$1" end=$(( SECONDS + $1 ))
+  while (( left > 0 )) && IFS= read -r -t "${left}" -u 8 line; do
+    case "${line}" in
+      "Setting up watches"*) ;;
+      "Watches established"*)
+        # Nobody saw what happened until now
+        WATCHER_READY=1
+        return 0
+        ;;
+      *)
+        [[ "${line}" == x ]] || WATCHER_TEXT="${WATCHER_TEXT: -1000}${line}"$'\n'
+        if (( WATCHER_READY )); then
+          drain_events
+          return 0
+        fi
+        ;;
+    esac
+    left=$(( end - SECONDS ))
+  done
+  if ! kill -0 "${WATCHER_PID}" 2>/dev/null; then
+    wait "${WATCHER_PID}" 2>/dev/null || rc=$?
+    while read -r -t 0 -u 8 && IFS= read -r -t 1 -u 8 line; do WATCHER_TEXT="${WATCHER_TEXT}${line}"$'\n'; done
+    stop_watcher
+    watcher_failed "${rc}" "${WATCHER_TEXT}"
+    return 0
+  fi
+  (( WATCHER_READY )) && WATCHER_ERRORS=0
+  return 1
+}
+
+# read_marks: everything besides the files that a cycle of the daemon goes by, in MARKS. Without starting a process.
+MARKS=""
+read_marks() {
+  local file text ref=""
+  MARKS=""
+  for file in "${GIT_DIR}/HEAD" ref "${GIT_COMMON_DIR}/config" "${GIT_DIR}/config.worktree" \
+    "${REPO_ROOT}/.syncalibur" "${REPO_ROOT}/.syncalibur.env" "${REPO_ROOT}/syncalibur.env" "${GIT_DIR}/syncalibur.noshield" \
+    "${FLEET_LIST_FILE}" "${CONFIG_FILE}"; do
+    [[ "${file}" == ref ]] && file="${GIT_COMMON_DIR}/${ref:-HEAD}"
+    text="-"
+    [[ -f "${file}" ]] && { IFS= read -r -d '' text < "${file}"; } 2>/dev/null
+    [[ -n "${ref}" ]] || ref="${text#ref: }" ref="${ref%$'\n'}"
+    MARKS="${MARKS}|${text}"
+  done
+}
+
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 402 )); then
+  read_clock() { printf -v CLOCK '%(%s)T' -1; }
+else
+  read_clock() { CLOCK="$(date +%s)"; }
+fi
+
+# wait_for_work <seconds> <marks>: 0 = a file changed, 1 = the time is up or something else has to be looked at. While
+# nothing happens it starts no process: there may be a daemon for each of twenty repositories.
+wait_for_work() {
+  local seconds="$1" marks="$2" waited=0 step begin id=""
+  read_clock
+  begin="${CLOCK}"
+  while (( waited < seconds )); do
+    [[ ! -f "${SYNC_TRIGGER_FILE}" && ! -f "${UPD_TRIGGER_FILE}" && ! -f "${PAUSE_FILE}" ]] || return 1
+    [[ ! -e "${GIT_DIR}/index.lock" && ! -e "${GIT_DIR}/MERGE_HEAD" && ! -e "${GIT_DIR}/rebase-merge" && ! -e "${GIT_DIR}/rebase-apply" ]] || return 1
+    [[ ! -e "${GIT_DIR}/CHERRY_PICK_HEAD" && ! -e "${GIT_DIR}/REVERT_HEAD" && ! -e "${GIT_DIR}/BISECT_LOG" ]] || return 1
+    [[ -z "${SYNCALIBUR_SUPERVISOR_PID:-}" ]] || kill -0 "${SYNCALIBUR_SUPERVISOR_PID}" 2>/dev/null || return 1
+    [[ "${SCRIPT_PATH}" -nt "${DAEMON_ID_FILE}" || "${GO_ENGINE_BIN}" -nt "${DAEMON_ID_FILE}" ]] && return 1
+    [[ . -ef "${REPO_ROOT}" ]] && { IFS= read -r id < "${DAEMON_ID_FILE}"; } 2>/dev/null && [[ "${id}" == "${DAEMON_ID}" ]] || return 1
+    read_marks
+    [[ "${MARKS}" == "${marks}" ]] || return 1
+
+    step=$(( seconds - waited < POLL_INTERVAL ? seconds - waited : POLL_INTERVAL ))
+    wait_for_fs_change "${step}" && return 0
+    waited=$(( waited + step ))
+    # The computer slept, or somebody set the clock
+    read_clock
+    (( CLOCK >= begin && CLOCK - begin < seconds )) || return 1
+  done
+  return 1
+}
+
+
 # wait_for_fs_change [seconds]: 0 = look at the files, 1 = the time passed without an event. Events only make things
 # faster: what the watcher misses is found by the daemon's own regular check.
 wait_for_fs_change() {
@@ -3712,6 +3830,10 @@ wait_for_fs_change() {
 
   case "${FS_WATCHER}" in
     inotifywait)
+      if start_watcher "^\.${ignored}"; then
+        wait_for_event "${timeout}"
+        return $?
+      fi
       # Relative to the repository, the current folder: the exclude pattern sees the path as given
       root="."
       [[ "${SCOPE}" == "." ]] || root="./${SCOPE}"
@@ -7671,6 +7793,7 @@ on_exit() {
   [[ -n "${NAP_PID}" ]] && kill "${NAP_PID}" 2>/dev/null
   stop_running_child
   stop_self_update
+  stop_watcher
   # After a slow stop the files may already belong to the next daemon
   owner="$(cat "${PID_FILE}" 2>/dev/null || true)"
   [[ "${owner}" == "$$" || "${owner}" == "${SYNCALIBUR_SUPERVISOR_PID:-$$}" ]] && rm -f "${PID_FILE}"
@@ -7683,6 +7806,7 @@ on_exit() {
 stop_daemon() {
   stop_running_child
   stop_self_update
+  stop_watcher
   rm -f "${GIT_DIR}/syncalibur.out.$$" "${GIT_DIR}/syncalibur.out.$$-update" "${GIT_DIR}/syncalibur.watch.$$" 2>/dev/null
   exit 0
 }
@@ -7820,8 +7944,9 @@ run_daemon() {
 
   local remote branch busy id_raw git_user git_email sys_ident ssh_cred gh_user gh_via gl_user gl_via now rc
   # look_again: check the files in this cycle (an event, or the last cycle did something). Without it they are still
-  # checked every FULL_CHECK seconds, so an edit can't stay unseen for long, whatever the daemon was doing.
-  local look_again=1 last_look=0 FULL_CHECK=15
+  # checked every full_check seconds, so an edit can't stay unseen for long, whatever the daemon was doing.
+  # noop_looks: so many events in a row had nothing to do with what is synced.
+  local look_again=1 last_look=0 full_check=15 cycle_marks="" noop_looks=0
   # idle_snapshot: files that can't be committed and were left alone; hold_snapshot: the last commit failed on these
   local idle_snapshot="" hold_snapshot="" next_hold_retry=0 hold_delay=15 snap commit_rc fs_event=1
   local push_pending=0 next_retry=0 retry_delay="${RETRY_BASE}" checked="" blocked_head="" force_sync=0 was_paused=1
@@ -7868,6 +7993,8 @@ run_daemon() {
       LAST_BI_SYNC_TS=0 STALLED_SINCE=0 last_look=0 next_retry=0 next_hold_retry=0 last_commit_ts=0 first_commit_ts=0
     fi
     last_cycle="${now}"
+    read_marks
+    cycle_marks="${MARKS}"
 
     # --- 0) Watch & auto-update Syncalibur's own repository ------------------
     sync_and_update_self_repo
@@ -7878,7 +8005,10 @@ run_daemon() {
     if [[ -f "${PAUSE_FILE}" ]]; then
       was_paused=1 look_again=1 checked="" idle_snapshot="" next_retry=0
       notice "▲  Paused by user. Run 'syncalibur resume' or press [p] in 'syncalibur status' to resume."
-      nap "${POLL_INTERVAL}"
+      for rc in 1 2 3 4 5; do
+        nap "${POLL_INTERVAL}"
+        [[ -f "${PAUSE_FILE}" && ! -f "${UPD_TRIGGER_FILE}" ]] || break
+      done
       continue
     fi
 
@@ -7935,7 +8065,9 @@ run_daemon() {
       else
         notice "⏸  Manual mode active (idle • on-demand quicksave only)."
       fi
-      wait_for_fs_change "${POLL_INTERVAL}" || true
+      (( noop_looks < 2 )) || nap "$(( noop_looks < POLL_INTERVAL ? noop_looks : POLL_INTERVAL ))"
+      drain_events
+      if wait_for_work 15 "${cycle_marks}"; then noop_looks=$(( noop_looks + 1 )); else noop_looks=0; fi
       continue
     fi
 
@@ -7951,15 +8083,18 @@ run_daemon() {
       look_again=1 checked=""
       continue
     fi
-    # The watcher did not run meanwhile
-    [[ "${last_pull}" == "${LAST_BI_SYNC_TS}" ]] || look_again=1
+    # Without a watcher that runs all the time nobody looked meanwhile
+    [[ "${last_pull}" == "${LAST_BI_SYNC_TS}" ]] || (( WATCHER_READY )) || look_again=1
     if (( was_offline )) && [[ ! -f "${OFFLINE_FLAG_FILE}" ]]; then next_retry=0; fi
 
     # --- 2) Stage & commit local file changes --------------------------------
     now="$(date +%s)"
-    if (( look_again || force_sync || now - last_look >= FULL_CHECK )); then
+    (( WATCHER_READY )) && full_check=60 || full_check=15
+    if (( look_again || force_sync || now - last_look >= full_check )); then
       look_again=0
       last_look="${now}"
+      noop_looks=$(( fs_event ? noop_looks + 1 : 0 ))
+      drain_events
       if has_changes_in_scope; then
         snap="$(snapshot)"
         if (( ! force_sync )) && [[ "${snap}" == "${idle_snapshot}" ]]; then
@@ -7983,6 +8118,7 @@ run_daemon() {
           commit_changes || commit_rc=$?
           case "${commit_rc}" in
             0)
+              noop_looks=0
               idle_snapshot="" hold_snapshot=""
               last_commit_ts="$(date +%s)"
               (( first_commit_ts )) || first_commit_ts="${last_commit_ts}"
@@ -8086,8 +8222,21 @@ run_daemon() {
     fi
     force_sync=0
 
+    # Until when is there nothing to do, unless something changes?
+    if (( wait_secs == POLL_INTERVAL && ! look_again )); then
+      now="$(date +%s)"
+      wait_secs=$(( last_look + full_check - now ))
+      [[ "${BIDIRECTIONAL_SYNC}" != "true" ]] || wait_secs=$(( LAST_BI_SYNC_TS + PULL_INTERVAL - now < wait_secs ? LAST_BI_SYNC_TS + PULL_INTERVAL - now : wait_secs ))
+      [[ "${SELF_AUTO_UPDATE}" != "true" ]] || wait_secs=$(( LAST_SELF_CHECK_TS + SELF_CHECK_INTERVAL - now < wait_secs ? LAST_SELF_CHECK_TS + SELF_CHECK_INTERVAL - now : wait_secs ))
+      [[ -z "${hold_snapshot}" ]] || wait_secs=$(( next_hold_retry - now < wait_secs ? next_hold_retry - now : wait_secs ))
+      (( ! push_pending || PULL_BLOCKED )) || wait_secs=$(( next_retry - now < wait_secs ? next_retry - now : wait_secs ))
+      (( wait_secs > POLL_INTERVAL )) || wait_secs="${POLL_INTERVAL}"
+    fi
+    # Something writes all the time, but nothing that is synced (an ignored log file)
+    (( noop_looks < 3 )) || nap "$(( noop_looks < POLL_INTERVAL ? noop_looks : POLL_INTERVAL ))"
+
     fs_event=0
-    if wait_for_fs_change "${wait_secs}"; then
+    if wait_for_work "${wait_secs}" "${cycle_marks}"; then
       fs_event=1
       look_again=1
     fi

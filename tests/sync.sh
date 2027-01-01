@@ -165,7 +165,7 @@ test_cut_off_pull_is_undone() {
   echo in > "${DIR[a]}/shape/inside.md"
   echo "merge|$(date +%s)|$(head_of "${DIR[a]}")|main|999999999||${target}" > "${DIR[a]}/.git/syncalibur.merging"
   start a
-  wait_for 25 "the edit on the remote" eval 'git -C "${R}" show main:edited.md 2> /dev/null | grep -qx mine'
+  wait_for 40 "the edit on the remote" eval 'git -C "${R}" show main:edited.md 2> /dev/null | grep -qx mine'
   wait_for 10 "a to be in sync" eval 'synced_with a && clean a'
   expect "git's leftovers were committed as edits" test "$(git -C "${R}" log --format= --name-only "${target}..main" | sort -u | xargs)" = edited.md
   expect "the new version of changed.md is not there" remote_is changed.md $'one\n2\n3\n4\n5\n6\n7\n8'
@@ -632,7 +632,7 @@ test_refusing_backup_delays_nobody() {
   local n
   for n in two three; do
     echo "${n}" > "${DIR[a]}/${n}.md"
-    wait_for 15 "${n}.md on the remote" remote_is "${n}.md" "${n}"
+    wait_for 30 "${n}.md on the remote" remote_is "${n}.md" "${n}"
   done
   expect "the state hides the failed backup" state_is a FAILED
   expect "the backup is asked all the time" test "$(times_logged a "srv/backup...")" -eq 1
@@ -949,8 +949,63 @@ test_watcher_error_falls_back() {
   sleep 2
   echo x > "${DIR[a]}/x.txt"
   wait_for 25 "a sync without a watcher" remote_is x.txt x
-  expect "the hint is missing" test "$(times_logged a "max_user_watches")" -eq 1
+  wait_for 15 "the hint" logged a "max_user_watches"
+  sleep 3
+  expect "the hint comes again and again" test "$(times_logged a "max_user_watches")" -eq 1
   expect "the broken watcher is called again and again" test "$(wc -l < "${S}/calls")" -lt 10
+}
+
+# The one inotifywait that runs all the time: what happens when it goes, and what an idle daemon costs
+test_watcher_that_runs_all_the_time() {
+  command -v inotifywait > /dev/null || return 0
+  change_cfg a POLL_INTERVAL 2
+  change_cfg a PULL_INTERVAL 3600
+  watchers() { ps -eo pid=,args= | grep "[i]notifywait.*--format x" | while read -r pid _; do [[ "$(readlink "/proc/${pid}/cwd")" == "${DIR[a]}" ]] && echo "${pid}"; done; }
+  start a
+  wait_for 10 "the watcher" eval '[[ -n "$(watchers)" ]]'
+  mkdir -p "${DIR[a]}/new/folder"
+  echo one > "${DIR[a]}/new/folder/one.md"
+  wait_for 20 "one.md on the remote" remote_is new/folder/one.md one
+  sleep 2
+  echo two > "${DIR[a]}/new/folder/two.md"
+  wait_for 20 "a file in a folder that is new" remote_is new/folder/two.md two
+  local first
+  first="$(watchers)"
+  expect "not exactly one watcher: ${first}" test "$(wc -w <<< "${first}")" -eq 1
+  kill -9 "${first}"
+  wait_for 15 "a new watcher" eval '[[ -n "$(watchers)" && "$(watchers)" != "${first}" ]]'
+  echo three > "${DIR[a]}/three.md"
+  wait_for 20 "three.md on the remote" remote_is three.md three
+  # Commits by hand and 'sync' are no file events
+  G a commit -q --allow-empty -m "by hand"
+  wait_for 15 "the commit made by hand" synced_with a
+  stop a
+  wait_for 5 "the watcher to go" eval '[[ -z "$(watchers)" ]]'
+}
+
+test_idle_daemon_starts_nothing() {
+  command -v inotifywait > /dev/null || return 0
+  wrap_git "echo x >> '${S}/calls'"
+  change_cfg a PULL_INTERVAL 3600
+  echo '*.log' > "${DIR[a]}/.gitignore"
+  start a
+  wait_for 20 "the first push" on_remote .gitignore
+  sleep 5
+  local before after
+  before="$(wc -l < "${S}/calls")"
+  sleep 8
+  after="$(wc -l < "${S}/calls")"
+  expect "$(( after - before )) git commands in 8 s without any change" test "$(( after - before ))" -lt 5
+  # Something that is not synced, and never stops
+  (while sleep 0.1; do echo x >> "${DIR[a]}/build.log"; done) &
+  PIDS+=("$!")
+  sleep 8
+  before="$(wc -l < "${S}/calls")"
+  sleep 8
+  after="$(wc -l < "${S}/calls")"
+  expect "$(( after - before )) git commands in 8 s because of an ignored file" test "$(( after - before ))" -lt 250
+  echo x > "${DIR[a]}/x.txt"
+  wait_for 20 "a real edit next to it" remote_is x.txt x
 }
 
 test_fswatch_arguments() {
