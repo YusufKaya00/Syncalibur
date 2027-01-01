@@ -39,6 +39,13 @@ state_is() { [[ "$(cat "${DIR[$1]}/.git/syncalibur.push_state" 2> /dev/null)" ==
 times_logged() { grep -cF -- "$2" "$(log_of "$1")"; }
 no_operation() { [[ ! -e "${DIR[$1]}/.git/MERGE_HEAD" && ! -d "${DIR[$1]}/.git/rebase-merge" && ! -e "${DIR[$1]}/.git/syncalibur.merging" ]]; }
 
+# change_cfg <machine> <key> <value>: for a key that the sandbox sets already
+change_cfg() {
+  grep -v "^SYNCALIBUR_$2=" "${S}/$1.env" > "${S}/$1.env.new"
+  printf 'SYNCALIBUR_%s=%s\n' "$2" "$3" >> "${S}/$1.env.new"
+  mv "${S}/$1.env.new" "${S}/$1.env"
+}
+
 # wrap_git <shell code>: a git in front of the real one; the code sees the arguments and may exit or fall through
 wrap_git() {
   local real
@@ -127,6 +134,79 @@ test_interrupted_rebase_recovers() {
   expect "an operation is still open" no_operation a
 }
 
+# The power goes, or the service stops, while git writes the files of a pull
+test_cut_off_pull_is_undone() {
+  local text=$'1\n2\n3\n4\n5\n6\n7\n8' f target
+  seed changed.md "${text}"
+  seed edited.md "${text}"
+  seed untouched.md "${text}"
+  commit a gone/gone.md "${text}"
+  push a
+  G b pull -q
+  seed shape "${text}"
+  for f in changed.md edited.md untouched.md; do sed -i.bak 's/^1$/one/' "${DIR[b]}/${f}" && rm "${DIR[b]}/${f}.bak"; done
+  printf '%s\n' "${text}" > "${DIR[b]}/new.md"
+  printf '%s\n' "${text}" > "${DIR[b]}/half.md"
+  rm -r "${DIR[b]}/gone" "${DIR[b]}/shape"
+  mkdir "${DIR[b]}/shape"
+  echo in > "${DIR[b]}/shape/inside.md"
+  G b add -A
+  G b commit -qm "new version"
+  push b
+  G a fetch -q
+  target="$(G a rev-parse origin/main)"
+
+  head -c 9 "${DIR[b]}/changed.md" > "${DIR[a]}/changed.md"
+  printf '%s\nmine\n' "${text}" > "${DIR[a]}/edited.md"
+  cp "${DIR[b]}/new.md" "${DIR[a]}/new.md"
+  head -c 5 "${DIR[b]}/half.md" > "${DIR[a]}/half.md"
+  rm -r "${DIR[a]}/gone" "${DIR[a]}/shape"
+  mkdir "${DIR[a]}/shape"
+  echo in > "${DIR[a]}/shape/inside.md"
+  echo "merge|$(date +%s)|$(head_of "${DIR[a]}")|main|999999999||${target}" > "${DIR[a]}/.git/syncalibur.merging"
+  start a
+  wait_for 25 "the edit on the remote" eval 'git -C "${R}" show main:edited.md 2> /dev/null | grep -qx mine'
+  wait_for 10 "a to be in sync" eval 'synced_with a && clean a'
+  expect "git's leftovers were committed as edits" test "$(git -C "${R}" log --format= --name-only "${target}..main" | sort -u | xargs)" = edited.md
+  expect "the new version of changed.md is not there" remote_is changed.md $'one\n2\n3\n4\n5\n6\n7\n8'
+  expect "the edit lost what the other computer changed" grep -qx one "${DIR[a]}/edited.md"
+  expect "half.md is not whole" file_is a half.md "${text}"
+  expect "shape is not a folder" file_is a shape/inside.md in
+  expect "gone.md is back" gone a gone/gone.md
+  expect "an operation is still open" no_operation a
+}
+
+# A full disk: git stops halfway, and the files can't be put back either
+test_pull_that_fails_halfway() {
+  local text=$'1\n2\n3\n4\n5\n6\n7\n8' i
+  for i in 1 2 3 4 5 6; do seed "n${i}.md" "${text}"; done
+  for i in 1 2 3 4 5 6; do echo "new ${i}" >> "${DIR[b]}/n${i}.md"; done
+  G b commit -qam "new version"
+  push b
+  # The third file that is written does not work, and nothing after it
+  printf '#!/bin/sh\n[ -e "%s/full" ] || exec cat\necho x >> "%s/written"\n[ "$(wc -l < "%s/written")" -lt 3 ] && exec cat\nexit 1\n' "${S}" "${S}" "${S}" > "${S}/smudge"
+  chmod +x "${S}/smudge"
+  G a config filter.disk.smudge "${S}/smudge"
+  G a config filter.disk.clean cat
+  G a config filter.disk.required true
+  echo '*.md filter=disk' > "${DIR[a]}/.git/info/attributes"
+  touch "${S}/full"
+  local head
+  head="$(head_of "${DIR[a]}")"
+  start a
+  wait_for 20 "the pull to stop halfway" logged a "can't be put back yet"
+  expect "test setup: nothing was half done" not clean a
+  echo mine > "${DIR[a]}/mine.md"
+  holds_for 5 "half a pull was committed" test "$(head_of "${DIR[a]}")" = "${head}"
+  save a && die "'save' says it worked"
+  expect "'save' committed half a pull" test "$(head_of "${DIR[a]}")" = "${head}"
+  rm "${S}/full"
+  wait_for 25 "mine.md on the remote" remote_is mine.md mine
+  wait_for 10 "a to be in sync" eval 'synced_with a && clean a'
+  expect "git's leftovers were committed as edits" test "$(git -C "${R}" log --format= --name-only "$(head_of "${DIR[b]}")..main" | sort -u | xargs)" = mine.md
+  expect "n6.md is not the new one" file_is a n6.md "${text}"$'\nnew 6'
+}
+
 # Somebody's own rebase is none of our business
 test_user_rebase_left_alone() {
   seed s.md x
@@ -208,6 +288,24 @@ test_slow_fetch_gets_through() {
   push b
   start a
   wait_for 40 "b.md on a" file_is a b.md b
+}
+
+# One slow fetch must not give every later connection that hangs all that time
+test_fetch_limit_comes_down() {
+  wrap_git 'case " $* " in *" fetch "*) [[ ! -e "'"${S}"'/slow" ]] || sleep 7 ;; esac'
+  set_cfg a 'SYNCALIBUR_PUSH_TIMEOUT=4'
+  commit b b.md b
+  push b
+  touch "${S}/slow"
+  start a
+  wait_for 40 "b.md on a" file_is a b.md b
+  rm "${S}/slow"
+  commit b c.md c
+  push b
+  wait_for 20 "c.md on a" file_is a c.md c
+  mark a
+  touch "${S}/slow"
+  wait_for 15 "the short limit" logged_new a "No result after 4s"
 }
 
 test_pull_keeps_ignored_file() {
@@ -520,6 +618,26 @@ test_backup_url_catches_up() {
   expect "b.md missing on the backup" git -C "${S}/srv/backup.git" cat-file -e main:b.md
 }
 
+# A backup that refuses must not hold up the remote that the other computers pull from
+test_refusing_backup_delays_nobody() {
+  two_push_urls a
+  printf '#!/bin/sh\nexit 1\n' > "${S}/srv/backup.git/hooks/pre-receive"
+  chmod +x "${S}/srv/backup.git/hooks/pre-receive"
+  change_cfg a RETRY_BASE 90
+  change_cfg a RETRY_MAX 90
+  start a
+  echo one > "${DIR[a]}/one.md"
+  wait_for 20 "one.md on the remote" remote_is one.md one
+  wait_for 10 "the failed backup" logged a "Retrying the push in 90s"
+  local n
+  for n in two three; do
+    echo "${n}" > "${DIR[a]}/${n}.md"
+    wait_for 15 "${n}.md on the remote" remote_is "${n}.md" "${n}"
+  done
+  expect "the state hides the failed backup" state_is a FAILED
+  expect "the backup is asked all the time" test "$(times_logged a "srv/backup...")" -eq 1
+}
+
 test_diverged_backup_named() {
   two_push_urls a
   git clone -q "${S}/srv/backup.git" "${S}/k" 2> /dev/null
@@ -761,6 +879,48 @@ test_stalled_is_reported() {
   G a checkout -q main
   wait_for 10 "the alert to be cleared" not test -f "${DIR[a]}/.git/syncalibur.failure"
   expect "still PAUSED" not state_is a "PAUSED"
+}
+
+# Somebody who writes all day never leaves a gap as long as the cooldown
+test_steady_edits_are_pushed() {
+  change_cfg a BURST_COOLDOWN 10
+  set_cfg a 'SYNCALIBUR_MAX_DEBOUNCE=8'
+  start a
+  (while sleep 2; do echo x >> "${DIR[a]}/log.md"; done) &
+  PIDS+=("$!")
+  wait_for 30 "a push between the edits" on_remote log.md
+}
+
+# fake_clock: 'date' is ahead by the seconds in ${S}/ahead
+fake_clock() {
+  local real
+  real="$(command -v date)"
+  cat > "${HOME}/.local/bin/date" <<EOF2
+#!/bin/bash
+ahead="\$(cat "${S}/ahead")"
+[[ "\$*" == "+%s" ]] && { echo "\$(( \$("${real}" +%s) + ahead ))"; exit; }
+exec "${real}" "\$@"
+EOF2
+  chmod +x "${HOME}/.local/bin/date"
+}
+
+# A computer without a clock battery starts with a wrong time; every waiting time was counted from it
+test_clock_set_back() {
+  echo 10800 > "${S}/ahead"
+  fake_clock
+  change_cfg a BURST_COOLDOWN 4
+  start a
+  commit b b.md b
+  push b
+  wait_for 15 "b.md on a" file_is a b.md b
+  echo mine > "${DIR[a]}/mine.md"
+  wait_for 15 "the cooldown" logged a "Batching rapid edits"
+  echo 0 > "${S}/ahead"
+  wait_for 15 "mine.md on the remote" remote_is mine.md mine
+  G b pull -q
+  commit b c.md c
+  push b
+  wait_for 15 "c.md on a" file_is a c.md c
 }
 
 test_manual_mode_logs_once() {

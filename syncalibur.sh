@@ -228,7 +228,9 @@ run_captured() {
 net_git() {
   local limit="$1"
   shift
-  run_captured "${limit}" env LANGUAGE=en git "$@"
+  # A connection that died (sleep, another network) says nothing at all. ssh notices that by itself, https doesn't.
+  run_captured "${limit}" env LANGUAGE=en GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1}" \
+    GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-180}" git "$@"
 }
 
 detect_service_backend() {
@@ -2601,16 +2603,18 @@ pull_is_clear() {
 
 # fetch_branch <remote> <branch>: 0 = refs/remotes/<remote>/<branch> is fresh, 2 = the remote has no such branch, 3 = failed
 fetch_branch() {
-  local remote="$1" branch="$2" rc=0 reason details limit
+  local remote="$1" branch="$2" rc=0 reason details limit started
   if ! check_network_liveness "${remote}"; then
     went_offline "${remote}" "${branch}"
     return 3
   fi
-  limit="${FETCH_LIMIT:-${PUSH_TIMEOUT}}"
+  limit="${FETCH_LIMIT:-${PUSH_TIMEOUT}}" started="${SECONDS}"
   net_git "${limit}" fetch -q -- "${remote}" "+refs/heads/${branch}:refs/remotes/${remote}/${branch}" || rc=$?
   if (( rc == 0 )) || grep -q "couldn't find remote ref" <<< "${RUN_OUTPUT}"; then
     network_result "${remote}" ok
     back_online
+    # A longer limit is for what really takes longer, not for the next connection that hangs
+    (( (SECONDS - started) * 2 >= PUSH_TIMEOUT )) || FETCH_LIMIT=""
     if [[ -n "${LAST_FETCH_ERROR}" ]]; then
       log "✓ '${remote}' can be read again."
       LAST_FETCH_ERROR=""
@@ -2711,9 +2715,10 @@ has_merges() { [[ -n "$(git rev-list --merges --max-count=1 HEAD "$@")" ]]; }
 tracked_files_clean() { git diff --quiet --ignore-submodules=dirty HEAD -- 2>/dev/null; }
 
 # Marks a merge, rebase or reset as ours, so that recover_interrupted_sync can clean up after a crash or power cut
+# begin_history_change <kind> <branch> [commit]: with <commit>, only the files and the branch move there, in one step
 begin_history_change() {
   git update-ref refs/syncalibur/pre-pull HEAD 2>/dev/null || true
-  atomic_write_file "${MERGE_MARKER_FILE}" "$1|$(date +%s)|$(git rev-parse HEAD)|$2|$$|$(process_start_id "$$")"
+  atomic_write_file "${MERGE_MARKER_FILE}" "$1|$(date +%s)|$(git rev-parse HEAD)|$2|$$|$(process_start_id "$$")|${3:-}"
 }
 
 end_history_change() { rm -f "${MERGE_MARKER_FILE}" 2>/dev/null || true; }
@@ -2765,6 +2770,109 @@ replay_commits() {
   REPLAY_TIP="${tip}"
 }
 
+# starts_like <path> <commit>: is the file the one of that commit, or the beginning of it?
+starts_like() {
+  local size
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  size="$(file_size_bytes "$1")"
+  git cat-file --filters "$2:$1" 2>/dev/null | head -c "${size}" | cmp -s - "$1"
+}
+
+# Did somebody save a folder where this file belongs, or a file where one of its folders belongs? git would delete that.
+path_is_taken() {
+  local path="$1"
+  [[ -d "${path}" && ! -L "${path}" ]] && return 0
+  while [[ "${path}" == */* ]]; do
+    path="${path%/*}"
+    [[ -d "${path}" ]] && return 1
+    [[ -e "${path}" || -L "${path}" ]] && return 0
+  done
+  return 1
+}
+
+# undo_half_move <old commit> <target>: git died while it was writing the files of <target> (stopped, full disk), and HEAD
+# never moved. What it had written would look like edits, and would be committed and pushed. A file goes back when it is
+# gone, or holds the new version or only the beginning of one; anything else was saved by somebody since and stays.
+# 1 = it can't be done yet
+undo_half_move() {
+  local old="$1" target="$2" dir="${GIT_DIR}/syncalibur.undo" meta path side not_old="" not_new="" count=0
+  local -a f=()
+  rm -rf "${dir:?}"
+  mkdir "${dir}" 2>/dev/null \
+    && git diff --raw --no-renames --no-abbrev --ignore-submodules=none -z "${old}" "${target}" -- > "${dir}/raw" 2>/dev/null || return 1
+  # Which files differ from their old version, and which from their new one? An index with only these files tells at once
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    # shellcheck disable=SC2206
+    f=(${meta#:}) # old mode, new mode, old sha, new sha, status
+    [[ "${f[0]}" == 160000 || "${f[1]}" == 160000 ]] && continue
+    printf '%s\0%s\0' "${f[4]}" "${path}" >&3
+    [[ "${f[4]}" == A ]] || printf '%s %s\t%s\0' "${f[0]}" "${f[2]}" "${path}" >&4
+    [[ "${f[4]}" == D ]] || printf '%s %s\t%s\0' "${f[1]}" "${f[3]}" "${path}" >&5
+  done < "${dir}/raw" 3> "${dir}/files" 4> "${dir}/old" 5> "${dir}/new"
+  for side in old new; do
+    : > "${dir}/not_${side}"
+    [[ -s "${dir}/${side}" ]] || continue
+    set_index_entries "${dir}/${side}" "${dir}/index_${side}" 2>/dev/null || return 1
+    GIT_INDEX_FILE="${dir}/index_${side}" git update-index -q --refresh > /dev/null 2>&1
+    GIT_INDEX_FILE="${dir}/index_${side}" git diff-files --name-only -z > "${dir}/not_${side}" 2>/dev/null || return 1
+  done
+
+  # All lists are in the same order
+  {
+    IFS= read -r -d '' not_old <&7
+    IFS= read -r -d '' not_new <&8
+    while IFS= read -r -d '' side && IFS= read -r -d '' path; do
+      if [[ "${side}" != A ]]; then
+        [[ "${path}" == "${not_old}" ]] || continue
+        not_old=""
+        IFS= read -r -d '' not_old <&7
+      fi
+      if [[ "${side}" != D && "${path}" == "${not_new}" ]]; then
+        not_new=""
+        IFS= read -r -d '' not_new <&8
+        if [[ -e "${path}" || -L "${path}" ]]; then
+          starts_like "${path}" "${target}" || { [[ "${side}" != A ]] && starts_like "${path}" "${old}"; } || continue
+        fi
+      elif [[ "${side}" == D && ! -d "${path}" ]] && [[ -e "${path}" || -L "${path}" ]]; then
+        starts_like "${path}" "${old}" || continue
+      fi
+      if [[ "${side}" != A ]]; then
+        printf '%s\0' "${path}" >&4
+      elif [[ -e "${path}" || -L "${path}" ]]; then
+        printf '%s\0' "${path}" >&3
+      fi
+    done
+  } < "${dir}/files" 3> "${dir}/remove" 4> "${dir}/restore" 7< "${dir}/not_old" 8< "${dir}/not_new"
+
+  # First the new files: a folder may have taken the place of a file, or the other way round
+  if [[ -s "${dir}/remove" ]]; then
+    xargs -0 rm -f -- < "${dir}/remove" 2>/dev/null
+    while IFS= read -r -d '' path; do
+      count=$(( count + 1 ))
+      while [[ "${path}" == */* ]]; do
+        path="${path%/*}"
+        rmdir "${path}" 2>/dev/null || break
+      done
+    done < "${dir}/remove"
+  fi
+  # The index comes last, but it may have been that far
+  git diff --cached --name-only --no-renames --diff-filter=A -z HEAD -- > "${dir}/staged" 2>/dev/null || return 1
+  if [[ -s "${dir}/staged" ]]; then
+    git update-index --force-remove -z --stdin < "${dir}/staged" > /dev/null 2>&1 || return 1
+  fi
+  while IFS= read -r -d '' path; do
+    path_is_taken "${path}" && continue
+    count=$(( count + 1 ))
+    printf '%s\0' "${path}"
+  done < "${dir}/restore" > "${dir}/checkout"
+  if [[ -s "${dir}/checkout" ]]; then
+    xargs -0 git --literal-pathspecs checkout -q HEAD -- < "${dir}/checkout" > /dev/null 2>&1 || return 1
+  fi
+  rm -rf "${dir:?}"
+  (( count == 0 )) || log "✓ Undid a pull that was cut off (stopped, or the disk was full): ${count} file(s) are back as they were; it is pulled again."
+  return 0
+}
+
 # put_back <commit> <current HEAD> <branch>: takes the branch back to a commit that somebody made while we moved it
 put_back() {
   local commit="$1" now="$2" ref unlocked=0
@@ -2794,7 +2902,7 @@ move_branch_to() {
     RUN_OUTPUT="error: a new commit appeared meanwhile"
     return 1
   fi
-  begin_history_change merge "${branch}"
+  begin_history_change merge "${branch}" "${target}"
   if git merge-base --is-ancestor HEAD "${target}"; then
     RUN_OUTPUT="$(LANGUAGE=en git merge --ff-only --no-overwrite-ignore "${target}" 2>&1)" || rc=1
   else
@@ -2806,6 +2914,10 @@ move_branch_to() {
       RUN_OUTPUT="error: a new commit appeared meanwhile"
       rc=1
     fi
+  fi
+  # Did it give up halfway? Without that answer nothing may be committed (recover_interrupted_sync)
+  if (( rc )) && [[ "$(git rev-parse HEAD)" == "${before}" ]] && ! undo_half_move "${before}" "${target}"; then
+    return 1
   fi
   end_history_change
   (( rc == 0 )) && update_submodules "${before}"
@@ -2875,10 +2987,12 @@ git_is_running_here() {
 
 # A daemon killed in the middle of its own merge or rebase leaves the repository on a detached HEAD. Undo exactly that
 # operation (which also brings back a rebase's autostash). 1 = it is still running, or can't be undone.
+RECOVER_PROBLEM=""
 recover_interrupted_sync() {
-  local kind epoch head branch pid start in_progress="" rescued lock out dir
+  local kind epoch head branch pid start target in_progress="" rescued lock out dir
+  RECOVER_PROBLEM="Another Syncalibur command is pulling"
   [[ -f "${MERGE_MARKER_FILE}" ]] || return 0
-  IFS='|' read -r kind epoch head branch pid start < "${MERGE_MARKER_FILE}"
+  IFS='|' read -r kind epoch head branch pid start target < "${MERGE_MARKER_FILE}"
   [[ "${epoch}" =~ ^[0-9]+$ ]] || epoch=0
   if [[ -n "${pid}" && "${pid}" != "$$" ]] && kill -0 "${pid}" 2>/dev/null && (( $(date +%s) - epoch < 3600 )) \
     && [[ -z "${start}" || "$(process_start_id "${pid}")" == "${start}" ]]; then
@@ -2900,9 +3014,14 @@ recover_interrupted_sync() {
     in_progress="merge"
   fi
   if [[ -z "${in_progress}" ]]; then
+    RECOVER_PROBLEM="A pull was cut off and its files can't be put back yet (is the disk full?)"
+    if [[ -n "${target}" ]] && ! git merge-base --is-ancestor "${target}" HEAD 2>/dev/null; then
+      undo_half_move "${head}" "${target}" || return 1
+    fi
     end_history_change
     return 0
   fi
+  RECOVER_PROBLEM="An interrupted ${in_progress} can't be undone"
 
   if rescued="$(rescue_worktree)"; then
     log "▲ Edited files were copied to ${rescued} before cleaning up (see: git show --stat ${rescued})."
@@ -4484,6 +4603,10 @@ commit_changes() {
   COMMIT_AGAIN=0
   local rc=0 work="${GIT_DIR}/syncalibur.commit"
   cd "${REPO_ROOT}" || return 1
+  if ! recover_interrupted_sync; then
+    log "▲ Nothing is committed now: ${RECOVER_PROBLEM}."
+    return 1
+  fi
   lock_commits "${work}" || rc=$?
   if (( rc == 2 )); then
     commit_problem "GIT STAGE" "Nothing can be committed: '${GIT_DIR}' can't be written (disk full, read-only, or another owner)" \
@@ -4945,11 +5068,12 @@ record_held_files() {
 
 # push_to <remote or url> <branch>: one git push
 push_to() {
-  local limit="${PUSH_LIMIT:-${PUSH_TIMEOUT}}" rc=0
+  local limit="${PUSH_LIMIT:-${PUSH_TIMEOUT}}" rc=0 started="${SECONDS}"
   net_git "${limit}" push --recurse-submodules=on-demand -- "$1" "refs/heads/$2:refs/heads/$2" || rc=$?
   printf '%s\n' "${RUN_OUTPUT}" 2>/dev/null >> "${LOG_FILE}"
   if (( rc == 0 )); then
     network_result "$1" ok
+    (( (SECONDS - started) * 2 >= PUSH_TIMEOUT )) || PUSH_LIMIT=""
   elif (( rc == 124 )); then
     PUSH_LIMIT="$(raise_limit "${limit}")"
     log "▲ Push took longer than ${limit}s; the next try gets ${PUSH_LIMIT}s."
@@ -4976,13 +5100,15 @@ push_as_pull_request() {
   send_webhook_notification "summary" "⇄ Auto-Opened Pull Request ($(basename "${REPO_ROOT}"))" "${pr_title} (${pr_branch} -> ${branch})" "${pr_body}"
 }
 
-# push_changes <remote> <branch>: pushes to every push URL of the remote and records the push state.
+# push_changes <remote> <branch> [1]: pushes to every push URL of the remote and records the push state; with 1 only to the
+# one it pulls from, because the others have just failed and wait for their next try (MIRROR_BEHIND).
 #   0 = every target has the branch (or a pull request was opened)
 #   1 = failed or blocked, alert raised
 #   3 = offline, commits stay queued
 #   4 = there is no remote: commits stay local, which is not an error
+MIRROR_BEHIND=0
 push_changes() {
-  local remote="$1" branch="${2#heads/}" url urls targets_desc last_commit_msg fetch_url="" sha rc
+  local remote="$1" branch="${2#heads/}" only_main="${3:-0}" main_ok=0 url urls targets_desc last_commit_msg fetch_url="" sha rc
   urls="$(get_push_urls "${remote}")"
   if [[ -z "${urls}" ]]; then
     auto_create_or_bind_remote "" "" || true
@@ -5025,13 +5151,17 @@ push_changes() {
   targets_desc="$(describe_push_targets_inline "${remote}")"
   last_commit_msg="$(git log -1 --no-show-signature --pretty=%s "refs/heads/${branch}" 2>/dev/null || echo "auto-sync")"
 
-  local dest first=1 name failed="" offline="" fail_output="" summary="" failed_count=0 announced=0
+  (( by_url )) || only_main=0
+  MIRROR_BEHIND=0
+  local dest first=1 name failed="" offline="" fail_output="" summary="" failed_count=0 announced="${only_main}"
   for dest in "${dests[@]}"; do
+    (( only_main && ! first )) && break
     sha="$(git rev-parse -q --verify "refs/heads/${branch}")"
     name="${targets_desc}"
     if (( by_url )); then
       name="$(describe_url "${dest}")"
       if [[ "$(git rev-parse -q --verify "$(pushed_ref "${dest}" "${branch}")")" == "${sha}" ]]; then
+        (( first )) && main_ok=1
         first=0
         continue
       fi
@@ -5081,6 +5211,7 @@ push_changes() {
     if (( rc == 0 )); then
       if (( by_url )); then
         git update-ref "$(pushed_ref "${dest}" "${branch}")" "${sha}" 2>/dev/null || true
+        (( first )) && main_ok=1
       fi
       note_pushed "${dest}" "${branch}" "${sha}" "${remote}" "${fetch_url}"
     elif (( rc != 124 )) && is_offline_error "${RUN_OUTPUT}"; then
@@ -5107,6 +5238,13 @@ push_changes() {
     fi
     first=0
   done
+
+  if (( only_main && main_ok )); then
+    MIRROR_BEHIND=1
+    log "✓ Push succeeded (${name}). The other targets wait for their next try."
+    return 0
+  fi
+  [[ -n "${failed}${offline}" ]] && MIRROR_BEHIND="${main_ok}"
 
   if [[ -n "${failed}" ]]; then
     if (( by_url )); then
@@ -7622,7 +7760,7 @@ run_daemon() {
   # idle_snapshot: files that can't be committed and were left alone; hold_snapshot: the last commit failed on these
   local idle_snapshot="" hold_snapshot="" next_hold_retry=0 hold_delay=15 snap commit_rc fs_event=1
   local push_pending=0 next_retry=0 retry_delay="${RETRY_BASE}" checked="" blocked_head="" force_sync=0 was_paused=1
-  local last_commit_ts=0 last_pull=0 was_offline=0 wait_secs offline_delay=20
+  local last_commit_ts=0 first_commit_ts=0 last_cycle=0 only_main=0 tried_head="" last_pull=0 was_offline=0 wait_secs offline_delay=20
   (( RETRY_BASE < offline_delay )) && offline_delay="${RETRY_BASE}"
 
   id_raw="$(detect_user_identity)"
@@ -7659,6 +7797,12 @@ run_daemon() {
       continue
     fi
     trim_log
+    # The clock was set back (a wrong one at boot, for example): every waiting time would last that much longer
+    now="$(date +%s)"
+    if (( now < last_cycle )); then
+      LAST_BI_SYNC_TS=0 STALLED_SINCE=0 last_look=0 next_retry=0 next_hold_retry=0 last_commit_ts=0 first_commit_ts=0
+    fi
+    last_cycle="${now}"
 
     # --- 0) Watch & auto-update Syncalibur's own repository ------------------
     sync_and_update_self_repo
@@ -7673,7 +7817,13 @@ run_daemon() {
       continue
     fi
 
-    recover_interrupted_sync || true
+    # Until then the files may be half of something that nobody wrote
+    if ! recover_interrupted_sync; then
+      look_again=1 checked=""
+      sync_is_stalled "${RECOVER_PROBLEM}"
+      nap "${POLL_INTERVAL}"
+      continue
+    fi
     if ! branch="$(get_branch)"; then
       look_again=1 checked=""
       sync_is_stalled "Detached HEAD, no branch is checked out"
@@ -7770,6 +7920,7 @@ run_daemon() {
             0)
               idle_snapshot="" hold_snapshot=""
               last_commit_ts="$(date +%s)"
+              (( first_commit_ts )) || first_commit_ts="${last_commit_ts}"
               ;;
             2) idle_snapshot="${snap}" hold_snapshot="" ;;
             *)
@@ -7802,9 +7953,15 @@ run_daemon() {
     # --- 4) Push to remote, batching rapid bursts and auto-squashing/auto-PR --
     wait_secs="${POLL_INTERVAL}"
     now="$(date +%s)"
-    if (( push_pending && ! PULL_BLOCKED && now >= next_retry )); then
+    # A backup URL that refuses must not hold up the one that the other computers pull from
+    only_main=0
+    if (( push_pending && MIRROR_BEHIND && now < next_retry )) && [[ "$(git rev-parse -q --verify HEAD)" != "${tried_head}" ]]; then
+      only_main=1
+    fi
+    if (( push_pending && ! PULL_BLOCKED && (only_main || now >= next_retry) )); then
       local remaining=$(( BURST_COOLDOWN - (now - last_commit_ts) ))
-      if (( ! force_sync && BURST_COOLDOWN > 0 && last_commit_ts > 0 && remaining > 0 )); then
+      # Not forever: somebody may be writing all day
+      if (( ! force_sync && BURST_COOLDOWN > 0 && last_commit_ts > 0 && remaining > 0 && now - first_commit_ts < MAX_DEBOUNCE )); then
         notice "⏳ Batching rapid edits before the push (${BURST_COOLDOWN}s cooldown)..."
         (( remaining < wait_secs )) && wait_secs="${remaining}"
       else
@@ -7829,6 +7986,9 @@ run_daemon() {
         fi
 
         rc=0
+        if (( only_main )); then
+          should_open_pr=0
+        fi
         if (( should_open_pr )); then
           log "⇄ Auto-PR triggered (${UNPUSHED} commit(s)); opening/updating Pull Request for '${branch}'..."
           cmd_pr "${branch}" >> "${LOG_FILE}" 2>&1 || rc=1
@@ -7836,13 +7996,15 @@ run_daemon() {
             git update-ref "refs/syncalibur/pr/${branch}" "refs/heads/${branch}" 2>/dev/null || true
           fi
         else
-          push_changes "${remote}" "${branch}" || rc=$?
+          push_changes "${remote}" "${branch}" "${only_main}" || rc=$?
         fi
+        tried_head="$(git rev-parse -q --verify HEAD)"
 
         look_again=1 checked=""
-        case "${rc}" in
+        (( only_main && rc == 0 )) && last_commit_ts=0 first_commit_ts=0
+        (( only_main )) || case "${rc}" in
           0)
-            push_pending=0 last_commit_ts=0 next_retry=0 retry_delay="${RETRY_BASE}"
+            push_pending=0 last_commit_ts=0 first_commit_ts=0 next_retry=0 retry_delay="${RETRY_BASE}"
             LAST_NOTICE=""
             ;;
           3) next_retry=$(( $(date +%s) + offline_delay )) ;;
