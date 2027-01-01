@@ -2794,12 +2794,12 @@ replay_commits() {
 }
 
 # starts_like <path> <commit>: is the file the one of that commit, or the beginning of it?
-starts_like() {
-  local size
+starts_like() (
+  set +o pipefail # git is cut off on purpose
   [[ -f "$1" && ! -L "$1" ]] || return 1
-  size="$(file_size_bytes "$1")"
-  git cat-file --filters "$2:$1" 2>/dev/null | head -c "${size}" | cmp -s - "$1"
-}
+  size="$(file_size_bytes "./$1")"
+  git cat-file --filters "$2:$1" 2>/dev/null | head -c "${size}" | cmp -s - "./$1"
+)
 
 # Did somebody save a folder where this file belongs, or a file where one of its folders belongs? git would delete that.
 path_is_taken() {
@@ -2813,21 +2813,40 @@ path_is_taken() {
   return 1
 }
 
-# undo_half_move <old commit> <target>: git died while it was writing the files of <target> (stopped, full disk), and HEAD
-# never moved. What it had written would look like edits, and would be committed and pushed. A file goes back when it is
-# gone, or holds the new version or only the beginning of one; anything else was saved by somebody since and stays.
-# 1 = it can't be done yet
+# undo_half_move <old commit> <target>: git died while it was writing the files of <target> (stopped, full disk), and the
+# branch never moved there. What it had written would look like edits, and would be committed and pushed. A file goes back
+# when it is gone, or holds the new version or only the beginning of it; anything else was saved by somebody and stays.
+# 1 = it can't be done yet, 2 = never: the commit can't be read
 undo_half_move() {
-  local old="$1" target="$2" dir="${GIT_DIR}/syncalibur.undo" meta path side not_old="" not_new="" count=0
+  local old="$1" target="$2" dir="${GIT_DIR}/syncalibur.undo" tried_file="${GIT_DIR}/syncalibur.undo-files"
+  local meta path side head not_old="" not_new="" differs_old differs_new names="" tried="" sparse="" unsure=0 count=0 rescued
   local -a f=()
+  head="$(git rev-parse -q --verify HEAD)" || return 0
   rm -rf "${dir:?}"
-  mkdir "${dir}" 2>/dev/null \
-    && git diff --raw --no-renames --no-abbrev --ignore-submodules=none -z "${old}" "${target}" -- > "${dir}/raw" 2>/dev/null || return 1
-  # Which files differ from their old version, and which from their new one? An index with only these files tells at once
+  mkdir "${dir}" 2>/dev/null || return 1
+  if ! git diff --raw --no-renames --no-abbrev --ignore-submodules=none -z "${head}" "${target}" -- > "${dir}/raw" 2>/dev/null; then
+    git diff --raw "${head}" "${target}" -- > /dev/null 2>&1 && return 1
+    rm -rf "${dir:?}"
+    return 2
+  fi
+  # Somebody committed or switched the branch since: only what git was going to write then
+  if [[ "${head}" != "${old}" ]]; then
+    git diff --name-only --no-renames -z "${old}" "${target}" -- > "${dir}/names" 2>/dev/null || return 1
+    names=$'\001'
+    while IFS= read -r -d '' path; do names="${names}${path}"$'\001'; done < "${dir}/names"
+  fi
+  # Files that the last try was putting back may be cut off as well
+  if [[ -s "${tried_file}" ]]; then
+    tried=$'\001'
+    while IFS= read -r -d '' path; do tried="${tried}${path}"$'\001'; done < "${tried_file}"
+  fi
+
+  # Which files differ from what is in HEAD, and which from the new version? An index with only these files tells at once
   while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
     # shellcheck disable=SC2206
     f=(${meta#:}) # old mode, new mode, old sha, new sha, status
     [[ "${f[0]}" == 160000 || "${f[1]}" == 160000 ]] && continue
+    [[ -z "${names}" || "${names}" == *$'\001'"${path}"$'\001'* ]] || continue
     printf '%s\0%s\0' "${f[4]}" "${path}" >&3
     [[ "${f[4]}" == A ]] || printf '%s %s\t%s\0' "${f[0]}" "${f[2]}" "${path}" >&4
     [[ "${f[4]}" == D ]] || printf '%s %s\t%s\0' "${f[1]}" "${f[3]}" "${path}" >&5
@@ -2840,33 +2859,41 @@ undo_half_move() {
     GIT_INDEX_FILE="${dir}/index_${side}" git diff-files --name-only -z > "${dir}/not_${side}" 2>/dev/null || return 1
   done
 
-  # All lists are in the same order
+  # All lists are in the same order, so each of them is read once
   {
     IFS= read -r -d '' not_old <&7
     IFS= read -r -d '' not_new <&8
     while IFS= read -r -d '' side && IFS= read -r -d '' path; do
-      if [[ "${side}" != A ]]; then
-        [[ "${path}" == "${not_old}" ]] || continue
-        not_old=""
+      differs_old=0 differs_new=0
+      if [[ "${path}" == "${not_old}" ]]; then
+        differs_old=1 not_old=""
         IFS= read -r -d '' not_old <&7
       fi
-      if [[ "${side}" != D && "${path}" == "${not_new}" ]]; then
-        not_new=""
+      if [[ "${path}" == "${not_new}" ]]; then
+        differs_new=1 not_new=""
         IFS= read -r -d '' not_new <&8
-        if [[ -e "${path}" || -L "${path}" ]]; then
-          starts_like "${path}" "${target}" || { [[ "${side}" != A ]] && starts_like "${path}" "${old}"; } || continue
-        fi
-      elif [[ "${side}" == D && ! -d "${path}" ]] && [[ -e "${path}" || -L "${path}" ]]; then
-        starts_like "${path}" "${old}" || continue
       fi
-      if [[ "${side}" != A ]]; then
-        printf '%s\0' "${path}" >&4
-      elif [[ -e "${path}" || -L "${path}" ]]; then
+      [[ -e "${path}" || -L "${path}" ]] || continue
+      if [[ "${side}" == A ]]; then
+        (( ! differs_new )) || starts_like "${path}" "${target}" || continue
         printf '%s\0' "${path}" >&3
+        continue
       fi
+      (( differs_old )) || continue
+      if [[ "${side}" == D ]] || (( differs_new )); then
+        if ! { [[ "${side}" != D ]] && starts_like "${path}" "${target}"; }; then
+          [[ "${tried}" == *$'\001'"${path}"$'\001'* ]] && starts_like "${path}" HEAD || continue
+        fi
+        unsure=1
+      fi
+      printf '%s\0' "${path}" >&4
     done
   } < "${dir}/files" 3> "${dir}/remove" 4> "${dir}/restore" 7< "${dir}/not_old" 8< "${dir}/not_new"
 
+  # "The beginning of it" may also be what somebody left of it
+  if (( unsure )) && [[ -z "${tried}" ]] && rescued="$(rescue_worktree)"; then
+    log "▲ Files that look half-written were copied to ${rescued} before cleaning up (see: git show --stat ${rescued})."
+  fi
   # First the new files: a folder may have taken the place of a file, or the other way round
   if [[ -s "${dir}/remove" ]]; then
     xargs -0 rm -f -- < "${dir}/remove" 2>/dev/null
@@ -2874,24 +2901,33 @@ undo_half_move() {
       count=$(( count + 1 ))
       while [[ "${path}" == */* ]]; do
         path="${path%/*}"
-        rmdir "${path}" 2>/dev/null || break
+        rmdir "./${path}" 2>/dev/null || break
       done
     done < "${dir}/remove"
+    # The index comes last, but it may have been that far
+    git update-index --force-remove -z --stdin < "${dir}/remove" > /dev/null 2>&1 || return 1
   fi
-  # The index comes last, but it may have been that far
-  git diff --cached --name-only --no-renames --diff-filter=A -z HEAD -- > "${dir}/staged" 2>/dev/null || return 1
-  if [[ -s "${dir}/staged" ]]; then
-    git update-index --force-remove -z --stdin < "${dir}/staged" > /dev/null 2>&1 || return 1
+
+  # Now everything of HEAD that is gone (or was, where README and readme are the same file)
+  while IFS= read -r -d '' side && IFS= read -r -d '' path; do
+    [[ "${side}" == A || -e "${path}" || -L "${path}" ]] || printf '%s\0' "${path}"
+  done < "${dir}/files" > "${dir}/gone"
+  if [[ -s "${dir}/gone" && "$(git config --bool core.sparseCheckout 2>/dev/null)" == true ]]; then
+    while IFS= read -r -d '' path; do
+      [[ "${path}" == "S "* ]] && sparse="${sparse:-$'\001'}${path#S }"$'\001'
+    done < <(xargs -0 git --literal-pathspecs ls-files -t -z -- < "${dir}/gone" 2>/dev/null)
   fi
   while IFS= read -r -d '' path; do
+    [[ "${sparse}" == *$'\001'"${path}"$'\001'* ]] && continue
     path_is_taken "${path}" && continue
     count=$(( count + 1 ))
     printf '%s\0' "${path}"
-  done < "${dir}/restore" > "${dir}/checkout"
+  done < <(cat "${dir}/restore" "${dir}/gone") > "${dir}/checkout"
   if [[ -s "${dir}/checkout" ]]; then
-    xargs -0 git --literal-pathspecs checkout -q HEAD -- < "${dir}/checkout" > /dev/null 2>&1 || return 1
+    mv "${dir}/checkout" "${tried_file}" 2>/dev/null || return 1
+    xargs -0 git --literal-pathspecs checkout -q HEAD -- < "${tried_file}" > /dev/null 2>&1 || return 1
   fi
-  rm -rf "${dir:?}"
+  rm -rf "${dir:?}" "${tried_file:?}"
   (( count == 0 )) || log "✓ Undid a pull that was cut off (stopped, or the disk was full): ${count} file(s) are back as they were; it is pulled again."
   return 0
 }
@@ -2938,9 +2974,12 @@ move_branch_to() {
       rc=1
     fi
   fi
-  # Did it give up halfway? Without that answer nothing may be committed (recover_interrupted_sync)
-  if (( rc )) && [[ "$(git rev-parse HEAD)" == "${before}" ]] && ! undo_half_move "${before}" "${target}"; then
-    return 1
+  # Did it give up halfway (and not before it began)? Without that answer nothing may be committed, see
+  # recover_interrupted_sync
+  if (( rc )) && [[ "$(git rev-parse HEAD)" == "${before}" ]] \
+    && ! grep -qiE "would be (overwritten|removed|lost)|not uptodate|index\.lock|unmerged files|not possible to fast-forward" <<< "${RUN_OUTPUT}"; then
+    undo_half_move "${before}" "${target}"
+    (( $? != 1 )) || return 1
   fi
   end_history_change
   (( rc == 0 )) && update_submodules "${before}"
@@ -2990,7 +3029,10 @@ git_is_running_here() {
     for dir in /proc/[0-9]*; do
       exe="$(readlink "${dir}/exe" 2>/dev/null)" || continue
       [[ "${exe##*/}" == git || "${exe##*/}" == git-* ]] || continue
-      [[ "$(readlink "${dir}/cwd" 2>/dev/null)/" == "${REPO_ROOT}/"* ]] && return 0
+      [[ "$(readlink "${dir}/cwd" 2>/dev/null)/" == "${REPO_ROOT}/"* ]] || continue
+      # shellcheck disable=SC2046
+      sub="$(set -f; git_subcommand $(tr '\0' ' ' < "${dir}/cmdline" 2>/dev/null))"
+      git_changes_files "${sub}" && return 0
     done
     return 1
   fi
@@ -3001,10 +3043,15 @@ git_is_running_here() {
     esac
     # shellcheck disable=SC2086
     sub="$(set -f; git_subcommand ${line})"
-    case "${sub}" in
-      rebase | merge | reset | checkout | commit) return 0 ;;
-    esac
+    git_changes_files "${sub}" && return 0
   done < <(ps -A -o args= 2>/dev/null)
+  return 1
+}
+# Not 'git log' in a pager, or an editor's 'git cat-file --batch'
+git_changes_files() {
+  case "$1" in
+    rebase | merge | reset | checkout | commit | pull | switch | restore | stash | am | apply | cherry-pick | revert | read-tree | add | rm | mv | clean) return 0 ;;
+  esac
   return 1
 }
 
@@ -3012,7 +3059,17 @@ git_is_running_here() {
 # operation (which also brings back a rebase's autostash). 1 = it is still running, or can't be undone.
 RECOVER_PROBLEM=""
 recover_interrupted_sync() {
-  local kind epoch head branch pid start target in_progress="" rescued lock out dir
+  local rc=0 lock="${GIT_DIR}/syncalibur.recover"
+  [[ -f "${MERGE_MARKER_FILE}" ]] || return 0
+  RECOVER_PROBLEM="Another Syncalibur command is cleaning up after a pull that was cut off"
+  lock_commits "${lock}" || return 1
+  recover_locked || rc=$?
+  rm -rf "${lock:?}"
+  return "${rc}"
+}
+
+recover_locked() {
+  local kind epoch head branch pid start target in_progress="" rescued lock out dir rc=0
   RECOVER_PROBLEM="Another Syncalibur command is pulling"
   [[ -f "${MERGE_MARKER_FILE}" ]] || return 0
   IFS='|' read -r kind epoch head branch pid start target < "${MERGE_MARKER_FILE}"
@@ -3021,6 +3078,7 @@ recover_interrupted_sync() {
     && [[ -z "${start}" || "$(process_start_id "${pid}")" == "${start}" ]]; then
     return 1
   fi
+  RECOVER_PROBLEM="A pull was cut off, and a git command is still running here"
   git_is_running_here && return 1
 
   # Locks our dead git left behind
@@ -3039,7 +3097,9 @@ recover_interrupted_sync() {
   if [[ -z "${in_progress}" ]]; then
     RECOVER_PROBLEM="A pull was cut off and its files can't be put back yet (is the disk full?)"
     if [[ -n "${target}" ]] && ! git merge-base --is-ancestor "${target}" HEAD 2>/dev/null; then
-      undo_half_move "${head}" "${target}" || return 1
+      undo_half_move "${head}" "${target}" || rc=$?
+      (( rc != 1 )) || return 1
+      (( rc == 0 )) || log "▲ A pull was cut off, and the commit it was getting can't be read any more. Some files may be half-written; compare them with 'git diff ${head:0:7}'."
     fi
     end_history_change
     return 0
@@ -3714,10 +3774,13 @@ start_watcher() {
   (( BASH_VERSINFO[0] >= 4 )) && [[ "${SCOPE}" == "." && -n "${DAEMON_RUNNING:-}" ]] || return 1
   mkfifo -m 600 "${pipe}" 2>/dev/null || return 1
   { exec 8<> "${pipe}"; } 2>/dev/null || { rm -f "${pipe}"; return 1; }
+  # Only for writing: a watcher that outlives a killed daemon has to notice that nobody reads any more
+  { exec 7> "${pipe}"; } 2>/dev/null || { exec 8>&-; rm -f "${pipe}"; return 1; }
   rm -f "${pipe}"
   WATCHER_READY=0 WATCHER_TEXT=""
-  inotifywait -m -r --format x -e modify,close_write,move,create,delete,attrib --exclude "$1" -- . >&8 2>&1 8>&- &
+  inotifywait -m -r --format x -e modify,close_write,move,create,delete,attrib --exclude "$1" -- . >&7 2>&1 7>&- 8>&- &
   WATCHER_PID=$!
+  exec 7>&-
 }
 
 stop_watcher() {
@@ -3751,7 +3814,10 @@ wait_for_event() {
         return 0
         ;;
       *)
-        [[ "${line}" == x ]] || WATCHER_TEXT="${WATCHER_TEXT: -1000}${line}"$'\n'
+        if [[ "${line}" != x ]]; then
+          (( ${#WATCHER_TEXT} < 2000 )) || WATCHER_TEXT=""
+          WATCHER_TEXT="${WATCHER_TEXT}${line}"$'\n'
+        fi
         if (( WATCHER_READY )); then
           drain_events
           return 0
@@ -3803,8 +3869,11 @@ wait_for_work() {
     [[ ! -f "${SYNC_TRIGGER_FILE}" && ! -f "${UPD_TRIGGER_FILE}" && ! -f "${PAUSE_FILE}" ]] || return 1
     [[ ! -e "${GIT_DIR}/index.lock" && ! -e "${GIT_DIR}/MERGE_HEAD" && ! -e "${GIT_DIR}/rebase-merge" && ! -e "${GIT_DIR}/rebase-apply" ]] || return 1
     [[ ! -e "${GIT_DIR}/CHERRY_PICK_HEAD" && ! -e "${GIT_DIR}/REVERT_HEAD" && ! -e "${GIT_DIR}/BISECT_LOG" ]] || return 1
-    [[ -z "${SYNCALIBUR_SUPERVISOR_PID:-}" ]] || kill -0 "${SYNCALIBUR_SUPERVISOR_PID}" 2>/dev/null || return 1
-    [[ "${SCRIPT_PATH}" -nt "${DAEMON_ID_FILE}" || "${GO_ENGINE_BIN}" -nt "${DAEMON_ID_FILE}" ]] && return 1
+    (( ! watch_supervisor )) || kill -0 "${SYNCALIBUR_SUPERVISOR_PID}" 2>/dev/null || return 1
+    # reload_if_version_changed looks every ten seconds, and an edit that is not committed yet stays newer
+    if [[ "${SCRIPT_PATH}" -nt "${DAEMON_ID_FILE}" || "${GO_ENGINE_BIN}" -nt "${DAEMON_ID_FILE}" ]] && (( CLOCK - LAST_VERSION_CHECK_TS >= 10 )); then
+      return 1
+    fi
     [[ . -ef "${REPO_ROOT}" ]] && { IFS= read -r id < "${DAEMON_ID_FILE}"; } 2>/dev/null && [[ "${id}" == "${DAEMON_ID}" ]] || return 1
     read_marks
     [[ "${MARKS}" == "${marks}" ]] || return 1
@@ -4767,12 +4836,16 @@ blocked_link() {
 COMMIT_AGAIN=0
 commit_changes() {
   COMMIT_AGAIN=0
-  local rc=0 work="${GIT_DIR}/syncalibur.commit"
+  local rc=0 work="${GIT_DIR}/syncalibur.commit" tries=0
   cd "${REPO_ROOT}" || return 1
-  if ! recover_interrupted_sync; then
-    log "▲ Nothing is committed now: ${RECOVER_PROBLEM}."
-    return 1
-  fi
+  # The daemon may be in the middle of a pull
+  until recover_interrupted_sync; do
+    if (( ++tries > 50 )) || [[ "${RECOVER_PROBLEM}" != "Another Syncalibur command is pulling" ]]; then
+      log "▲ Nothing is committed now: ${RECOVER_PROBLEM}."
+      return 1
+    fi
+    sleep 0.2
+  done
   lock_commits "${work}" || rc=$?
   if (( rc == 2 )); then
     commit_problem "GIT STAGE" "Nothing can be committed: '${GIT_DIR}' can't be written (disk full, read-only, or another owner)" \
@@ -5643,7 +5716,7 @@ commit_for_user() {
     COMMIT_RESULT="held"
   elif (( rc == 2 )); then
     COMMIT_RESULT="clean"
-    echo -e "  ${C_SLATE}• Nothing to commit here. Changes inside a submodule have to be committed in the submodule.${C_RESET}"
+    [[ ! -f .gitmodules ]] || echo -e "  ${C_SLATE}• Nothing to commit here. Changes inside a submodule have to be committed in the submodule.${C_RESET}"
   else
     COMMIT_RESULT="failed"
   fi
@@ -8067,7 +8140,7 @@ run_daemon() {
       fi
       (( noop_looks < 2 )) || nap "$(( noop_looks < POLL_INTERVAL ? noop_looks : POLL_INTERVAL ))"
       drain_events
-      if wait_for_work 15 "${cycle_marks}"; then noop_looks=$(( noop_looks + 1 )); else noop_looks=0; fi
+      if wait_for_work 15 "${cycle_marks}" && [[ "${FS_WATCHER}" != "polling" ]]; then noop_looks=$(( noop_looks + 1 )); else noop_looks=0; fi
       continue
     fi
 
@@ -8093,7 +8166,7 @@ run_daemon() {
     if (( look_again || force_sync || now - last_look >= full_check )); then
       look_again=0
       last_look="${now}"
-      noop_looks=$(( fs_event ? noop_looks + 1 : 0 ))
+      if (( fs_event )) && [[ "${FS_WATCHER}" != "polling" ]]; then noop_looks=$(( noop_looks + 1 )); else noop_looks=0; fi
       drain_events
       if has_changes_in_scope; then
         snap="$(snapshot)"
@@ -8202,7 +8275,11 @@ run_daemon() {
         tried_head="$(git rev-parse -q --verify HEAD)"
 
         look_again=1 checked=""
-        (( only_main && rc == 0 )) && last_commit_ts=0 first_commit_ts=0
+        if (( only_main && rc == 0 )); then
+          last_commit_ts=0 first_commit_ts=0
+        elif (( only_main )); then
+          next_retry=$(( $(date +%s) + offline_delay ))
+        fi
         (( only_main )) || case "${rc}" in
           0)
             push_pending=0 last_commit_ts=0 first_commit_ts=0 next_retry=0 retry_delay="${RETRY_BASE}"

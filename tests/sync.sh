@@ -176,6 +176,102 @@ test_cut_off_pull_is_undone() {
   expect "an operation is still open" no_operation a
 }
 
+# cut_off: as if the daemon on a had died while it brought in what is on the remote
+cut_off() {
+  G a fetch -q
+  echo "merge|$(date +%s)|$(head_of "${DIR[a]}")|main|999999999||${1:-$(G a rev-parse origin/main)}" > "${DIR[a]}/.git/syncalibur.merging"
+}
+
+test_cut_off_pull_keeps_edits() {
+  local f text
+  text="$(seq 30)"
+  for f in a b c d; do seed "${f}.md" "${text}"; done
+  for f in a b c d; do printf 'top\n%s\n' "${text}" > "${DIR[b]}/${f}.md"; done
+  G b commit -qam "new versions"
+  push b
+  cut_off
+  # Git was done with d only; the others were edited since, or not touched at all
+  cp "${DIR[b]}/d.md" "${DIR[a]}/d.md"
+  echo "a paragraph" >> "${DIR[a]}/b.md"
+  seq 20 > "${DIR[a]}/c.md"
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "the paragraph is gone" grep -qx "a paragraph" "${DIR[a]}/b.md"
+  expect "the shorter c.md is long again" not grep -qx 25 "${DIR[a]}/c.md"
+  expect "b.md lost the other computer's line" grep -qx top "${DIR[a]}/b.md"
+  expect "the paragraph is not on the remote" eval 'git -C "${R}" show main:b.md | grep -qx "a paragraph"'
+  expect "d.md was committed again" test -z "$(git -C "${R}" log --format= --name-only "$(head_of "${DIR[b]}")..main" -- d.md)"
+}
+
+test_cut_off_pull_after_a_commit() {
+  seed gone.md gone
+  seed kept.md kept
+  rm "${DIR[b]}/gone.md"
+  echo new > "${DIR[b]}/kept.md"
+  echo same > "${DIR[b]}/same.md"
+  G b add -A
+  G b commit -qm "new versions"
+  push b
+  cut_off
+  rm "${DIR[a]}/gone.md"
+  G a add -A
+  G a commit -qm "somebody's commit takes the deletion along"
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "a is not in sync" eval 'synced_with a && clean a && file_is a kept.md new'
+
+  # Another branch by now, which has the same new file
+  commit b other.md other
+  push b
+  G a checkout -qb feat
+  commit a other.md other
+  commit a feat.md feat
+  G a checkout -q main
+  cut_off
+  G a checkout -q feat
+  save a || { show "${S}/save.out"; die "'save' on feat failed"; }
+  expect "other.md was taken out of feat" file_is a other.md other
+  expect "a commit took it out" git -C "${R}" cat-file -e feat:other.md
+  expect "the marker is still there" no_operation a
+}
+
+test_cut_off_pull_odd_cases() {
+  seq 400000 > "${DIR[a]}/big.md"
+  printf '%s\n' 1 2 3 > "${DIR[a]}/-n.md"
+  printf '%s\n' 1 2 3 > "${DIR[a]}/outside.md"
+  G a add -A
+  G a commit -qm seed
+  push a
+  G b pull -q
+  (echo top; seq 400000) > "${DIR[b]}/big.md"
+  printf '%s\n' top 1 2 3 > "${DIR[b]}/-n.md"
+  printf '%s\n' top 1 2 3 > "${DIR[b]}/outside.md"
+  G b commit -qam "new versions"
+  push b
+  cut_off
+  head -c 200000 "${DIR[b]}/big.md" > "${DIR[a]}/big.md"
+  head -c 5 "${DIR[b]}/-n.md" > "${DIR[a]}/-n.md"
+  G a config core.sparseCheckout true
+  printf '/*\n!/outside.md\n' > "${DIR[a]}/.git/info/sparse-checkout"
+  G a update-index --skip-worktree outside.md
+  rm "${DIR[a]}/outside.md"
+  # An editor keeps one of these open all day
+  (cd "${DIR[a]}" && exec git cat-file --batch > /dev/null < <(sleep 60)) &
+  PIDS+=("$!")
+  # Two at once
+  save a &
+  local first=$!
+  sync a save > "${S}/save2.out" 2>&1
+  wait "${first}"
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "a is not in sync" eval 'synced_with a && clean a'
+  expect "half a file was committed" test "$(G a rev-parse HEAD)" = "$(head_of "${DIR[b]}")"
+
+  # What it was getting was lost in the power cut
+  cut_off 0123456789012345678901234567890123456789
+  echo x > "${DIR[a]}/x.md"
+  save a || { show "${S}/save.out"; die "'save' without the commit failed"; }
+  expect "x.md is not on the remote" remote_is x.md x
+}
+
 # A full disk: git stops halfway, and the files can't be put back either
 test_pull_that_fails_halfway() {
   local text=$'1\n2\n3\n4\n5\n6\n7\n8' i
