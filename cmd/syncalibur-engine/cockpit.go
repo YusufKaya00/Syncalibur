@@ -669,7 +669,7 @@ func cockpitCommand(command, scriptPath string, t telemetry) (cmd *exec.Cmd, nam
 		}
 	case "update":
 		if !t.Daemon {
-			return nil, "", "The daemon is not running: 'syncalibur start' first."
+			return nil, "", "The daemon is not running. First: " + daemonStartCommand(t.Root)
 		}
 		if err := os.WriteFile(filepath.Join(t.GitDir, "syncalibur.upd"), []byte("1\n"), 0o644); err != nil {
 			return nil, "", "✕ " + err.Error()

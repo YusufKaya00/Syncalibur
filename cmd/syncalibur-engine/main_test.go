@@ -615,13 +615,14 @@ func TestParseFleetEntry(t *testing.T) {
 		t.Errorf("expected mode=manual, got %+v", e3)
 	}
 
-	// 4. Positional mode
-	e4 := parseFleetEntry("/home/user/test autopilot")
+	// 4. Positional mode, only behind a folder that exists
+	dir := t.TempDir()
+	e4 := parseFleetEntry(dir + " autopilot")
 	if e4 == nil || e4.Mode != "autopilot" {
 		t.Errorf("expected positional mode autopilot, got %+v", e4)
 	}
 
-	e4b := parseFleetEntry("/home/user/test manual")
+	e4b := parseFleetEntry(dir + " manual")
 	if e4b == nil || e4b.Mode != "manual" {
 		t.Errorf("expected positional mode manual, got %+v", e4b)
 	}

@@ -224,7 +224,7 @@ func (st repoState) label() stateLabel {
 		return stateLabel{"GIT", "⚔", strings.ToUpper(st.GitOperation), "red", "a " + st.GitOperation + " is in progress: commit it, or run 'syncalibur abort'"}
 	}
 	if !st.Daemon && st.Mode != "manual" {
-		return stateLabel{"OFF", "○", "OFF", "yellow", "the daemon is not running: 'syncalibur start'"}
+		return stateLabel{"OFF", "○", "OFF", "yellow", "the daemon is not running: " + daemonStartCommand(st.Root)}
 	}
 	if st.Paused {
 		return stateLabel{"PAUSED", "⏸", "PAUSED", "yellow", "'syncalibur resume' continues"}

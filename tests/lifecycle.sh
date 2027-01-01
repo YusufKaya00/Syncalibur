@@ -604,6 +604,30 @@ test_install_systemd() {
   expect "percent sign" grep -qF "WorkingDirectory=${S}/r 100%%" "${unit}"
 }
 
+# The service has one repository: whoever installs a second one has to know what happens to the first
+test_install_another_repository() {
+  app; repo "${S}/one"; repo "${S}/number two"
+  stub uname 'echo Linux'
+  stub systemctl 'case "$2" in is-active) exit 1 ;; esac'
+  local out
+  out="$(sc install "${S}/one" 2>&1)" || true
+  expect "warns about nothing" not has "${out}" "nothing syncs the other one"
+  expect "the command has a path that it does not need" has "$(cd "${S}/one" && sc doctor 2>&1)" "start with: syncalibur start)"
+  expect "no command for the other repository" has "$(cd "${S}/number two" && sc doctor 2>&1)" "start with: syncalibur start '${S}/number two')"
+  out="$(sc install "${S}/number two" 2>&1)" || true
+  expect "says nothing about the first one" has "${out}" "The service was for ${S}/one."
+  expect "no way to sync both" has "${out}" "syncalibur fleet add ${S}/one; syncalibur fleet start"
+  out="$(sc install "${S}/number two" 2>&1)" || true
+  expect "the same repository again" not has "${out}" "nothing syncs the other one"
+}
+
+test_doctor_names_a_failed_update() {
+  app; repo "${S}/r"; config "${S}/r"
+  git init -q "${APP}"
+  echo "0123456789abcdef0123456789abcdef01234567 it does not build" > "${S}/r/.git/syncalibur.update-problem"
+  expect "not named" has "$(SYNCALIBUR_SELF_AUTO_UPDATE=true sc doctor 2>&1)" "The update to 0123456 is not installed: it does not build"
+}
+
 test_install_launchd() {
   app; repo "${S}/r&d"
   stub uname 'echo Darwin'

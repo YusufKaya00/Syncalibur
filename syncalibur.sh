@@ -594,6 +594,28 @@ fi
 
 CONFIG_FILE="${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-${DEFAULT_ENV_FILE}}}"
 
+# shell_quote <text>: for a command that somebody copies; only quoted when it has to be
+shell_quote() {
+  local quoted
+  if [[ "$1" =~ ^[A-Za-z0-9_./:@%+,=-]+$ ]]; then
+    printf '%s' "$1"
+  else
+    quoted="${1//\'/\'\\\'\'}"
+    printf "'%s'" "${quoted}"
+  fi
+}
+
+# The command that starts the daemon of this repository: without a path it would be the one of the installed repository
+start_command() {
+  local configured
+  configured="$(git -C "$(configured_repo_path)" rev-parse --show-toplevel 2>/dev/null)"
+  if [[ -n "${configured}" && "${configured}" -ef "${REPO_ROOT}" ]]; then
+    echo "syncalibur start"
+  else
+    echo "syncalibur start $(shell_quote "${REPO_ROOT}")"
+  fi
+}
+
 save_repo_path_to_env() {
   local target_path="$1" updated
   local env_file="${SYNCALIBUR_CONFIG:-${AUTO_SYNC_CONFIG:-${DEFAULT_ENV_FILE}}}"
@@ -675,6 +697,7 @@ if [[ "${1:-}" == "install" ]]; then
     fi
     INSTALL_ARG_PATH="$(resolve_path "${INSTALL_ARG_PATH}")"
     (( INSTALL_FORCE )) || refuse_too_broad "${INSTALL_ARG_PATH}"
+    [[ ! -f "${CONFIG_FILE}" ]] || REPLACED_REPO="$(configured_repo_path)"
     save_repo_path_to_env "${INSTALL_ARG_PATH}"
   fi
 fi
@@ -1804,7 +1827,7 @@ print_syncalibur_dashboard() {
     res_badge="$(daemon_resource_badge "${pid}")"
     state_str="${C_GREEN}${C_BOLD}● ONLINE${C_RESET} ${C_SLATE}(PID ${pid})${C_RESET} ${res_badge}"
   else
-    state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET} ${C_SLATE}(start with 'syncalibur start')${C_RESET}"
+    state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET} ${C_SLATE}(start with: $(start_command))${C_RESET}"
     [[ -f "${PAUSE_FILE}" ]] && state_str="${C_RED}${C_BOLD}○ OFFLINE${C_RESET} ${C_SLATE}(and paused)${C_RESET}"
   fi
 
@@ -4300,6 +4323,8 @@ list_blocked() {
   while IFS= read -r -d '' path; do
     if blocked_by_name "${path}"; then
       printf '%s\0%s\0' "${path}" "${BLOCK_REASON}"
+    elif [[ "${path}" == */ ]]; then # git lists a folder only when it is a repository of its own
+      is_submodule_path "${path%/}" || printf '%s\0%s\0' "${path}" "${NESTED_REPO_REASON}"
     elif [[ -f "${path}" && ! -L "${path}" ]]; then
       printf './%s\0' "${path}" >&3
     fi
@@ -4578,6 +4603,16 @@ set_index_entries() {
   fi
 }
 
+# A git repository inside this one that is no submodule: git would commit a link that means nothing to anybody else
+NESTED_REPO_REASON="is a git repository of its own, so the other computers would get an empty folder"
+is_submodule_path() {
+  local entry
+  while IFS= read -r -d '' entry; do
+    [[ "${entry#*$'\n'}" == "$1" ]] && return 0
+  done < <(git config -z -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null)
+  return 1
+}
+
 # A submodule commit that exists only here makes 'git push' refuse the whole repository. git pushes it along when it is on
 # a branch with a remote; otherwise only the user can, so the pointer waits.
 unpushable_submodule_commit() {
@@ -4591,6 +4626,15 @@ unpushable_submodule_commit() {
   else
     return 1
   fi
+}
+
+# blocked_link <path> <old mode> <commit>: must this submodule (or other link to a repository) wait? Sets BLOCK_REASON.
+blocked_link() {
+  if [[ "$2" != 160000 ]] && ! is_submodule_path "$1"; then
+    BLOCK_REASON="${NESTED_REPO_REASON}"
+    return 0
+  fi
+  unpushable_submodule_commit "$1" "$3"
 }
 
 # commit_changes [message]: commits what changed in SCOPE, scanned, as smart groups or, with a message, as one commit.
@@ -4723,7 +4767,7 @@ commit_changes_locked() {
         reason=""
         if in_list "${path}" ${QUARANTINED[@]+"${QUARANTINED[@]}"} ${HELD[@]+"${HELD[@]}"}; then
           reason="held"
-        elif blocked_by_name "${path}" || { [[ "${fields[1]}" == 160000 ]] && unpushable_submodule_commit "${path}" "${fields[3]}"; }; then
+        elif blocked_by_name "${path}" || { [[ "${fields[1]}" == 160000 ]] && blocked_link "${path}" "${fields[0]}" "${fields[3]}"; }; then
           reason="blocked"
           printf '%s\0%s\0' "${path}" "${BLOCK_REASON}" >> "${work}/blocked"
         fi
@@ -5684,7 +5728,13 @@ cmd_push() {
       echo -e "  ${C_RED}✕ Committing failed, so nothing was pushed. Details: ${LOG_FILE}${C_RESET}"
       return 1
       ;;
-    clean) echo -e "  ${C_SLATE}• Working tree clean (no new changes to commit)${C_RESET}" ;;
+    clean)
+      if [[ "${SCOPE}" != "." && -n "$(git status --porcelain -uall 2>/dev/null | head -n 1)" ]]; then
+        echo -e "  ${C_AMBER}▲ Nothing new in '${SCOPE}', and that is the only folder that is synced here. There are changes outside it.${C_RESET}"
+      else
+        echo -e "  ${C_SLATE}• Working tree clean (no new changes to commit)${C_RESET}"
+      fi
+      ;;
   esac
 
   if [[ -z "${remote}" && "${AUTO_CREATE_REMOTE}" != "true" ]]; then
@@ -6653,7 +6703,7 @@ cmd_resume() {
   fi
   echo -e "${C_GREEN}▶  Syncalibur resumed for $(basename "${REPO_ROOT}").${C_RESET}"
   if ! daemon_pid >/dev/null; then
-    echo -e "   ${C_AMBER}▲ No daemon is running here, so nothing syncs on its own. 'syncalibur save' syncs once, 'syncalibur start' starts it.${C_RESET}"
+    echo -e "   ${C_AMBER}▲ No daemon is running here, so nothing syncs on its own. 'syncalibur save' syncs once; this starts it: $(start_command)${C_RESET}"
   fi
 }
 
@@ -6663,7 +6713,7 @@ cmd_sync() {
   name="$(basename "${REPO_ROOT}")"
   if ! daemon_pid >/dev/null; then
     echo -e "${C_RED}✕ Nothing was synced: no daemon is running for ${name}.${C_RESET}" >&2
-    echo "  'syncalibur save' commits and pushes right now, 'syncalibur start' starts the daemon." >&2
+    echo "  'syncalibur save' commits and pushes right now; this starts the daemon: $(start_command)" >&2
     return 1
   fi
   if [[ -f "${PAUSE_FILE}" ]]; then
@@ -6840,7 +6890,8 @@ clashing_files() {
 
 # Finishes the operation in progress. With a side, further conflicts on the way get the same answer.
 finish_operation() {
-  local op="$1" side="$2" out markers
+  local op="$1" side="$2" out markers before
+  before="$(git rev-parse -q --verify HEAD)"
   while true; do
     if has_unmerged; then
       [[ -n "${side}" ]] || return 1
@@ -6861,6 +6912,7 @@ finish_operation() {
         echo -e "  ${C_RED}✕ Git could not commit the merge (see above). It is still in progress.${C_RESET}" >&2
         return 1
       fi
+      update_submodules "${before}"
       return 0
     fi
     if ! out="$(GIT_EDITOR=true git "${op}" --continue 2>&1)"; then
@@ -7032,6 +7084,8 @@ resolve_diverged() {
       return 1
     fi
   fi
+  # Or the next commit would take the submodules back to what they were
+  update_submodules "${backup}"
   clear_conflict_state
   echo -e "${C_GREEN}✓ Combined in commit $(git rev-parse --short HEAD).${C_RESET}"
   echo -e "  ${C_SLATE}Both versions stay in the history. Yours: git show ${backup}:<file>   The remote's: git show $(git rev-parse --short "${upstream}"):<file>${C_RESET}"
@@ -7348,7 +7402,7 @@ cmd_doctor() {
       check_item "OK" "Daemon Process" "Running (PID ${pid}) $(daemon_resource_badge "${pid}")"
     fi
   else
-    check_item "WARN" "Daemon Process" "Not running for this repository (start with 'syncalibur start')"
+    check_item "WARN" "Daemon Process" "Not running for this repository (start with: $(start_command))"
   fi
 
   # 5. Native OS Auto-Start
@@ -7381,8 +7435,19 @@ cmd_doctor() {
     check_item "WARN" "Push Destinations" "No remote: commits stay on this computer (auto-create on first push: ${AUTO_CREATE_REMOTE})"
   fi
 
+  local links="" entry
+  while IFS= read -r -d '' entry; do
+    [[ "${entry}" == "160000 "* ]] && ! is_submodule_path "${entry#*$'\t'}" && links="${links:+${links}, }${entry#*$'\t'}"
+  done < <(git -C "${REPO_ROOT}" ls-files -s -z 2>/dev/null)
+  [[ -z "${links}" ]] \
+    || check_item "WARN" "Nested Repositories" "$(printable "${links}"): the files in there are not synced, only a link that other computers can't follow. Remove its .git folder to sync them, or add it to .gitignore and run 'git rm --cached'"
+
   # 8. Self-Updater
-  if [[ "${SELF_AUTO_UPDATE}" == "true" && -n "${SELF_REPO_ROOT}" ]]; then
+  if [[ "${SELF_AUTO_UPDATE}" == "true" && -n "${SELF_REPO_ROOT}" && -s "${SELF_UPDATE_NOTE_FILE}" ]]; then
+    local note
+    note="$(head -n 1 "${SELF_UPDATE_NOTE_FILE}")"
+    check_item "WARN" "Self-Watching Updater" "The update to ${note:0:7} is not installed: ${note#* }"
+  elif [[ "${SELF_AUTO_UPDATE}" == "true" && -n "${SELF_REPO_ROOT}" ]]; then
     check_item "OK" "Self-Watching Updater" "Active on ${SELF_REPO_ROOT} (every ${SELF_CHECK_INTERVAL}s)"
   else
     check_item "WARN" "Self-Watching Updater" "Disabled"
@@ -8247,6 +8312,11 @@ xml_text() {
 cmd_install() {
   local arg program="" autostart=1
   ensure_go_engine || warn_no_engine
+  # There is one service, and it has one repository
+  if [[ -n "${REPLACED_REPO:-}" && -d "${REPLACED_REPO}" ]] && is_service_installed && ! [[ "${REPLACED_REPO}" -ef "${WATCH_PATH}" ]]; then
+    echo -e "${C_AMBER}▲ The service was for ${REPLACED_REPO}. It is for ${REPO_ROOT} now, and nothing syncs the other one any more.${C_RESET}"
+    echo "  To sync both: syncalibur fleet add $(shell_quote "${REPLACED_REPO}"); syncalibur fleet start"
+  fi
   install_global_cli_and_completions
 
   if [[ ! -f "${CONFIG_FILE}" || "${CONFIG_FILE}" == "$(resolve_path "${EXAMPLE_ENV_FILE}")" ]]; then
@@ -8699,6 +8769,13 @@ if (( HELP_REQUESTED )); then
   usage
   exit 0
 fi
+
+# 'syncalibur undo | head': when the reader leaves, the command still has to finish what it began
+case "${1:-}" in
+  save | quicksave | push | commit | undo | recover | redo | tidy | pull | resolve | abort | pr | release | install | uninstall | start | stop | restart | fleet | mode | shield | hook)
+    trap 'exec > /dev/null' PIPE
+    ;;
+esac
 
 case "${1:-}" in
   save | quicksave) shift; cmd_save "$@" ;;

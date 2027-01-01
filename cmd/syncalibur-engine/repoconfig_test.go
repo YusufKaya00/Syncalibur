@@ -64,16 +64,28 @@ func TestModePrecedence(t *testing.T) {
 
 func TestParseFleetEntryPaths(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{"my notes", "c#proj", "a+b", "[x]", "x manual"} {
+	for _, name := range []string{"my notes", "c#proj", "a+b", "[x]", "x manual", "x", "x #1", "x #1 [y]", "x [mode=y] z"} {
 		path := filepath.Join(dir, name)
 		if err := os.Mkdir(path, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		for suffix, mode := range map[string]string{"": "", " [mode=manual]": "manual", " [mode=manual] [remote=x] # note": "manual"} {
+		for suffix, mode := range map[string]string{"": "", " [mode=manual]": "manual", " [mode=manual] [remote=x] # note": "manual", " mode=manual": "manual", " idle": "manual", " pr  # [mode=manual]": "autopilot"} {
 			got := parseFleetEntry(path + suffix)
 			if got == nil || got.Path != path || got.Mode != mode {
 				t.Errorf("%q: %+v", name+suffix, got)
 			}
+		}
+	}
+}
+
+func TestDaemonStartCommand(t *testing.T) {
+	for repo, want := range map[string]string{
+		"/home/me/notes":    "syncalibur start /home/me/notes",
+		"/home/me/my notes": "syncalibur start '/home/me/my notes'",
+		"/home/it's":        `syncalibur start '/home/it'\''s'`,
+	} {
+		if got := daemonStartCommand(repo); got != want {
+			t.Errorf("got %s, want %s", got, want)
 		}
 	}
 }

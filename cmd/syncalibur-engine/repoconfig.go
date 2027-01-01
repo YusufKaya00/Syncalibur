@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -192,55 +193,57 @@ type fleetRepoConfig struct {
 	Interval string
 }
 
-// parseFleetEntry reads one line of repos.list: `path [mode=manual] [remote=x]`. The path ends at the first " [" and
-// may contain spaces; '#' starts a comment only at the line start or after a space. The old form without brackets
-// (`path mode=manual`, `path manual`) still works.
+var (
+	fleetAttr    = regexp.MustCompile(`^(.*\S)\s+\[?(mode|remote|interval)=([^\]\[\s]*)\]?$`)
+	fleetWord    = regexp.MustCompile(`^(.*\S)\s+(autopilot|manual|idle|sentinel|instant-push|instant|stream|continuous|commit-generator|commit-gen|developer|devops|pr)$`)
+	fleetComment = regexp.MustCompile(`^(.*\S)\s+#`)
+)
+
+// parseFleetEntry reads one line of repos.list: `path [mode=manual] [remote=x]`. A path may hold spaces, '#' and '[', so
+// the line is taken apart from its end until a folder is left. parse_fleet_line in syncalibur.sh does the same.
 func parseFleetEntry(line string) *fleetRepoConfig {
 	line = strings.TrimSpace(line)
-	for i := 0; i < len(line); i++ {
-		if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
-			line = strings.TrimSpace(line[:i])
-			break
-		}
-	}
-	if line == "" {
+	if line == "" || strings.HasPrefix(line, "#") {
 		return nil
 	}
+	path := expandHome(line)
 	cfg := &fleetRepoConfig{Remote: "origin"}
-	apply := func(attr string) bool {
-		k, v, ok := strings.Cut(attr, "=")
-		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
-		switch {
-		case ok && k == "mode":
-			cfg.Mode = canonicalizeMode(v)
-		case ok && k == "remote":
-			cfg.Remote = v
-		case ok && k == "interval":
-			cfg.Interval = v
-		case !ok && (k == "manual" || k == "autopilot"):
-			cfg.Mode = k
-		default:
-			return false
-		}
-		return true
-	}
-
-	path, attrs, bracketed := strings.Cut(line, " [")
-	if bracketed {
-		for _, attr := range strings.Split(attrs, "[") {
-			apply(strings.Trim(strings.TrimSpace(attr), "]"))
-		}
-	} else if !fileExists(expandHome(path)) {
+	for {
 		for {
-			i := strings.LastIndexAny(path, " \t")
-			if i < 0 || !apply(path[i+1:]) {
+			m := fleetAttr.FindStringSubmatch(path)
+			if m == nil {
 				break
 			}
-			path = strings.TrimSpace(path[:i])
+			path = m[1]
+			switch m[2] {
+			case "mode":
+				cfg.Mode = canonicalizeMode(m[3])
+			case "remote":
+				cfg.Remote = m[3]
+			case "interval":
+				cfg.Interval = m[3]
+			}
 		}
+		if info, err := os.Stat(path); err == nil && info.IsDir() {
+			break
+		}
+		// Not a folder. Older lists have the mode as a bare word, and people write comments behind the path
+		if m := fleetWord.FindStringSubmatch(path); m != nil {
+			if info, err := os.Stat(m[1]); err == nil && info.IsDir() {
+				path, cfg.Mode = m[1], canonicalizeMode(m[2])
+				break
+			}
+		}
+		m := fleetComment.FindStringSubmatch(path)
+		if m == nil {
+			break
+		}
+		// Attributes seen so far were part of the comment
+		path = m[1]
+		*cfg = fleetRepoConfig{Remote: "origin"}
 	}
-	cfg.Path = expandHome(strings.TrimSpace(path))
-	if abs, err := filepath.Abs(cfg.Path); err == nil {
+	cfg.Path = path
+	if abs, err := filepath.Abs(path); err == nil {
 		cfg.Path = abs
 	}
 	return cfg
@@ -285,4 +288,14 @@ func commonGitDir(gitDir string) string {
 		return dir
 	}
 	return filepath.Join(gitDir, dir)
+}
+
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_./:@%+,=-]+$`)
+
+// daemonStartCommand is what starts the daemon of one repository; without a path it would be the installed one's.
+func daemonStartCommand(repo string) string {
+	if !plainWord.MatchString(repo) {
+		repo = "'" + strings.ReplaceAll(repo, "'", `'\''`) + "'"
+	}
+	return "syncalibur start " + repo
 }

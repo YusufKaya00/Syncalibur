@@ -340,6 +340,18 @@ test_save_without_remote() {
   expect "not committed" in_head "${A}" x.txt
 }
 
+test_save_in_a_synced_subfolder() {
+  mkdir "${A}/notes"
+  echo n > "${A}/notes/n.txt"
+  echo x > "${A}/outside.txt"
+  export SYNCALIBUR_REPO_PATH="${A}/notes"
+  ok "${A}/notes" save
+  expect "notes/n.txt not pushed" remote_has notes/n.txt
+  ok "${A}/notes" save
+  says "Nothing new in 'notes'"
+  silent_on "tree clean"
+}
+
 test_save_push_rejected() {
   printf '#!/bin/sh\necho no thanks >&2\nexit 1\n' > "${R}/hooks/pre-receive"
   chmod +x "${R}/hooks/pre-receive"
@@ -632,6 +644,56 @@ test_resolve_in_merge() {
   resolved "${B}" "from b"
   git -C "${B}" log -1 --format=%B | grep -q '^#' && die "comment lines in the commit message"
   return 0
+}
+
+# 'syncalibur resolve --ours | head -n 1'
+test_reader_that_leaves() {
+  diverge
+  (cd "${B}" && syncalibur resolve --ours 2>&1 < /dev/null | :)
+  resolved "${B}" "from b"
+  expect "not pushed" test "$(head_of "${R}" refs/heads/main)" = "$(head_of "${B}")"
+  commit "${B}" c.txt c
+  commit "${B}" d.txt d
+  local want
+  want="$(head_of "${B}" HEAD~2)"
+  (cd "${B}" && syncalibur undo 2 2>&1 < /dev/null | :)
+  at "${B}" "${want}" "the undo"
+  expect "not paused" test -e "${B}/.git/syncalibur.pause"
+}
+
+test_resolve_submodule() {
+  git config --global protocol.file.allow always
+  git init -q --bare "${S}/srv/sub.git"
+  git clone -q "${S}/srv/sub.git" "${S}/sub" 2> /dev/null
+  local n theirs base=0
+  for n in base one two; do
+    echo "${n}" > "${S}/sub/s.txt"
+    git -C "${S}/sub" add -A
+    git -C "${S}/sub" commit -qm "${n}"
+    git -C "${S}/sub" push -q origin "HEAD:refs/heads/${n}" "HEAD~${base:-0}:refs/heads/main"
+    git -C "${S}/sub" reset -q --hard "HEAD~${base:-0}"
+    base=1
+  done 2> /dev/null
+  git -C "${A}" submodule --quiet add "${S}/srv/sub.git" sub 2> /dev/null
+  git -C "${A}/sub" checkout -q origin/base
+  git -C "${A}" add -A
+  git -C "${A}" commit -qm "add sub"
+  push "${A}"
+  git -C "${B}" pull -q
+  git -C "${B}" submodule --quiet update --init 2> /dev/null
+  git -C "${A}/sub" checkout -q origin/one
+  git -C "${A}" commit -qam "sub one"
+  push "${A}"
+  theirs="$(git -C "${A}" rev-parse HEAD:sub)"
+  git -C "${B}/sub" checkout -q origin/two
+  git -C "${B}" commit -qam "sub two"
+  [[ "$(git -C "${B}" rev-parse HEAD:sub)" != "${theirs}" ]] || die "setup: no conflict"
+  ok "${B}" resolve --theirs
+  [[ "$(git -C "${B}" rev-parse HEAD:sub)" == "${theirs}" ]] || die "not theirs"
+  expect "the submodule still has the other commit" clean "${B}"
+  echo x > "${B}/x.txt"
+  ok "${B}" save
+  [[ "$(git -C "${R}" rev-parse main:sub)" == "${theirs}" ]] || die "the next save undid it"
 }
 
 test_resolve_in_rebase() {

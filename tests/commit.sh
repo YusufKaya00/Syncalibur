@@ -631,6 +631,30 @@ test_submodule_commit_not_on_its_remote() {
   expect "the pointer was not committed after the push" test "$(git rev-parse HEAD:sub)" = "$(git -C sub rev-parse HEAD)"
 }
 
+# Git would commit a link to a commit that only this computer has, and none of the files
+test_nested_repository() {
+  git init -q inner
+  echo text > inner/note.md
+  git init -q "new one"
+  echo text > "new one/note.md"
+  git -C inner add -A
+  git -C inner commit -qm inner
+  echo x > a.md
+  commits 0
+  expect "a.md is missing" in_head a.md
+  expect "a link was committed" test -z "$(git ls-files -s | grep ^160000)"
+  expect "the log does not say why" logged "Not committing 'inner/': is a git repository of its own"
+  expect "the empty one is not named" logged "Not committing 'new one/': is a git repository of its own"
+  git add inner 2> /dev/null
+  echo y > b.md
+  commits 0
+  expect "b.md is missing" in_head b.md
+  expect "the link that the user staged was committed" test -z "$(git ls-tree HEAD | grep ^160000)"
+  rm -rf inner/.git
+  commits 0
+  expect "the files are not committed without .git" head_is inner/note.md text
+}
+
 # ------------------------------------------------------------------ secrets
 
 test_secret_quarantined_once() {
