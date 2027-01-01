@@ -5409,6 +5409,9 @@ push_as_pull_request() {
   send_webhook_notification "summary" "⇄ Auto-Opened Pull Request ($(basename "${REPO_ROOT}"))" "${pr_title} (${pr_branch} -> ${branch})" "${pr_body}"
 }
 
+# What git says when the remote has moved on, also between its own look and the push
+SOMEBODY_WAS_FASTER='fetch first|non-fast-forward|cannot lock ref .* is at [0-9a-f]+ but expected|incorrect old value'
+
 # push_changes <remote> <branch> [1]: pushes to every push URL of the remote and records the push state; with 1 only to the
 # one it pulls from, because the others have just failed and wait for their next try (MIRROR_BEHIND).
 #   0 = every target has the branch (or a pull request was opened)
@@ -5494,7 +5497,7 @@ push_changes() {
           record_push_state "IN_SYNC" "Pull Request for '${branch}' opened"
           return 0
         fi
-      elif [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+      elif [[ "${BIDIRECTIONAL_SYNC}" == "true" ]] && grep -qiE "${SOMEBODY_WAS_FASTER}" <<< "${RUN_OUTPUT}"; then
         summary="${RUN_OUTPUT}"
         if safe_bidirectional_sync "${remote}" "${branch}" 1; then
           sha="$(git rev-parse -q --verify "refs/heads/${branch}")"
@@ -5529,19 +5532,19 @@ push_changes() {
     else
       if (( rc == 124 )); then
         summary="the push takes too long"
-      elif (( by_url && ! first )) && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+      elif (( by_url && ! first )) && grep -qiE "${SOMEBODY_WAS_FASTER}" <<< "${RUN_OUTPUT}"; then
         summary="it has commits that the others don't have"
       else
         summary="$(push_error_summary "${RUN_OUTPUT}")"
       fi
-      if [[ "${BIDIRECTIONAL_SYNC}" != "true" ]] && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+      if [[ "${BIDIRECTIONAL_SYNC}" != "true" ]] && grep -qiE "${SOMEBODY_WAS_FASTER}" <<< "${RUN_OUTPUT}"; then
         summary="another computer pushed first, and pulling is switched off here; 'syncalibur pull' gets those commits"
       fi
       failed="${failed:+${failed}; }${name}: ${summary}"
       failed_count=$(( failed_count + 1 ))
       fail_output="${fail_output:+${fail_output}$'\n'}${RUN_OUTPUT}"
       # Refused by the one we pull from: wait until that is settled
-      if (( first && by_url )) && grep -qiE 'fetch first|non-fast-forward' <<< "${RUN_OUTPUT}"; then
+      if (( first && by_url )) && grep -qiE "${SOMEBODY_WAS_FASTER}" <<< "${RUN_OUTPUT}"; then
         break
       fi
     fi

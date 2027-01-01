@@ -696,6 +696,25 @@ two_push_urls() {
   done
 }
 
+test_two_pushes_at_the_same_moment() {
+  commit b b.md b
+  G b push -q "${R}" HEAD:refs/heads/elsewhere
+  # The other computer's push lands after git has looked at the remote and before it writes
+  cat > "${R}/hooks/pre-receive" <<EOF2
+#!/bin/sh
+[ -e "${S}/once" ] && exit 0
+touch "${S}/once"
+env -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES git -C "${R}" update-ref refs/heads/main "$(head_of "${DIR[b]}")"
+EOF2
+  chmod +x "${R}/hooks/pre-receive"
+  commit a a.md a
+  save a || { show "${S}/save.out"; die "'save' failed"; }
+  expect "test setup: nobody was faster" grep -q "cannot lock ref" "$(log_of a)"
+  expect "it looks like a failure" not logged a "Push failed"
+  expect "a is not on the remote" remote_is a.md a
+  expect "b is gone" remote_is b.md b
+}
+
 test_backup_url_catches_up() {
   two_push_urls a b
   mv "${S}/srv/backup.git" "${S}/srv/gone.git"
