@@ -557,7 +557,7 @@ test_blocked_files_in_a_new_repo() {
 # A move is a deletion and a new file. When the new one is held back, the other computers must keep the old one.
 test_moved_files_that_are_held_back() {
   printf 'a\0b' > pic.png
-  printf 'a\0c' > old.dat
+  printf '%40d\0c' 1 > old.dat
   printf 'a\0d' > gone.png
   printf 'a\0e' > private.png
   leak note.md

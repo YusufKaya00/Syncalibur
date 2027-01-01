@@ -3024,7 +3024,7 @@ git_operation() {
 
 # 0 = a git process works in this repository, or we can't tell
 git_is_running_here() {
-  local dir exe line sub
+  local dir exe line sub pid=""
   if [[ -e /proc/self/cwd ]]; then
     for dir in /proc/[0-9]*; do
       exe="$(readlink "${dir}/exe" 2>/dev/null)" || continue
@@ -3036,6 +3036,21 @@ git_is_running_here() {
     done
     return 1
   fi
+  if command -v lsof >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      case "${line}" in
+        p*) pid="${line#p}" ;;
+        n*)
+          [[ "${line#n}/" == "${REPO_ROOT}/"* ]] || continue
+          # shellcheck disable=SC2046
+          sub="$(set -f; git_subcommand $(ps -o args= -p "${pid}" 2>/dev/null))"
+          git_changes_files "${sub}" && return 0
+          ;;
+      esac
+    done < <(lsof -a -c git -d cwd -Fpn 2>/dev/null)
+    return 1
+  fi
+  # No way to ask where it runs
   while IFS= read -r line; do
     case "${line}" in
       git\ * | */git\ * | git-* | */git-*) ;;
@@ -4838,9 +4853,9 @@ commit_changes() {
   COMMIT_AGAIN=0
   local rc=0 work="${GIT_DIR}/syncalibur.commit" tries=0
   cd "${REPO_ROOT}" || return 1
-  # The daemon may be in the middle of a pull
+  # The daemon may be in the middle of a pull, or git of a commit
   until recover_interrupted_sync; do
-    if (( ++tries > 50 )) || [[ "${RECOVER_PROBLEM}" != "Another Syncalibur command is pulling" ]]; then
+    if (( ++tries > 50 )) || [[ "${RECOVER_PROBLEM}" == *"(is the disk full?)" ]]; then
       log "▲ Nothing is committed now: ${RECOVER_PROBLEM}."
       return 1
     fi
@@ -4888,6 +4903,8 @@ hold_moved_files() {
     for new in "${held[@]}"; do
       [[ -f "${new}" && ! -L "${new}" ]] || continue
       if [[ "${new##*/}" != "${path##*/}" ]]; then
+        # Many small files are the same by chance
+        (( size >= 32 )) || continue
         [[ "$(file_size_bytes "./${new}")" == "${size}" && "$(git hash-object -- "./${new}" 2>/dev/null)" == "${olds[i]#* }" ]] || continue
       fi
       [[ -z "$(git --literal-pathspecs ls-tree "${base}" -- "${new}" 2>/dev/null)" ]] || continue
@@ -4971,6 +4988,8 @@ commit_changes_locked() {
   # not the index, which is locked until then; that copy would take it back.
   head_ref="$(git symbolic-ref -q HEAD || true)"
   if head="$(git rev-parse -q --verify HEAD 2>/dev/null)"; then base="${head}"; else base="$(git hash-object -t tree /dev/null)"; fi
+  # Nothing of the daemon's once it is paused: 'undo' moves HEAD right after it has written this file
+  [[ -z "${DAEMON_RUNNING:-}" || ! -f "${PAUSE_FILE}" ]] || return 1
   for (( i = 0; i < 50; i++ )); do
     [[ -e "${GIT_DIR}/index.lock" ]] || break
     sleep 0.1
@@ -8127,7 +8146,7 @@ run_daemon() {
 
     # Honor interactive pause toggle from `syncalibur status` / `syncalibur pause`
     if [[ -f "${PAUSE_FILE}" ]]; then
-      was_paused=1 look_again=1 checked="" idle_snapshot="" next_retry=0
+      was_paused=1 look_again=1 checked="" idle_snapshot="" hold_snapshot="" next_retry=0
       notice "▲  Paused by user. Run 'syncalibur resume' or press [p] in 'syncalibur status' to resume."
       for rc in 1 2 3 4 5; do
         nap "${POLL_INTERVAL}"
@@ -8232,7 +8251,8 @@ run_daemon() {
           fi
           (( force_sync )) || wait_for_quiet
           look_again=1
-          if ! on_branch "${branch}" || repo_busy > /dev/null; then
+          # 'undo' pauses first, and then puts files back that look like new ones
+          if [[ -f "${PAUSE_FILE}" ]] || ! on_branch "${branch}" || repo_busy > /dev/null; then
             checked=""
             continue
           fi
@@ -8283,7 +8303,7 @@ run_daemon() {
     if (( push_pending && MIRROR_BEHIND && now < next_retry )) && [[ "$(git rev-parse -q --verify HEAD)" != "${tried_head}" ]]; then
       only_main=1
     fi
-    if (( push_pending && ! PULL_BLOCKED && (only_main || now >= next_retry) )); then
+    if (( push_pending && ! PULL_BLOCKED && (only_main || now >= next_retry) )) && [[ ! -f "${PAUSE_FILE}" ]]; then
       local remaining=$(( BURST_COOLDOWN - (now - last_commit_ts) ))
       # Not forever: somebody may be writing all day
       if (( ! force_sync && BURST_COOLDOWN > 0 && last_commit_ts > 0 && remaining > 0 && now - first_commit_ts < MAX_DEBOUNCE )); then
@@ -9050,7 +9070,18 @@ fi
 # 'syncalibur undo | head': when the reader leaves, the command still has to finish what it began
 case "${1:-}" in
   save | quicksave | push | commit | undo | recover | redo | tidy | pull | resolve | abort | pr | release | install | uninstall | start | stop | restart | fleet | mode | shield | hook)
-    trap 'exec > /dev/null' PIPE
+    if (( BASH_VERSINFO[0] >= 4 )); then
+      trap 'exec > /dev/null' PIPE
+    elif [[ -p /dev/stdout ]]; then
+      # This bash keeps text that it could not write, and puts it into the next pipe, which may be git's
+      relay_output() {
+        local line
+        trap '' PIPE
+        while IFS= read -r line || [[ -n "${line}" ]]; do printf '%s\n' "${line}" 2> /dev/null || break; done
+        cat > /dev/null
+      }
+      if [[ /dev/stdout -ef /dev/stderr ]]; then exec > >(relay_output) 2>&1; else exec > >(relay_output); fi
+    fi
     ;;
 esac
 

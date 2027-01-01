@@ -987,6 +987,23 @@ test_steady_edits_are_pushed() {
   wait_for 30 "a push between the edits" on_remote log.md
 }
 
+test_undo_while_the_daemon_waits() {
+  change_cfg a DEBOUNCE_WAIT 4
+  commit a one.md one
+  commit a two.md two
+  push a
+  start a
+  local first
+  first="$(G a rev-parse HEAD~1)"
+  echo edit > "${DIR[a]}/edit.md"
+  wait_for 15 "the daemon to see the edit" logged a "waiting for writes to settle"
+  sync a undo > /dev/null || die "'undo' failed"
+  holds_for 8 "the daemon committed what was undone" test "$(head_of "${DIR[a]}")" = "${first}"
+  sync a resume > /dev/null
+  wait_for 25 "the edit on the remote" remote_is edit.md edit
+  expect "two.md is gone" remote_is two.md two
+}
+
 # fake_clock: 'date' is ahead by the seconds in ${S}/ahead
 fake_clock() {
   local real
