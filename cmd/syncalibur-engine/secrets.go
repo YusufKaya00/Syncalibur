@@ -59,6 +59,7 @@ type signature struct {
 	kind          string
 	literals      []string // one of these must occur; found first because that is much cheaper than the regex
 	foldCase      bool     // literals are lower case and compared with the lower-cased text
+	loose         bool     // foldCase, but the value may hold any character
 	before, after int      // bytes around the literal that the regex gets to see
 	re            *regexp.Regexp
 	accept        func(text []byte, m []int) bool // m as in FindSubmatchIndex
@@ -85,6 +86,7 @@ var signatures = []signature{
 	{kind: "Stripe key", literals: []string{"sk_live_", "sk_test_", "rk_live_", "rk_test_"}, before: 2, after: 300, re: regexp.MustCompile(tokenStart + `[sr]k_(?:live|test)_[0-9a-zA-Z]{24,}`)},
 	{kind: "webhook signing secret", literals: []string{"whsec_"}, after: 120, re: regexp.MustCompile(`whsec_[A-Za-z0-9+/=]{32,}`)},
 	{kind: "private key", literals: []string{"-----BEGIN "}, after: 60, re: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`), accept: acceptKeyBody},
+	{kind: "private key in base64", literals: []string{"LS0tLS1CRUdJTi"}, after: 120, re: regexp.MustCompile(`LS0tLS1CRUdJTi[A-Za-z0-9+/]{30,}`), accept: acceptEncodedKey},
 	{kind: "Google API key", literals: []string{"AIza"}, before: 2, after: 60, re: regexp.MustCompile(tokenStart + `AIza[A-Za-z0-9_-]{35}`)},
 	{kind: "Google OAuth secret", literals: []string{"GOCSPX-"}, after: 60, re: regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{28}`)},
 	{kind: "Google OAuth token", literals: []string{"ya29."}, before: 2, after: 300, re: regexp.MustCompile(tokenStart + `ya29\.[A-Za-z0-9_-]{40,}`)},
@@ -108,13 +110,16 @@ var signatures = []signature{
 	{kind: "Linear key", literals: []string{"lin_api_"}, after: 60, re: regexp.MustCompile(`lin_api_[A-Za-z0-9]{40}`)},
 	{kind: "Notion token", literals: []string{"ntn_"}, before: 2, after: 80, re: regexp.MustCompile(tokenStart + `ntn_[A-Za-z0-9]{40,}`)},
 	{kind: "Notion token", literals: []string{"secret_"}, before: 2, after: 60, re: regexp.MustCompile(tokenStart + `secret_[A-Za-z0-9]{43}\b`), accept: acceptMixedCase},
+	{kind: "Fly.io token", literals: []string{"fm1_", "fm2_"}, before: 2, after: 300, re: regexp.MustCompile(tokenStart + `fm[12]_[A-Za-z0-9+/_=-]{40,}`), accept: acceptRandomPart},
 	{kind: "Supabase secret key", literals: []string{"sb_secret_"}, after: 60, re: regexp.MustCompile(`sb_secret_[\w-]{31}`)},
 	{kind: "JSON web token", literals: []string{"eyJ"}, before: 2, after: 4096, re: regexp.MustCompile(tokenStart + `eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{20,}`), accept: acceptJWT},
 	{kind: "password in a URL", literals: []string{"://"}, before: 24, after: 400,
-		re: regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s:/@"'<>${}\x60\\]*:([^\s:/@"'<>${}*\x60\\]{8,})@([A-Za-z0-9.-]+)`), accept: acceptURLPassword},
+		re: regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s:/@"'<>${}\x60\\]*:([^\s:/@"'<>{}*\x60\\]{8,})@([A-Za-z0-9.-]+)`), accept: acceptURLPassword},
 	{kind: "credential", literals: []string{"secret", "passw", "pwd", "token", "bearer", "key"}, foldCase: true, before: 40, after: 400,
-		re: regexp.MustCompile(`(?i)((?:api[_-]?key|secret|passw(?:or)?d|pwd|(?:auth|access|refresh|bot|session)[_-]?token|(?:access|private|encryption|signing|master|account|storage|secret)[_-]?key)[\w-]{0,24}["'\x60\\]*\s*(?::=|=>|[:=])\s*(?:[a-z]?["'\x60\\]+)?|\bbearer(?:\s*[:=]\s*|\s+)["'\x60\\]*)` +
+		re: regexp.MustCompile(`(?i)((?:api[_-]?key|secret|passw(?:or)?d|pwd|(?:auth|access|refresh|bot|session)[_-]?token|(?:access|auth|private|encryption|signing|master|account|storage|secret)[_-]?key)[\w-]{0,24}["'\x60\\]*\s*(?::=|=>|[:=])\s*(?:[a-z]?["'\x60\\]+)?|\bbearer(?:\s*[:=]\s*|\s+)["'\x60\\]*)` +
 			`([A-Za-z0-9_\-+/.~]{20,}=*)`), accept: acceptAssignment},
+	{kind: "password", literals: []string{"passw", "pwd", "parola", "ifre"}, foldCase: true, before: 8, after: 200, loose: true,
+		re: regexp.MustCompile(`(?i)(?:passw(?:or)?[dt]|pwd|parola|[sş][iı]fre)[\pL\d_'’-]{0,24}(?:["'\x60*)]*\s*(?::=|=>|[:=|])\s*["'\x60*]*|>)([^\s"'\x60|<>]{14,100})`), accept: acceptPassword},
 }
 
 // A token may follow an escaped line break in a string: "a\nTOKEN".
@@ -128,10 +133,23 @@ func (s *signature) hopeless(text []byte, at int) bool {
 		}
 		return 0
 	}
+	if s.loose {
+		return !separatorFollows(text, at)
+	}
 	if s.foldCase { // name, separator, value: is there a value of that length nearby?
 		return !valueFollows(text, at)
 	}
 	switch s.literals[0] {
+	case "eyJ": // in the middle of a token, or not followed by a second part
+		if at > 0 && isTokenByte(text[at-1]) && text[at-1] != '=' && (at < 2 || text[at-2] != '\\') {
+			return true
+		}
+		for i := 3; i < 4096; i++ {
+			if c := next(i); !isASCIIAlnum(c) && c != '-' && c != '_' {
+				return c != '.' || next(i+1) != 'e'
+			}
+		}
+		return true
 	case "SK":
 		return !isHexByte(next(2)) || !isHexByte(next(3)) || !isHexByte(next(4))
 	case "://": // needs a colon and an @ before the path starts
@@ -145,6 +163,19 @@ func (s *signature) hopeless(text []byte, at int) bool {
 			case c <= ' ' || c == '/' || c == '"' || c == '\'' || c == '<' || c == '>':
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// separatorFollows: the name ends, and what comes looks like an assignment.
+func separatorFollows(text []byte, at int) bool {
+	for i := at; i < len(text) && i < at+48; i++ {
+		switch c := text[i]; {
+		case c == ':' || c == '=' || c == '|' || c == '>':
+			return true
+		case c == '\n' || c == ',' || c == ';' || c == '(' || c == '.':
+			return false
 		}
 	}
 	return false
@@ -274,11 +305,17 @@ func acceptRandomValue(text []byte, m []int) bool {
 
 var hashNameRegex = regexp.MustCompile(`(?i)(?:hash|sha\d*|md5|digest|checksum|fingerprint|commit|etag|_id|public)[\w-]*["'\x60\\]*\s*(?::=|=>|[:=])`)
 
+// Values ending like this are types and names in code: `private_key: ed25519.Ed25519PrivateKey`.
+var typeNameRegex = regexp.MustCompile(`[a-z](?:Key|Token|Secret|Password|Types?|String|Bytes|Str)$`)
+
 func acceptAssignment(text []byte, m []int) bool {
 	if m[5] < len(text) && text[m[5]] == '(' || isPlaceholder(text[m[4]:m[5]]) {
 		return false
 	}
 	v := string(text[m[4]:m[5]])
+	if publicValueRegex.MatchString(v) || typeNameRegex.MatchString(v) && longestDotPart(v) < 32 {
+		return false
+	}
 	if pureHexRegex.MatchString(v) {
 		return calculateShannonEntropy(v) >= 2.8 && !hashNameRegex.Match(text[m[2]:m[3]])
 	}
@@ -295,16 +332,61 @@ func acceptAssignment(text []byte, m []int) bool {
 	return !uuidRegex.MatchString(v) && !looksLikePath(v) && !isWordy(v) && calculateShannonEntropy(v) >= minEntropy
 }
 
+// acceptPassword takes what a generator made: letters, digits and punctuation in no order. What people make up, and
+// expressions, have longer runs of the same kind. Values without punctuation are acceptAssignment's.
+func acceptPassword(text []byte, m []int) bool {
+	v := strings.TrimRight(string(text[m[2]:m[3]]), `,;.)]}`)
+	lower := strings.ToLower(v)
+	if len(v) < 14 || len(v) > 80 || !hasLetterAndDigit(v) || strings.ContainsAny(v, `([{\`) || strings.Contains(v, "://") ||
+		strings.Contains(lower, "ssw0rd") || strings.Contains(lower, "ssword") || looksLikePath(v) || isPlaceholder([]byte(v)) || isSequence(v) {
+		return false
+	}
+	kindOf := func(c byte) int {
+		switch {
+		case c >= 'a' && c <= 'z':
+			return 0
+		case c >= 'A' && c <= 'Z':
+			return 1
+		case c >= '0' && c <= '9':
+			return 2
+		case c >= 0x80 || c == '-' || c == '_' || c == '.' || c == '/' || c == ':':
+			return 4 // in names, dates and paths as well
+		}
+		return 3
+	}
+	var seen [5]int
+	changes := 0
+	for i := 0; i < len(v); i++ {
+		seen[kindOf(v[i])]++
+		if i > 0 && kindOf(v[i]) != kindOf(v[i-1]) {
+			changes++
+		}
+	}
+	return seen[3] > 0 && seen[0]+seen[1] > 0 && seen[2] > 0 && seen[4] <= len(v)/5 && changes*2 >= len(v) &&
+		wordShare(v) < 0.4 && calculateShannonEntropy(v) >= 3.4
+}
+
 var dummyPasswordRegex = regexp.MustCompile(`(?i)^(?:[a-z_-]*(?:pass|pwd|secret|token|user|admin|example)[a-z_-]*\d{0,4}|postgres|changeme|x-oauth-basic|x-access-token|[*.x]+)$`)
+var variableRegex = regexp.MustCompile(`^%?\$+\(?[A-Za-z_][A-Za-z0-9_]*\)?$|^%[A-Za-z_]+%$`)
 var dummyHostRegex = regexp.MustCompile(`(?i)^(?:localhost|127\.[\d.]+|0\.0\.0\.0|host(?:name)?|server|ip|domain|.*\.?example(?:\.\w+)?|.*\.(?:local|localhost|test|invalid|example)|(?:your|my)[-.]?(?:host|domain|server|db)(?:\.\w+)?)$`)
 
 func acceptURLPassword(text []byte, m []int) bool {
 	pass, host := string(text[m[2]:m[3]]), string(text[m[4]:m[5]])
+	if variableRegex.MatchString(pass) {
+		return false
+	}
 	if dummyPasswordRegex.MatchString(pass) || dummyHostRegex.MatchString(strings.TrimRight(host, ".")) {
 		return false
 	}
 	// A bare name is a container or a machine in the same network, usually with a throwaway password.
 	return strings.Contains(host, ".") || (hasLetterAndDigit(pass) && !isWordy(pass) && calculateShannonEntropy(pass) >= 3)
+}
+
+// acceptEncodedKey: base64 of "-----BEGIN" is how Kubernetes and CI settings carry certificates, and private keys.
+func acceptEncodedKey(text []byte, m []int) bool {
+	v := text[m[0]:min(m[1], m[0]+72)]
+	head, _ := base64.StdEncoding.DecodeString(string(v[:len(v)/4*4]))
+	return bytes.Contains(head, []byte("PRIVATE KEY"))
 }
 
 var keyBodyRegex = regexp.MustCompile(`[A-Za-z0-9+/]{40,}`)
@@ -509,12 +591,15 @@ var (
 // Value of a credential assignment in prose, tables or code: `token: X`, `API key (prod) = X`, `| Password | X |`, `Bearer X`.
 // \x60 is a backtick.
 var docCredentialRegex = regexp.MustCompile(`(?i)(?:` +
-	`(?:key|token|secret|passw(?:or)?d|credential|bearer|basic)[\pL\w'’-]*["'\x60*]*` + // name
+	`(?:key|token|secret|passw(?:or)?[dt]|credential|bearer|basic|anahtar|parola|[sş][iıİ]fre|jeton)[\pL\w'’-]*["'\x60*]*` + // name
 	`(?:\s*(?:\(|for\s|:)[^=|,.;\x60]{0,30}[:=|]|(?:\s+is)?[\s:=|])` + // qualifier or type, then the separator
 	`|auth[\w-]*["'\x60*]*\s*[:=])` +
 	`["'\x60*\s:=|>→–—-]*([^\s"'\x60|]{24,})`)
 
-var docCredentialWords = [][]byte{[]byte("key"), []byte("token"), []byte("secret"), []byte("passw"), []byte("credential"), []byte("bearer"), []byte("basic"), []byte("auth")}
+var docCredentialWords = [][]byte{[]byte("key"), []byte("token"), []byte("secret"), []byte("passw"), []byte("credential"), []byte("bearer"), []byte("basic"), []byte("auth"),
+	[]byte("anahtar"), []byte("parola"), []byte("ifre"), []byte("İfre"), []byte("jeton")}
+
+var fingerprintRegex = regexp.MustCompile(`(?i)^(?:sha256|sha1|md5):`)
 
 // Link targets often carry harmless signed query strings
 var docLinkTargetRegex = regexp.MustCompile(`\]\([^)]*\)`)
@@ -589,7 +674,7 @@ func isDocFile(name string) bool {
 	return false
 }
 
-var nonSecretPEMBegin = regexp.MustCompile(`^-----BEGIN (?:(?:X509 |TRUSTED |ATTRIBUTE )?CERTIFICATE|CERTIFICATE REQUEST|NEW CERTIFICATE REQUEST|(?:RSA |EC |SSH2 )?PUBLIC KEY|PKCS7|CMS|PGP (?:PUBLIC KEY BLOCK|SIGNATURE|SIGNED MESSAGE|MESSAGE))-----$`)
+var nonSecretPEMBegin = regexp.MustCompile(`^-----BEGIN (?:(?:X509 |TRUSTED |ATTRIBUTE )?CERTIFICATE|CERTIFICATE REQUEST|NEW CERTIFICATE REQUEST|(?:RSA |EC |SSH2 )?PUBLIC KEY|PKCS7|CMS|AGE ENCRYPTED FILE|PGP (?:PUBLIC KEY BLOCK|SIGNATURE|SIGNED MESSAGE|MESSAGE))-----$`)
 
 type entropyScanner struct {
 	doc        bool
@@ -660,7 +745,7 @@ func (e *entropyScanner) scanLine(line, lower []byte) string {
 		if !tokenStandsAlone(line, start, i) {
 			continue
 		}
-		if tok := suspiciousToken(string(line[start:i])); tok != "" {
+		if tok := suspiciousToken(string(line[start:i])); tok != "" && !labelledPublic(line[:start]) {
 			return tok
 		}
 	}
@@ -703,8 +788,12 @@ func (e *entropyScanner) scanDocLine(line, lower []byte) string {
 		return ""
 	}
 	// Notes are full of harmless IDs, so only the value of a credential assignment is a suspect
-	for _, m := range docCredentialRegex.FindAllSubmatch(docLinkTargetRegex.ReplaceAllLiteral(line, []byte("]")), -1) {
-		w := strings.Trim(string(m[1]), `"'=:,;()[]{}<>$*`+"`")
+	line = docLinkTargetRegex.ReplaceAllLiteral(line, []byte("]"))
+	for _, m := range docCredentialRegex.FindAllSubmatchIndex(line, -1) {
+		w := strings.Trim(string(line[m[2]:m[3]]), `"'=:,;()[]{}<>$*`+"`")
+		if fingerprintRegex.MatchString(w) || labelledPublic(line[:m[2]]) {
+			continue
+		}
 		if strings.ContainsAny(w, "()[]{}<>^&|;*~$\\") || strings.Contains(w, "://") || strings.Contains(w, "@") && strings.Contains(w, ".") || strings.Contains(w, ":-") {
 			continue
 		}
@@ -713,6 +802,17 @@ func (e *entropyScanner) scanDocLine(line, lower []byte) string {
 		}
 	}
 	return ""
+}
+
+// Made to be seen by everybody, or encrypted: age recipients, PostHog, Stripe and Supabase keys for the browser, Sealed
+// Secrets, sops.
+var publicValueRegex = regexp.MustCompile(`^(?:age1[0-9a-z]{50,}|phc_|pk_(?:live|test)_|sb_publishable_|Ag[A-D][A-Za-z0-9+/]{200,}|ENC\[)`)
+
+// What stands right before a public value
+var publicLabelRegex = regexp.MustCompile(`(?:site-verification|public[ _-]?key|publishable|recipient|fingerprint|client[_-]?id)[^a-z]{0,8}(?:content)?[^a-z]{0,8}$|(?:sha\d+|md5):$`)
+
+func labelledPublic(before []byte) bool {
+	return publicLabelRegex.Match(bytes.ToLower(before[max(0, len(before)-48):]))
 }
 
 var harmlessSuffixes = []string{".md", ".go", ".ts", ".tsx", ".js", ".json", ".yaml", ".yml", ".tf", ".png", ".jpg", ".html", ".css", ".sh", ".py", ".txt", ".crt", ".crl", ".googleusercontent.com"}
@@ -724,6 +824,9 @@ func suspiciousToken(w string) string {
 		w = w[idx+1:]
 	}
 	w = strings.Trim(w, ".,-:")
+	if publicValueRegex.MatchString(w) {
+		return ""
+	}
 	if len(w) < 24 || !hasLetterAndDigit(w) || uuidRegex.MatchString(w) || pureHexRegex.MatchString(w) || youtubeChannelRegex.MatchString(w) {
 		return ""
 	}
@@ -787,6 +890,8 @@ var sensitiveContentRules = []struct {
 	{regexp.MustCompile(`(?:^|/)\.docker/config\.json$|(?:^|/)\.dockerconfigjson$`), regexp.MustCompile(`"(?:auth|identitytoken|registrytoken)"\s*:\s*"([^"]{8,})"`)},
 	{regexp.MustCompile(`(?:^|/)auth\.json$`), regexp.MustCompile(`(?i)"[\w-]*(?:token|password|secret|api_?key|private_?key|auth|basic|bearer)[\w-]*"\s*:\s*"([A-Za-z0-9+/_.=~-]{20,})"`)},
 	{regexp.MustCompile(`(?:^|/)wp-config\.php$`), regexp.MustCompile(`(?i)define\(\s*['"]DB_PASSWORD['"]\s*,\s*['"]([^'"\n]{4,})['"]`)},
+	{regexp.MustCompile(`(?:^|/)secrets?\.json$`), regexp.MustCompile(`(?i)"[\w.-]*(?:password|passwd|token|secret|api_?key|private_?key)[\w.-]*"\s*:\s*"([^"\s]{6,})"`)},
+	{regexp.MustCompile(`(?:^|/)secrets?\.toml$`), regexp.MustCompile(`(?im)^\s*["']?[\w.-]*(?:password|passwd|token|secret|api_?key|private_?key)[\w.-]*["']?\s*=\s*["']([^"'\s]{6,})["']`)},
 	{regexp.MustCompile(`(?:^|/)secrets?\.ya?ml$`), regexp.MustCompile(`(?im)^\s*[\w.-]*(?:password|passwd|token|secret|api_?key|private_?key)[\w.-]*\s*:\s*["']?([^\s"'#!{<|>&*\[][^\s"'#]{5,})`)},
 }
 

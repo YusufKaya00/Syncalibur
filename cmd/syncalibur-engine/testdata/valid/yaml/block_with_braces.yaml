@@ -1,0 +1,6 @@
+message: |
+  Write {{ to open a tag.
+  And nothing closes it.
+script: >
+  echo "}}" and {{
+next: 1

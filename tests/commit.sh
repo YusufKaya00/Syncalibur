@@ -554,6 +554,37 @@ test_blocked_files_in_a_new_repo() {
   for f in big.txt data.sqlite syncalibur.env x.dat k.conf; do expect "app/${f} was committed" not in_head "app/${f}"; done
 }
 
+# A move is a deletion and a new file. When the new one is held back, the other computers must keep the old one.
+test_moved_files_that_are_held_back() {
+  printf 'a\0b' > pic.png
+  printf 'a\0c' > old.dat
+  printf 'a\0d' > gone.png
+  printf 'a\0e' > private.png
+  leak note.md
+  echo x > text.md
+  git add -A
+  git commit -qm "by hand"
+  mkdir assets
+  mv pic.png assets/
+  mv old.dat assets/new.dat
+  mv note.md assets/note-2.md
+  mv text.md assets/text.md
+  rm gone.png
+  git rm -q --cached private.png
+  commits 0
+  local f
+  for f in pic.png old.dat note.md; do expect "${f} is gone on the other computers" in_head "${f}"; done
+  for f in gone.png private.png text.md; do expect "${f} is still there" not in_head "${f}"; done
+  expect "a file that may go is missing" in_head assets/text.md
+  for f in pic.png new.dat note-2.md; do expect "${f} was committed" not in_head "assets/${f}"; done
+  expect "the log does not say why" logged "'old.dat' stays on the other computers for now: it was moved to 'assets/new.dat'"
+  rm assets/pic.png
+  commits 0
+  expect "pic.png is deleted now" not in_head pic.png
+  commits 2
+  expect "old.dat is gone in the next round" in_head old.dat
+}
+
 test_sensitive_names() {
   mkdir -p .environment src locales/en a/b certs.key kubeconfigs private secret-notes notes/diary app/deploy/keys deploy
   set_cfg 'SYNCALIBUR_SENSITIVE_PATTERNS="'"$(app 'printf "%s" "${DEFAULT_SENSITIVE_PATTERNS}"')"' private secret* deploy/keys diary/"'

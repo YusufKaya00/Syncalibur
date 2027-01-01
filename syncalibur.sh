@@ -4860,6 +4860,52 @@ commit_changes() {
   return "${rc}"
 }
 
+# hold_moved_files <work folder> <base commit>: a file was moved, and its new name is held back or blocked. With only the
+# deletion the other computers would lose the file. Works on paths, olds, news, outs and n of commit_changes_locked.
+MOVES_TOLD=$'\002'
+hold_moved_files() {
+  local work="$1" base="$2" i j path new size told=$'\002' names=$'\002' sizes=" " moved
+  local -a held=() gone=()
+  for (( i = 0; i < n; i++ )); do
+    # Gone from git only ('git rm --cached') is no move
+    [[ "${news[i]}" == 000000* && ! -e "${paths[i]}" && ! -L "${paths[i]}" ]] && gone+=("${i}")
+  done
+  (( ${#gone[@]} > 0 )) || return 0
+  while IFS= read -r -d '' path && IFS= read -r -d '' _; do held+=("${path}"); done < "${work}/blocked"
+  held+=(${QUARANTINED[@]+"${QUARANTINED[@]}"} ${HELD[@]+"${HELD[@]}"})
+  (( ${#held[@]} > 0 )) || return 0
+  for path in "${held[@]}"; do
+    [[ -f "${path}" && ! -L "${path}" ]] || continue
+    names="${names}${path##*/}"$'\002' sizes="${sizes}$(file_size_bytes "./${path}") "
+  done
+
+  : > "${work}/out"
+  j=0
+  while read -r size; do
+    i="${gone[j]}" j=$(( j + 1 ))
+    path="${paths[i]}" moved=""
+    [[ "${names}" == *$'\002'"${path##*/}"$'\002'* || "${sizes}" == *" ${size} "* ]] || continue
+    for new in "${held[@]}"; do
+      [[ -f "${new}" && ! -L "${new}" ]] || continue
+      if [[ "${new##*/}" != "${path##*/}" ]]; then
+        [[ "$(file_size_bytes "./${new}")" == "${size}" && "$(git hash-object -- "./${new}" 2>/dev/null)" == "${olds[i]#* }" ]] || continue
+      fi
+      [[ -z "$(git --literal-pathspecs ls-tree "${base}" -- "${new}" 2>/dev/null)" ]] || continue
+      moved="${new}"
+      break
+    done
+    [[ -n "${moved}" ]] || continue
+    outs[i]=1
+    printf '%s\t%s\0' "${olds[i]}" "${path}" >> "${work}/out"
+    SKIPPED_PATHS="${SKIPPED_PATHS}${path}"$'\002'
+    told="${told}${path}"$'\002'
+    [[ "${MOVES_TOLD}" == *$'\002'"${path}"$'\002'* ]] \
+      || log "▲ '$(printable "${path}")' stays on the other computers for now: it was moved to '$(printable "${moved}")', which is held back."
+  done < <(for i in "${gone[@]}"; do printf '%s\n' "${olds[i]#* }"; done | git cat-file --batch-check='%(objectsize)' 2>/dev/null)
+  MOVES_TOLD="${told}"
+  set_index_entries "${work}/out" "${work}/full"
+}
+
 commit_changes_locked() {
   local work="$1" message="$2"
   local path reason meta mode sha size err rc i n base_i base head head_ref engine=0 shield=1 add_failed=0
@@ -5048,6 +5094,11 @@ commit_changes_locked() {
       fi
       drop_outs
     done
+  fi
+
+  if (( n > 0 )); then
+    hold_moved_files "${work}" "${base}"
+    drop_outs
   fi
 
   # Take what is held back out of the real index too, so that a plain 'git commit' does not carry it along

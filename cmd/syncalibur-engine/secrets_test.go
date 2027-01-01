@@ -81,6 +81,7 @@ func fakeTokens(seed int64) map[string]string {
 		"Shopify":                "shp" + "at_" + hex(32),
 		"Linear":                 "lin" + "_api_" + b62(40),
 		"Notion":                 "nt" + "n_" + b62(46),
+		"Fly.io":                 "FlyV1 " + "fm" + "2_" + b62(80),
 		"Supabase":               "sb_se" + "cret_" + b62(22) + "_" + b62(8),
 		"JWT":                    b64(`{"alg":"HS256","typ":"JWT"}`) + "." + b64(`{"sub":"`+b62(12)+`"}`) + "." + b62(43),
 		"Postgres URL":           "postgres" + "://app:" + b62(16) + "@db.internal.net:5432/x",
@@ -181,6 +182,75 @@ func TestPrivateKeys(t *testing.T) {
 	}
 }
 
+func TestEncodedPrivateKeys(t *testing.T) {
+	r := rand.New(rand.NewSource(4))
+	pem := func(kind string) string {
+		return base64.StdEncoding.EncodeToString([]byte("-----BEGIN " + kind + "-----\nMIIE" + randomText(r, base62, 60) + "\n" + randomText(r, base62, 64)))
+	}
+	for _, kind := range []string{"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY"} {
+		for file, line := range map[string]string{"tls.yaml": "  tls.key: %", "config.yaml": "    client-key-data: %", "a.md": "client-key-data: `%`", "a.json": `{"k":"%"}`} {
+			if scanText(t, file, strings.Replace(line, "%", pem(kind), 1)+"\n") == nil {
+				t.Errorf("%s in %s: missed", kind, line)
+			}
+		}
+	}
+	for _, kind := range []string{"CERTIFICATE", "PUBLIC KEY"} {
+		if hit := scanText(t, "config.yaml", "    certificate-authority-data: "+pem(kind)+"\n"); hit != nil {
+			t.Errorf("%s: %s", kind, hit)
+		}
+	}
+}
+
+// What a password generator makes, with punctuation in it
+func TestGeneratedPasswords(t *testing.T) {
+	r := rand.New(rand.NewSource(5))
+	missed := 0
+	for range 200 {
+		v := []byte(randomText(r, base62, 20))
+		for _, i := range []int{3, 9, 14} {
+			v[i] = "!#%&*+=?@^~"[r.Intn(11)]
+		}
+		for file, line := range map[string]string{
+			"a.yaml": `password: "%"`, "a.md": "Yönetici şifresi: %", "b.md": "| DB password | `%` |", "a.xml": "<password>%</password>",
+			"a.py": "DB_PASSWORD = '%'", "a.php": "$dbPassword = '%';",
+		} {
+			hit := scanText(t, file, strings.Replace(line, "%", string(v), 1)+"\n")
+			if hit == nil {
+				missed++
+			} else if strings.Contains(hit.String(), string(v[2:12])) {
+				t.Fatalf("report shows the password: %s", hit)
+			}
+		}
+	}
+	if missed > 120 { // of 1200
+		t.Errorf("missed %d of 1200", missed)
+	}
+}
+
+// A file is not held back again for a token that its committed version has: that one was approved, or is out already.
+func TestKnownTokensAreForgiven(t *testing.T) {
+	r := rand.New(rand.NewSource(6))
+	known, second, fresh := randomText(r, base62, 40), randomText(r, base62, 40), randomText(r, base62, 40)
+	repo := newTestRepo(t)
+	repo.write("a.md", "token: "+known+"\nsecret: "+second+"\n")
+	repo.write("b.md", "token: "+known+"\n")
+	repo.write("old/c.md", "token: "+known+"\n")
+	repo.write("d.yaml", "token: "+known+"\nlist: [1]\n")
+	repo.commit("approved")
+	repo.write("a.md", "token: "+known+"\nsecret: "+second+"\nan edit\n")
+	repo.write("b.md", "token: "+known+"\nsecret: "+fresh+"\n")
+	repo.write("d.yaml", "token: "+known+"\nlist: [1\n")
+	repo.write("new.md", "another file\ntoken: "+known+"\n")
+	if err := os.Rename(filepath.Join(repo.dir, "old"), filepath.Join(repo.dir, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	res := repo.preflight()
+	wantNames(t, "working tree", res.quarantined, "b.md", "new.md")
+	wantNames(t, "its syntax", res.held, "d.yaml")
+	repo.git("add", "-A")
+	wantNames(t, "index", repo.preflight("--staged-only").quarantined, "b.md", "new.md")
+}
+
 func TestCredentialAssignments(t *testing.T) {
 	r := rand.New(rand.NewSource(2))
 	value := randomText(r, base62, 22)
@@ -201,6 +271,11 @@ func TestCredentialAssignments(t *testing.T) {
 		{"a.py", "AWS_SECRET_ACCESS_KEY = '" + fakeAWSSecret + "'"},
 		{"a.json", `"SecretAccessKey": "` + fakeAWSSecret + `"`},
 		{"a.py", "# test password = '" + value + "'"},
+		{"a.sh", `curl -H "X-Auth-Key: ` + randomText(r, hexes, 37) + `"`},
+		{"a.md", "Sunucu anahtarı: " + randomText(r, base62, 40)},
+		{"a.md", "- **Yönetici şifresi** = " + randomText(r, base62, 28)},
+		{"a.md", "PANEL ŞİFRESİ: " + randomText(r, base62, 28)},
+		{"a.md", "Veritabanı parolası: `" + randomText(r, base62, 40) + "`"},
 		{"a.yaml", "x: " + randomText(r, base62, 40)},
 	} {
 		hit := scanText(t, tc.file, tc.line+"\n")
@@ -208,6 +283,19 @@ func TestCredentialAssignments(t *testing.T) {
 			t.Errorf("missed: %s", tc.line)
 		} else if s := hit.String(); strings.Contains(s, value[4:18]) || !strings.Contains(s, "line 1") {
 			t.Errorf("report: %s", s)
+		}
+	}
+}
+
+func TestSecretsFiles(t *testing.T) {
+	for file, line := range map[string]string{
+		".streamlit/secrets.toml": `db_password = "%"`, "secrets.json": `{"db": {"password": "%"}}`, "k8s/secret.yaml": "  password: %",
+	} {
+		if scanText(t, file, strings.Replace(line, "%", "Kedi"+"Mama2026", 1)+"\n") == nil {
+			t.Errorf("%s: missed", file)
+		}
+		if hit := scanText(t, file, strings.Replace(line, "%", "changeme", 1)+"\n"); hit != nil {
+			t.Errorf("%s with a placeholder: %s", file, hit)
 		}
 	}
 }
@@ -243,7 +331,25 @@ func TestOrdinaryTextIsNotASecret(t *testing.T) {
 		{"a.ts", "const token = createAccessTokenV2ForUser1(user)"},
 		{"a.css", ".sk-fading-circle-loader-with-12-dots-and-more {}"},
 		{"a.h", "#include <x>\n int NID_sha256WithRSAEncryption_v2 = 1;"},
+		{"a.py", "def sign(private_key: ed25519.Ed25519PrivateKey, data: bytes):"},
+		{"a.ts", "password: FormControl<string|null>;#x9!Aa2"},
+		{"a.md", "password: must have 8+ characters, A-Z, 0-9 and !#$%"},
+		{"a.py", `password_regex = r"^(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%])[A-Za-z\d!@#$%]{8,}$"`},
+		{"a.py", `password = "P@ssw0rd!P@ssw0rd!2026"`},
+		{"a.yml", `password: "Test1234!Test1234!"`},
+		{"a.sh", `psql "postgres` + `://app:$DB_PASSWORD@db.internal.net/x"`},
+		{"a.md", "| Şifre | 1Password'de, ekip kasasında (2026-01-02) |"},
+		{"a.md", "Anahtar kelimeler: senkronizasyon-2026-planı-için-notlar-v2"},
 		// public data
+		{".sops.yaml", "      - age: age1" + strings.ToLower(randomText(r, base62, 58))},
+		{"a.conf", "PublicKey = " + random + "abc="},
+		{"a.md", "WireGuard public key: " + random + "abc="},
+		{"a.html", `<meta name="google-site-verification" content="` + random + `xYz">`},
+		{"a.js", `posthog.init("ph` + `c_` + random + `", {})`},
+		{"a.js", `const stripe = Stripe("pk` + `_live_` + random + `")`},
+		{"a.md", "Publishable key: sb_publish" + "able_" + random},
+		{"a.md", "Deploy key: SHA256:" + random + "abc"},
+		{"a.yaml", "    password: Ag" + "B" + randomText(r, base62, 600)},
 		{"ci.yml", "      - uses: some-owner/some-action@" + sha + " # v4"},
 		{"ci.yml", "      uses: step-security/harden-runner@" + sha},
 		{"known_hosts", "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA" + random},
@@ -419,11 +525,13 @@ func TestPreflightDevOpsExitCode(t *testing.T) {
 }
 
 func TestScanTimeOfRepeatedKeyword(t *testing.T) {
-	start := time.Now()
-	if _, err := scanContent("a.txt", strings.NewReader(strings.Repeat("key", 200_000))); err != nil {
-		t.Fatal(err)
-	}
-	if d := time.Since(start); d > 10*time.Second {
-		t.Errorf("took %s", d)
+	for _, text := range []string{strings.Repeat("key", 200_000), strings.Repeat("eyJ", 900_000), strings.Repeat("eyJ ", 700_000), strings.Repeat("password", 200_000)} {
+		start := time.Now()
+		if _, err := scanContent("a.txt", strings.NewReader(text)); err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("%s…: took %s", text[:8], d)
+		}
 	}
 }

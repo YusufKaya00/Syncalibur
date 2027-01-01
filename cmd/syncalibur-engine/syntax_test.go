@@ -91,6 +91,11 @@ var truncatedFiles = map[string]string{
 	"Dockerfile": "FROM alpine\nRUN <<EOF\necho\n",
 	"a.tf":       "resource \"a\" \"b\" {\n  c = 1\n",
 	"a.hcl":      "a = <<EOF\ntext\n",
+	"new.mjs":    "export async function f() {\n  await using a = b();\n",
+	"new.py":     "x = t\"{a}\"\ny = (1,\n",
+	"b.yaml":     "a: {{ .Values.x\nb: 1\n",
+	"c.yaml":     "a: |\n  {{ x\nb: [1,\n",
+	"nan.json":   "{\"a\": NaN, \"b\": [Infinity\n",
 }
 
 func TestTruncatedFilesAreHeld(t *testing.T) {

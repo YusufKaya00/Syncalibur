@@ -15,12 +15,21 @@ import (
 const (
 	scanInMemory = 8 << 20  // larger files are streamed: secrets only
 	syntaxBuffer = 64 << 20 // content kept for the parsers before they run
+
+	minKnownToken = 12
 )
 
 // finding: why a file is kept out of the commit. secret wins over hold.
 type finding struct {
 	secret string
 	hold   string
+}
+
+// suspect: a file with a token that its committed version may have as well.
+type suspect struct {
+	item  int
+	token string
+	data  []byte
 }
 
 type repoScan struct {
@@ -34,10 +43,13 @@ type repoScan struct {
 	kept     map[string][]byte      // by path
 	findings []finding              // by item
 	mu       sync.Mutex
-	jobs     []syntaxJob
-	jobItems []int
-	jobBytes int
-	gate     *syntaxGate
+	suspects []suspect
+
+	suspectBytes int
+	jobs         []syntaxJob
+	jobItems     []int
+	jobBytes     int
+	gate         *syntaxGate
 }
 
 // run scans every item. The secret scan always completes; the syntax gate stops at its time budget.
@@ -107,7 +119,48 @@ func (s *repoScan) run() error {
 	if err != nil {
 		return err
 	}
+	if err := s.forgiveKnownTokens(); err != nil {
+		return err
+	}
 	return s.checkSyntax(true)
+}
+
+// forgiveKnownTokens: a token that is in the committed version already is pushed with the history or was approved
+// ('save --no-shield'). Holding the file back at every later edit would stop its sync and protect nothing.
+func (s *repoScan) forgiveKnownTokens() error {
+	oids := make([]string, len(s.suspects))
+	for k, sus := range s.suspects {
+		oids[k] = s.items[sus.item].headOID
+	}
+	return readBlobs(s.root, oids, func(k int, size int64, r io.Reader) error {
+		if size > scanInMemory {
+			return nil
+		}
+		old, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		i, token, data := s.suspects[k].item, s.suspects[k].token, s.suspects[k].data
+		for range 50 {
+			if !bytes.Contains(old, []byte(token)) {
+				return nil
+			}
+			data = bytes.ReplaceAll(data, []byte(token), bytes.Repeat([]byte(" "), len(token)))
+			hit, err := contentVerdict(s.items[i].path, bytes.NewReader(data))
+			if err != nil {
+				return err
+			}
+			if hit == nil {
+				s.findings[i].secret = ""
+				s.checkLater(i, s.suspects[k].data)
+				return nil
+			}
+			if token = hit.token; len(token) < minKnownToken {
+				return nil
+			}
+		}
+		return nil
+	})
 }
 
 func (s *repoScan) scanFile(i int) {
@@ -204,6 +257,13 @@ func (s *repoScan) scanData(i int, data []byte) {
 	if s.secrets {
 		if hit, _ := contentVerdict(it.path, bytes.NewReader(data)); hit != nil {
 			s.findings[i].secret = hit.String()
+			if it.headOID != "" && len(hit.token) >= minKnownToken {
+				s.mu.Lock()
+				if s.suspectBytes += len(data); s.suspectBytes < syntaxBuffer {
+					s.suspects = append(s.suspects, suspect{i, hit.token, data})
+				}
+				s.mu.Unlock()
+			}
 		}
 	}
 	if s.keep != nil && s.keep(it.path) {
@@ -211,9 +271,14 @@ func (s *repoScan) scanData(i int, data []byte) {
 		s.kept[it.path] = data
 		s.mu.Unlock()
 	}
-	if s.findings[i].secret != "" {
-		return
+	if s.findings[i].secret == "" {
+		s.checkLater(i, data)
 	}
+}
+
+// checkLater looks for conflict markers and puts the file on the list for the parsers.
+func (s *repoScan) checkLater(i int, data []byte) {
+	it := s.items[i]
 	line, conflict := 0, false
 	if s.conflict && !strings.HasPrefix(strings.ToLower(filepath.Base(it.path)), "fixture_") {
 		line, conflict = findConflict(it.path, data, s.strict || it.unmerged)

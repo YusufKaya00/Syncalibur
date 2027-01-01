@@ -365,15 +365,26 @@ type interpreter struct {
 	tool, fallback string
 	args           []string
 	modern         [2]int         // older versions reject newer syntax, so only cut-off files count there
+	newer          []newerSyntax  // the same for what came after that version
 	incomplete     *regexp.Regexp // messages of a cut-off file
 	otherDialect   *regexp.Regexp // messages about valid code of another version of the language
 	secondOpinion  func(syntaxJob) (syntaxVerdict, bool)
 	lexical        string // rules to use when the interpreter is missing
 }
 
+type newerSyntax struct {
+	since [2]int
+	re    *regexp.Regexp // finds it, and may find too much
+}
+
+func olderThan(version, other [2]int) bool {
+	return version[0] < other[0] || version[0] == other[0] && version[1] < other[1]
+}
+
 var interpreters = map[syntaxLanguage]interpreter{
 	langPython: {
 		tool: "python3", fallback: "python", modern: [2]int{3, 12}, lexical: ".py",
+		newer: []newerSyntax{{[2]int{3, 14}, regexp.MustCompile(`(?:^|[^\w"'])(?:[tT][rR]?|[rR][tT])["']|(?m:^\s*except\*? [\w.]+\s*,)`)}},
 		args: []string{"-I", "-S", "-B", "-W", "ignore", "-c", `
 import sys, ast
 r = sys.stdin.buffer
@@ -402,6 +413,7 @@ while True:
 	},
 	langJS: {
 		tool: "node", modern: [2]int{18, 0}, lexical: ".js",
+		newer: []newerSyntax{{[2]int{24, 0}, regexp.MustCompile(`\busing\s+[\w$]+\s*=|\bimport\s+(?:defer|source)\b|\(\?[a-z]*-?[a-z]+:`)}},
 		args: []string{"--no-warnings", "--experimental-vm-modules", "-e", `
 const vm = require("vm"), fs = require("fs");
 const chunks = [];
@@ -470,6 +482,10 @@ end
 	},
 	langPHP: {
 		tool: "php", modern: [2]int{8, 3},
+		newer: []newerSyntax{
+			{[2]int{8, 4}, regexp.MustCompile(`\bnew\s+[\w\\]+\([^;]*\)\s*(?:->|\?->|::|\[)|\$\w+[^;{}()]*\{\s*(?:#\[[^\]]*\]\s*)*(?:final\s+)?&?(?:get|set)\b|\((?:set)\)`)},
+			{[2]int{8, 5}, regexp.MustCompile(`\|>|\bclone\s*\(`)},
+		},
 		args: []string{"-d", "display_errors=stderr", "-d", "memory_limit=512M", "-r", `
 if (!function_exists("token_get_all") || !defined("TOKEN_PARSE")) exit(3);
 echo "v ", PHP_MAJOR_VERSION, " ", PHP_MINOR_VERSION, "\n";
@@ -578,7 +594,7 @@ func (g *syntaxGate) runInterpreter(bin string, in interpreter, jobs []syntaxJob
 		_ = cmd.Process.Kill()
 		return -1
 	}
-	old := version[0] < in.modern[0] || version[0] == in.modern[0] && version[1] < in.modern[1]
+	old := olderThan(version, in.modern)
 	for k, i := range idx {
 		answer, err := r.ReadString('\n')
 		if err != nil {
@@ -591,6 +607,16 @@ func (g *syntaxGate) runInterpreter(bin string, in interpreter, jobs []syntaxJob
 		case strings.HasPrefix(answer, "bad "):
 			line, msg, _ := strings.Cut(answer[len("bad "):], " ")
 			n, _ := strconv.Atoi(line)
+			tooNew := false
+			for _, newer := range in.newer {
+				tooNew = tooNew || olderThan(version, newer.since) && newer.re.Match(jobs[i].data)
+			}
+			if tooNew && !in.incomplete.MatchString(msg) {
+				if in.lexical != "" {
+					verdicts[i] = verdictOf(checkLexicalBalance(jobs[i].data, in.lexical))
+				}
+				continue
+			}
 			if old && !in.incomplete.MatchString(msg) || in.otherDialect != nil && in.otherDialect.MatchString(msg) {
 				continue
 			}
@@ -676,7 +702,7 @@ func checkJSON(data []byte) syntaxVerdict {
 	}
 }
 
-// relaxedJSON blanks out comments and trailing commas without moving anything.
+// relaxedJSON blanks out comments and trailing commas without moving anything, and makes Python's NaN and Infinity numbers.
 func relaxedJSON(data []byte) []byte {
 	out := append([]byte(nil), data...)
 	comma := -1 // offset of a comma with nothing but space behind it so far
@@ -706,6 +732,13 @@ func relaxedJSON(data []byte) []byte {
 			i--
 		case c == ',':
 			comma = i
+		case c == 'N' || c == 'I':
+			for _, word := range []string{"NaN", "Infinity"} {
+				if bytes.HasPrefix(out[i:], []byte(word)) {
+					copy(out[i:], "0"+strings.Repeat(" ", len(word)-1))
+				}
+			}
+			comma = -1
 		case c == '}' || c == ']':
 			if comma >= 0 {
 				out[comma] = ' '
@@ -739,7 +772,8 @@ func checkYAML(data []byte) (bool, string) {
 		text := strings.TrimLeft(line, " ")
 		indent := len(line) - len(text)
 		inBlock := blockIndent >= 0 && indent > blockIndent
-		if !strings.HasPrefix(strings.TrimLeft(text, "\t"), "#") {
+		// In a block the braces may be anything, but a tag that began above it still has to end
+		if !(inBlock && openTemplate == 0) && !strings.HasPrefix(strings.TrimLeft(text, "\t"), "#") {
 			if open, closed := strings.LastIndex(line, "{{"), strings.LastIndex(line, "}}"); closed > open {
 				openTemplate = 0
 			} else if open >= 0 && openTemplate == 0 {
