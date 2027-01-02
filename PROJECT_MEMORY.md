@@ -86,7 +86,7 @@ Held back by the shell (`block_reason`): sensitive names (`matches_sensitive`: a
 
 - Signatures and credential assignments run on all content of every file. Only the entropy guess (tokens of 24 characters or more, 4.4 bits per character or more, not word-like) skips comments, test files, lock files and generated bundles. In documents it only looks at the value of a credential assignment.
 - Plain hex, UUIDs, paths, URLs, placeholders and documented example keys pass. `*.example`, `*.sample`, `*.template`, `*.dist`, `*.default` and `*.skel` are not judged by name.
-- `forgiveKnownTokens`: a secret that the committed version of the file has does not hold back an edit. `knownPart` decides what has to be the same: a token with a shape of its own as a whole token; passwords and assignments as the whole line, because nobody can tell where such a value ends; private keys as all their lines, because keys of one kind begin the same.
+- `forgiveKnownTokens`: a secret that the committed version of the file has does not hold back an edit. Only whole lines count as known (`newSecret` blanks the lines that the old version has word for word and scans the rest), because nobody can tell where a password ends. Private keys are never known: all of one kind begin the same.
 - Reports name the kind and the line and never contain the secret.
 
 ### Syntax gate

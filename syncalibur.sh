@@ -2475,7 +2475,7 @@ LAST_BI_SYNC_TS=0
 # 1 while a pull is stopped by something a person has to decide; nothing is pushed meanwhile
 PULL_BLOCKED=0
 LAST_BLOCKED=""
-PATHS_SEEN_IN_THE_WAY=""
+PATHS_SEEN_IN_THE_WAY="" PATHS_ROUNDS=0
 FETCH_LIMIT=""
 FETCH_FAILS=0
 LAST_FETCH_ERROR=""
@@ -2634,7 +2634,7 @@ block_pull() {
 }
 
 pull_is_clear() {
-  PATHS_SEEN_IN_THE_WAY=""
+  PATHS_SEEN_IN_THE_WAY="" PATHS_ROUNDS=0
   PULL_BLOCKED=0
   LAST_BLOCKED=""
 }
@@ -3266,10 +3266,10 @@ safe_bidirectional_sync() {
 }
 
 # Usually the file was saved a moment ago and the next round commits it: the daemon asks for a person only when the same
-# files are in the way twice, and nobody has committed them in between. Returns what the pull returns.
+# files are in the way twice and nobody has committed them in between, or when it goes on like that. Returns what the pull returns.
 block_paths_in_the_way() {
   if [[ -n "${DAEMON_RUNNING:-}" && "${LAST_BLOCKED}" != "Pull from '$1' would overwrite local file(s): ${PATHS_IN_THE_WAY}" \
-    && "${PATHS_SEEN_IN_THE_WAY}" != "${PATHS_KEY}" ]]; then
+    && "${PATHS_SEEN_IN_THE_WAY}" != "${PATHS_KEY}" ]] && (( ++PATHS_ROUNDS <= 5 )); then
     PATHS_SEEN_IN_THE_WAY="${PATHS_KEY}"
     LAST_BI_SYNC_TS=0
     return 3
@@ -7237,7 +7237,7 @@ not_for_both() {
 # With "both", the lines of both; a file that only one side still has stays, and of a picture or link this side's.
 # The index comes last: until then 'git merge --abort' can take everything back.
 take_side() {
-  local stage="$1" dir entry path last="" mode sha note rc=0 i exotic=$'\002'
+  local stage="$1" dir entry path last="" kept="" mode sha note rc=0 i exotic=$'\002'
   local -a modes=() shas=()
   dir="$(mktemp -d "${GIT_DIR}/syncalibur.side.XXXXXX")" || return 1
   for i in info files files-info gone said; do : > "${dir}/${i}"; done
@@ -7267,7 +7267,18 @@ take_side() {
           mode="${modes[3]}" # only the other side made it executable
         fi
       fi
+      if [[ -n "${mode}" && -n "${kept}" && "${last}" == "${kept}/"* ]]; then
+        echo "  '${kept}' is a file on one side and a folder on the other. Choose one: --ours or --theirs." >&2
+        # git before 2.34 writes the file under this name, and nobody would take it away
+        if [[ -f "${kept}~HEAD" && "$(git hash-object -- "${kept}~HEAD")" == "$(git rev-parse -q --verify "HEAD:${kept}")" ]]; then
+          rm -f -- "${kept}~HEAD"
+        fi
+        rc=1
+        break
+      fi
       if [[ -n "${mode}" ]]; then
+        # Sorted by name: a folder comes after the file of that name, perhaps with "name-x" or "name.x" in between
+        [[ -n "${kept}" && "${last}" == "${kept}"[-.,+\ ]* ]] || kept="${last}"
         printf '%s %s 0\t%s\0' "${mode}" "${sha}" "${last}" >> "${dir}/info"
         if [[ "${mode}" != "160000" ]]; then
           printf '%s %s 0\t%s\0' "${mode}" "${sha}" "${last}" >> "${dir}/files-info"
@@ -7288,14 +7299,14 @@ take_side() {
     modes[i]="${mode}" shas[i]="${entry%% *}"
   done < <(git ls-files --full-name -u -z)
 
-  if (( rc == 0 )) && [[ -s "${dir}/files" ]]; then
-    GIT_INDEX_FILE="${dir}/index" git update-index -z --index-info < "${dir}/files-info" \
-      && GIT_INDEX_FILE="${dir}/index" git checkout-index -q -f -z --stdin < "${dir}/files" || rc=1
-  fi
   while (( rc == 0 )) && IFS= read -r -d '' path; do
     # Submodule folders stay: they can hold work that is nowhere else
     if [[ -L "${path}" || ! -d "${path}" ]]; then rm -f -- "${path}" || rc=1; fi
   done < "${dir}/gone"
+  if (( rc == 0 )) && [[ -s "${dir}/files" ]]; then
+    GIT_INDEX_FILE="${dir}/index" git update-index -z --index-info < "${dir}/files-info" \
+      && GIT_INDEX_FILE="${dir}/index" git checkout-index -q -f -z --stdin < "${dir}/files" || rc=1
+  fi
   if (( rc == 0 )) && [[ -s "${dir}/info" ]]; then
     git update-index -z --index-info < "${dir}/info" || rc=1
     git update-index -q --refresh > /dev/null 2>&1 || true
@@ -8588,6 +8599,7 @@ run_daemon() {
             if (( ! PULL_BLOCKED )); then
               # A backup that says nothing costs its whole time limit, and nothing else happens meanwhile
               took=$(( (SECONDS - took) * 5 ))
+              (( took <= PUSH_TIMEOUT * 5 )) || took=$(( PUSH_TIMEOUT * 5 )) # the computer may have slept
               (( MIRROR_BEHIND && took > retry_delay )) || took="${retry_delay}"
               next_retry=$(( $(date +%s) + took ))
               (( rc == 4 )) || log "↻ Retrying the push in ${took}s."

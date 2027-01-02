@@ -25,9 +25,6 @@ type secretHit struct {
 	kind  string
 	line  int
 	token string
-
-	from     int // everything before this offset is clean, see forgiveKnownTokens
-	fromLine int
 }
 
 // String never contains the secret, only enough to find it.
@@ -205,9 +202,13 @@ func isHexByte(c byte) bool {
 
 // findSignature returns the first signature hit in text. lower is the ASCII lower-cased copy of text.
 func findSignature(text, lower []byte) (kind string, start, end int, ok bool) {
+	return findAmong(signatures, text, lower)
+}
+
+func findAmong(among []signature, text, lower []byte) (kind string, start, end int, ok bool) {
 	best := -1
-	for i := range signatures {
-		s := &signatures[i]
+	for i := range among {
+		s := &among[i]
 		hay := text
 		if s.foldCase {
 			hay = lower
@@ -984,10 +985,21 @@ func signatureHit(text, lower []byte, firstLine int) *secretHit {
 
 // scanContent looks for secrets in the content of one file. It never loads the whole file: memory stays at a few
 // windows whatever the size, and lines of any length are read to the end.
-func scanContent(name string, r io.Reader) (*secretHit, error) { return scanContentFrom(name, r, 1) }
+func scanContent(name string, r io.Reader) (*secretHit, error) {
+	return scanWith(contentRuleFor(name), name, r)
+}
 
-// scanContentFrom: the same for the rest of a file, which begins in this line.
-func scanContentFrom(name string, r io.Reader, line int) (*secretHit, error) {
+func contentRuleFor(name string) *regexp.Regexp {
+	lowerName := strings.ToLower(filepath.ToSlash(name))
+	for _, rule := range sensitiveContentRules {
+		if rule.name.MatchString(lowerName) {
+			return rule.value
+		}
+	}
+	return nil
+}
+
+func scanWith(contentRule *regexp.Regexp, name string, r io.Reader) (*secretHit, error) {
 	br := bufio.NewReaderSize(r, 8192)
 	head, err := br.Peek(8000)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -998,14 +1010,6 @@ func scanContentFrom(name string, r io.Reader, line int) (*secretHit, error) {
 	if enc == encodingUTF16 {
 		src = nulStripper{br}
 	}
-	var contentRule *regexp.Regexp
-	lowerName := strings.ToLower(filepath.ToSlash(name))
-	for _, rule := range sensitiveContentRules {
-		if rule.name.MatchString(lowerName) {
-			contentRule = rule.value
-			break
-		}
-	}
 	var entropy *entropyScanner
 	if enc != encodingBinary && !skipsEntropy(name) {
 		entropy = &entropyScanner{doc: isDocFile(name)}
@@ -1014,15 +1018,8 @@ func scanContentFrom(name string, r io.Reader, line int) (*secretHit, error) {
 	// win = [overlap from the previous window][new data]; line = number of the first line in win.
 	win := make([]byte, 0, 64*1024)
 	var lower, stripped, strippedLower []byte
-	overlap, base := 0, 0 // base = offset of win
-	partialLine := false  // the new data starts in the middle of a line that was already looked at
-	// Where to go on after this hit: at the first whole line that is still in the window
-	report := func(hit *secretHit) *secretHit {
-		if nl := bytes.IndexByte(win[:overlap], '\n'); nl >= 0 && !partialLine {
-			hit.from, hit.fromLine = base+nl+1, line+1
-		}
-		return hit
-	}
+	overlap, line := 0, 1
+	partialLine := false // the new data starts in the middle of a line that was already looked at
 	for {
 		if cap(win)-len(win) < scanWindow/2 && len(win) > 0 {
 			win = append(make([]byte, 0, scanOverlap+2*scanWindow), win...)
@@ -1035,20 +1032,18 @@ func scanContentFrom(name string, r io.Reader, line int) (*secretHit, error) {
 		}
 
 		if contentRule != nil {
-			if hit := sensitiveContentMatch(contentRule, win, line); hit != nil {
-				hit.kind = "credential in " + path.Base(filepath.ToSlash(name))
-				return report(hit), nil
+			if hit := sensitiveContentMatch(contentRule, name, win, line, nil); hit != nil {
+				return hit, nil
 			}
 		}
 		lower = lowerASCII(lower, win)
 		if hit := signatureHit(win, lower, line); hit != nil {
-			return report(hit), nil
+			return hit, nil
 		}
 		if bytes.IndexByte(win, 0) >= 0 {
 			stripped = narrowUTF16(stripped, win)
 			if contentRule != nil {
-				if hit := sensitiveContentMatch(contentRule, stripped, line); hit != nil {
-					hit.kind = "credential in " + path.Base(filepath.ToSlash(name))
+				if hit := sensitiveContentMatch(contentRule, name, stripped, line, nil); hit != nil {
 					return hit, nil
 				}
 			}
@@ -1072,7 +1067,7 @@ func scanContentFrom(name string, r io.Reader, line int) (*secretHit, error) {
 				}
 				if !partialLine && (nl >= 0 || final) {
 					if tok := entropy.scanLine(win[pos:end], lower[pos:end]); tok != "" {
-						return report(&secretHit{kind: "random-looking value", line: lineNo, token: tok}), nil
+						return &secretHit{"random-looking value", lineNo, tok}, nil
 					}
 				}
 				partialLine = nl < 0
@@ -1085,51 +1080,75 @@ func scanContentFrom(name string, r io.Reader, line int) (*secretHit, error) {
 		}
 		keep := max(0, done-scanOverlap)
 		line += bytes.Count(win[:keep], []byte("\n"))
-		base += keep
 		overlap = done - keep
 		win = win[:copy(win, win[keep:])]
 	}
 }
 
 // What a name like password_label or tokenUri holds is no credential
-var tellsAboutRegex = regexp.MustCompile(`(?:[_.-](?i:label|title|hint|help|message|description|placeholder|name|type|ur[il]|path|file)|` +
-	`[a-z0-9](?:Label|Title|Hint|Help|Message|Description|Placeholder|Name|Type|Ur[il]|UR[IL]|Path|File))["']?\s*[:=]\s*["']?$`)
+var (
+	tellsAboutRegex = regexp.MustCompile(`(?:[_.-](?i:label|title|hint|help|message|description|placeholder|name|type|ur[il]|path|file)|` +
+		`[a-z0-9](?:Label|Title|Hint|Help|Message|Description|Placeholder|Name|Type|Ur[il]|UR[IL]|Path|File))["']?\s*[:=]\s*["']?$`)
+	textNameRegex   = regexp.MustCompile(`(?i:[_.-]text|[a-z]Text)["']?\s*[:=]\s*["']?$`)
+	webAddressRegex = regexp.MustCompile(`^https?://[^/?#@]*`)
+	uuidInside      = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+)
 
-var webAddressRegex = regexp.MustCompile(`^https?://`)
-
-// plainURL: a web address without anything in it that could be a key
-func plainURL(v []byte) bool {
-	if bytes.ContainsAny(v, "?#@") {
-		return false
+// saysNothingSecret: the value of something that is only named like a credential
+func saysNothingSecret(name, v []byte) bool {
+	if isPlaceholder(v) || bytes.HasPrefix(v, []byte("ENC[")) || bytes.HasPrefix(v, []byte("password_here")) || benignPlaceholderRegex.Match(v) {
+		return true
 	}
-	for _, part := range bytes.Split(v, []byte("/")) {
-		if len(part) >= 16 && bytes.ContainsAny(part, "0123456789") {
-			return false
-		}
+	if bytes.Contains(bytes.ToLower(name), bytes.ToLower(v)) { // "password": "Password"
+		return true
 	}
-	return true
+	about := tellsAboutRegex.Match(name)
+	if host := webAddressRegex.Find(v); host != nil {
+		rest := v[len(host):]
+		return !bytes.HasPrefix(rest, []byte("@")) && !hasRandomPart(rest) && (about || !uuidInside.Match(rest))
+	}
+	if textNameRegex.Match(name) && !bytes.ContainsAny(v, "0123456789") { // a translation
+		return true
+	}
+	return about && !hasRandomPart(v)
 }
 
-func sensitiveContentMatch(re *regexp.Regexp, data []byte, firstLine int) *secretHit {
-	for _, m := range re.FindAllSubmatchIndex(data, -1) {
-		v, name := data[m[2]:m[3]], data[m[0]:m[2]]
-		if isPlaceholder(v) || bytes.HasPrefix(v, []byte("ENC[")) || bytes.HasPrefix(v, []byte("password_here")) || benignPlaceholderRegex.Match(v) {
-			continue
+// hasRandomPart: 16 letters and digits or more without anything in between, as keys in addresses have them
+func hasRandomPart(v []byte) bool {
+	for start := 0; start < len(v); {
+		end := start
+		for end < len(v) && isASCIIAlnum(v[end]) {
+			end++
 		}
-		switch {
-		case bytes.Contains(bytes.ToLower(name), bytes.ToLower(v)): // "password": "Password"
-			continue
-		case webAddressRegex.Match(v):
-			if plainURL(v) {
+		if end-start >= 16 && hasLetterAndDigit(string(v[start:end])) {
+			return true
+		}
+		start = end + 1
+	}
+	return false
+}
+
+// sensitiveContentMatch looks for a credential in a file like secrets.yaml. known, if given, tells which parts of data
+// are nothing new.
+func sensitiveContentMatch(re *regexp.Regexp, file string, data []byte, firstLine int, known func(from, to int) bool) *secretHit {
+	for pos := 0; pos < len(data); {
+		m := re.FindSubmatchIndex(data[pos:])
+		if m == nil {
+			return nil
+		}
+		from, valueAt, to := pos+m[0], pos+m[2], pos+m[3]
+		name, v := data[from:valueAt], data[valueAt:to]
+		pos = pos + m[1]
+		if nl := bytes.LastIndexByte(name, '\n'); nl >= 0 {
+			// The value is on a line of its own, or the name has none and this is the next name: look at that line again
+			if pos = from + nl + 1; bytes.HasSuffix(v, []byte(":")) {
 				continue
 			}
-		case tellsAboutRegex.Match(name):
-			// secret_file and token_type say nothing secret, but a random value under such a name does
-			if len(v) < 16 || !bytes.ContainsAny(v, "0123456789") || bytes.ContainsAny(v, "/. ") {
-				continue
-			}
 		}
-		return &secretHit{line: firstLine + bytes.Count(data[:m[2]], []byte("\n"))}
+		if saysNothingSecret(name, v) || known != nil && known(from, to) {
+			continue
+		}
+		return &secretHit{kind: "credential in " + path.Base(filepath.ToSlash(file)), line: firstLine + bytes.Count(data[:valueAt], []byte("\n"))}
 	}
 	return nil
 }

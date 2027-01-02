@@ -15,8 +15,6 @@ import (
 const (
 	scanInMemory = 8 << 20  // larger files are streamed: secrets only
 	syntaxBuffer = 64 << 20 // content kept for the parsers before they run
-
-	minKnownToken = 12
 )
 
 // finding: why a file is kept out of the commit. secret wins over hold.
@@ -28,7 +26,6 @@ type finding struct {
 // suspect: a file with a token that its committed version may have as well.
 type suspect struct {
 	item int
-	hit  *secretHit
 	data []byte
 }
 
@@ -140,133 +137,81 @@ func (s *repoScan) forgiveKnownTokens() error {
 		if err != nil {
 			return err
 		}
-		i, hit, data := s.suspects[k].item, s.suspects[k].hit, s.suspects[k].data
-		if bytes.IndexByte(data, 0) >= 0 || bytes.IndexByte(old, 0) >= 0 {
-			return nil // UTF-16 or binary: lines and offsets are not what they seem
+		i, data := s.suspects[k].item, s.suspects[k].data
+		hit, err := newSecret(s.items[i].path, old, data)
+		if err != nil {
+			return err
 		}
-		from, line := 0, 1
-		if crlf := []byte("\r\n"); bytes.Contains(data, crlf) || bytes.Contains(old, crlf) {
-			data, old = bytes.ReplaceAll(data, crlf, []byte("\n")), bytes.ReplaceAll(old, crlf, []byte("\n"))
-			hit.from = 0
+		if hit != nil {
+			s.findings[i].secret = hit.String()
+			return nil
 		}
-		for range 200 {
-			known, whole := knownPart(data[from:], hit, hit.line-line)
-			if len(known) < minKnownToken || replaceKnown(old, known, whole, nil) == 0 {
-				return nil
-			}
-			if hit.from > 0 { // no need to look at the clean part again
-				from, line = from+hit.from, hit.fromLine
-			}
-			next := bytes.Clone(data)
-			if replaceKnown(data, known, whole, next) == 0 {
-				return nil
-			}
-			data = next
-			if hit, err = scanContentFrom(s.items[i].path, bytes.NewReader(data[from:]), line); err != nil {
-				return err
-			}
-			if hit == nil {
-				s.findings[i].secret = ""
-				s.checkLater(i, s.suspects[k].data)
-				return nil
-			}
-			s.findings[i].secret = hit.String() // the one that is new
-		}
+		s.findings[i].secret = ""
+		s.checkLater(i, data)
 		return nil
 	})
 }
 
-// knownPart returns the text that has to be in the committed version too, or the hit is a new secret. skip = lines before
-// it. A token with a shape of its own: that token. Everything else: whole lines, because nobody can tell where the value
-// ends, and keys of one kind all begin the same (whole = true).
-func knownPart(data []byte, hit *secretHit, skip int) (known []byte, whole bool) {
-	for ; skip > 0; skip-- {
-		nl := bytes.IndexByte(data, '\n')
-		if nl < 0 {
-			return nil, false
+var keySignatures = func() (keys []signature) {
+	for _, sig := range signatures {
+		if strings.HasPrefix(sig.kind, "private key") {
+			keys = append(keys, sig)
 		}
-		data = data[nl+1:]
 	}
-	first, rest, _ := bytes.Cut(data, []byte("\n"))
-	switch {
-	case hit.kind == "private key":
-		begin := bytes.Index(first, []byte("-----BEGIN "))
-		if begin < 0 {
-			return nil, false
-		}
-		end := bytes.Index(data[begin:], []byte("-----END "))
-		if end < 0 {
-			return nil, false
-		}
-		end += begin
-		last, _, _ := bytes.Cut(data[end:], []byte("\n"))
-		return data[:end+len(last)], true
-	case hit.kind == "private key in base64":
-		n := len(first)
-		for len(rest) > 0 { // wrapped
-			var l []byte
-			l, rest, _ = bytes.Cut(rest, []byte("\n"))
-			if !onlyBase64(bytes.TrimSpace(l)) {
-				break
-			}
-			n += 1 + len(l)
-		}
-		return data[:n], true
-	case hit.token == "" || hit.kind == "credential" || strings.HasPrefix(hit.kind, "password"):
-		return first, true
-	}
-	at := bytes.Index(first, []byte(hit.token))
-	if at < 0 {
-		return nil, false
-	}
-	end := at + len(hit.token)
-	for at > 0 && isTokenByte(first[at-1]) {
-		at--
-	}
-	for end < len(first) && isTokenByte(first[end]) {
-		end++
-	}
-	return first[at:end], false
-}
+	return keys
+}()
 
-func onlyBase64(l []byte) bool {
-	for _, c := range l {
-		if !isASCIIAlnum(c) && c != '+' && c != '/' && c != '=' {
-			return false
+// newSecret scans a file without the lines that its old version has word for word. Nothing less than a whole line counts
+// as known: who can tell where a password ends? That works because every signature looks at one line only. What does not:
+//   - private keys. All of one kind begin the same, so they are never known.
+//   - files like secrets.yaml, where a value may be on the next line: all lines of it have to be known.
+//   - the lines around certificates, which tell the scan what is in between: they stay.
+func newSecret(name string, old, data []byte) (*secretHit, error) {
+	if bytes.IndexByte(data, 0) >= 0 { // UTF-16 or binary: lines are not what they seem
+		return contentVerdict(name, bytes.NewReader(data))
+	}
+	crlf, lf := []byte("\r\n"), []byte("\n")
+	data, old = bytes.ReplaceAll(data, crlf, lf), bytes.ReplaceAll(old, crlf, lf)
+	if kind, start, _, ok := findAmong(keySignatures, data, nil); ok {
+		return &secretHit{kind: kind, line: 1 + bytes.Count(data[:start], lf)}, nil
+	}
+	lines := make(map[string]bool)
+	for _, line := range bytes.Split(old, lf) {
+		lines[string(line)] = true
+	}
+	rule := contentRuleFor(name)
+	if rule != nil {
+		known := func(from, to int) bool {
+			from = bytes.LastIndexByte(data[:from], '\n') + 1
+			if nl := bytes.IndexByte(data[to:], '\n'); nl >= 0 {
+				to += nl
+			} else {
+				to = len(data)
+			}
+			for _, line := range bytes.Split(data[from:to], lf) {
+				if !lines[string(line)] {
+					return false
+				}
+			}
+			return true
+		}
+		if hit := sensitiveContentMatch(rule, name, data, 1, known); hit != nil {
+			return hit, nil
 		}
 	}
-	return len(l) > 0
-}
-
-// replaceKnown blanks every place in out (if given) where data has this text as whole lines, or as a token that is not
-// part of a longer one. It returns their number.
-func replaceKnown(data, known []byte, whole bool, out []byte) (n int) {
-	for pos := 0; ; {
-		at := bytes.Index(data[pos:], known)
-		if at < 0 {
-			return n
+	for start := 0; start < len(data); {
+		end := start + bytes.IndexByte(data[start:], '\n')
+		if end < start {
+			end = len(data)
 		}
-		at += pos
-		end := at + len(known)
-		pos = at + 1
-		if whole {
-			if at > 0 && data[at-1] != '\n' || end < len(data) && data[end] != '\n' {
-				continue
-			}
-		} else if at > 0 && isTokenByte(data[at-1]) || end < len(data) && isTokenByte(data[end]) {
-			continue
-		}
-		n++
-		if out == nil {
-			return n
-		}
-		for i := at; i < end; i++ {
-			if out[i] != '\n' {
-				out[i] = ' '
+		if line := data[start:end]; lines[string(line)] && !bytes.Contains(line, []byte("-----")) {
+			for i := range line {
+				line[i] = ' '
 			}
 		}
-		pos = end
+		start = end + 1
 	}
+	return scanWith(nil, name, bytes.NewReader(data))
 }
 
 func (s *repoScan) scanFile(i int) {
@@ -366,7 +311,7 @@ func (s *repoScan) scanData(i int, data []byte) {
 			if it.headOID != "" && !strings.HasPrefix(hit.kind, "sensitive file name") {
 				s.mu.Lock()
 				if s.suspectBytes += len(data); s.suspectBytes < syntaxBuffer {
-					s.suspects = append(s.suspects, suspect{i, hit, data})
+					s.suspects = append(s.suspects, suspect{i, data})
 				}
 				s.mu.Unlock()
 			}

@@ -710,6 +710,30 @@ test_resolve_both_special_files() {
   expect "the tree is not clean" clean "${B}"
 }
 
+# What git before 2.34 leaves: a file on one side is a folder on the other
+test_resolve_both_file_against_folder() {
+  mkdir "${A}/d"
+  commit "${A}" d/x.txt old
+  push "${A}"
+  git -C "${B}" pull -q
+  commit "${A}" d/x.txt "from a"
+  push "${A}"
+  git -C "${B}" rm -rq d
+  commit "${B}" d "a file"
+  git -C "${B}" fetch -q
+  git -C "${B}" merge origin/main > /dev/null 2>&1 && die "setup: no conflict"
+  git -C "${B}" read-tree HEAD
+  local ours
+  ours="$(git -C "${B}" rev-parse HEAD:d)"
+  printf '0 %s\td\n100644 %s 2\td\n100644 %s 1\td/x.txt\n100644 %s 3\td/x.txt\n' "${ours}" "${ours}" \
+    "$(git -C "${B}" rev-parse HEAD~1:d/x.txt)" "$(git -C "${B}" rev-parse origin/main:d/x.txt)" | git -C "${B}" update-index --index-info
+  echo "a file" > "${B}/d~HEAD"
+  fails 1 "${B}" resolve --both
+  says "'d' is a file on one side and a folder on the other"
+  expect "the merge is gone" test -e "${B}/.git/MERGE_HEAD"
+  expect "git's copy is still there" not test -e "${B}/d~HEAD"
+}
+
 # A step that fails on the way: nothing is committed, and everything can be taken back
 test_resolve_that_fails_halfway() {
   diverge

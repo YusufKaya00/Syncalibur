@@ -271,17 +271,32 @@ func TestNewKeysAreNotForgiven(t *testing.T) {
 	repo.write("ci.md", "key "+encoded()+"\n")
 	repo.write("same.md", "key "+approvedEncoded+"\n")
 	repo.write("old/README.md", begin+"...\n"+end)
+	first := strings.TrimSuffix(pem(), "\n")
+	quoted := func() string {
+		var b strings.Builder
+		for e := encoded(); e != ""; e = e[min(76, len(e)):] {
+			b.WriteString("> " + e[:min(76, len(e))] + "\n")
+		}
+		return b.String()
+	}
+	repo.write("glued.md", first+pem())
+	repo.write("quoted.md", quoted())
+	repo.write("indented.yaml", "key: |\n  "+strings.ReplaceAll(pem(), "\n", "\n  "))
 	repo.commit("approved")
+	repo.write("glued.md", first+pem())
+	repo.write("quoted.md", quoted())
+	repo.write("indented.yaml", "key: |\n  "+strings.ReplaceAll(pem(), "\n", "\n  "))
 	repo.write("setup.md", "Paste it here:\n"+pem())
 	repo.write("replaced.txt", pem())
 	repo.write("edited.md", "an example, explained\n"+approved+"more\n")
 	repo.write("both.md", approved+pem())
+	repo.write("same.md", "an edit\nkey "+approvedEncoded+"\n")
 	repo.write("ci.md", "key "+encoded()+"\n")
 	if err := os.RemoveAll(filepath.Join(repo.dir, "old")); err != nil {
 		t.Fatal(err)
 	}
 	repo.write("new/README.md", pem())
-	wantNames(t, "working tree", repo.preflight().quarantined, "both.md", "ci.md", "new/README.md", "replaced.txt", "setup.md")
+	wantNames(t, "working tree", repo.preflight().quarantined, "both.md", "ci.md", "edited.md", "glued.md", "indented.yaml", "new/README.md", "quoted.md", "replaced.txt", "same.md", "setup.md")
 }
 
 // Many known tokens in a big file: one look at each part of it has to be enough.
@@ -315,7 +330,10 @@ func TestSecretsFilesWithoutSecrets(t *testing.T) {
 	for file, text := range map[string]string{
 		"locales/en/secrets.json": `{"password_label": "Password", "token_hint": "Paste-it-here", "password": "Password"}`,
 		"secrets.toml":            "token_uri = \"https://oauth2.example.com/token\"\ntoken_type = \"bearer\"\n",
-		"secret.json":             `{"secret_name": "prod/database"}`,
+		"secret.json":             `{"secret_name": "prod/database", "passwordText": "Passwort", "auth_token_type": "login_with_oauth2"}`,
+		"a/secrets.yaml":          "token_uri: https://oauth2.googleapis.com/token\npassword_reset_url: https://app.acme.internal/reset?next=/home\n",
+		"b/secrets.yaml":          "token_url: https://login.acme.internal/0f5e2f0c-1111-4a4a-9b9b-0123456789ab/oauth2/token\n",
+		"c/secrets.yaml":          "db_password:\nusername: someone\nsecretName: letsencrypt-prod-2\n",
 		"k8s/secret.yaml":         "  secretName: my-app-tls\n  tokenFile: /run/secrets/token\n",
 	} {
 		if hit := scanText(t, file, text+"\n"); hit != nil {
@@ -334,7 +352,9 @@ func TestForgivenAndNot(t *testing.T) {
 	forgiven, held := []edit{
 		{"secrets.json", "{\n\"password\": \"" + kedi + "2026\"\n}", "{\n\"password\": \"" + kedi + "2026\"\n,\"more\": 1}"},
 		{"secrets.yaml", "db_password: " + kedi + "#2026\n", "db_password: " + kedi + "#2026\nport: 1\n"},
-		{"a.md", "token " + gh + " is revoked\n", "the token " + gh + " was revoked\n"},
+		{"a.md", "token " + gh + " is revoked\n", "token " + gh + " is revoked\nnew: no token\n"},
+		{"d/secrets.yaml", "password:\n  " + kedi + "2026x\n", "password:\n  " + kedi + "2026x\nport: 1\n"},
+		{"short.md", "the login\npw: " + long[:20] + "\n", "the login page\npw: " + long[:20] + "\n"},
 		{"b.md", "| DB password | " + long + " |\r\n", "| DB password | " + long + " |\nmore\n"},
 		{"c.py", "url = 'postgres://u:Hunter2Hunter2@db/x'\n", "import os\nurl = 'postgres://u:Hunter2Hunter2@db/x'\n"},
 	}, []edit{
@@ -348,6 +368,9 @@ func TestForgivenAndNot(t *testing.T) {
 		{"a.py", "url = 'postgres://u:Hunter2Hunter2@db/x'\n", "url = 'postgres://u:Hunter2Hunter2@db/x'\nnew = 'postgres://u:Hunter2Hunter2New9@db/x'\n"},
 		{"a.md", gh + "\n", gh + "\n" + gh + "x\n"},
 		{"b.md", "token: " + long + "\n", "token: " + long + "AB12\n"},
+		{"e/secrets.yaml", "password:\n  " + kedi + "2026x\n", "password:\n  " + kedi + "2026x\npassword: " + kedi + "9999y\n"},
+		{"f/secrets.yaml", "password:\n  " + kedi + "2026x\n", "password:\n  " + kedi + "2027x\n"},
+		{"c.md", "push to https://" + gh + ":old" + long[:12] + "@host.internal/x\n", "push to https://" + gh + ":new" + long[12:24] + "@host.internal/x\n"},
 	}
 	repo := newTestRepo(t)
 	name := func(i int, e edit, kind string) string { return fmt.Sprintf("%s%02d/%s", kind, i, e.file) }
@@ -384,9 +407,17 @@ func TestNewSecretAmongKnownOnes(t *testing.T) {
 			return begin + "MIIE" + randomText(r, base62, 60) + "\n" + randomText(r, base62, 64) + "\n" + randomText(r, base62, 64) + "\n" + end
 		},
 	}
+	old := kinds[:len(kinds)-1] // a file with a private key stays held
+	secret := func(name string, among []func() string) string {
+		if v := among[r.Intn(len(among))](); scanText(t, name, v+"\n") != nil {
+			return v
+		}
+		return kinds[0]() // not every password is found
+	}
 	repo := newTestRepo(t)
-	files := map[string][]string{}
-	for i := range 120 {
+	files, known := map[string][]string{}, map[string][]int{}
+	for i := range 150 {
+		name := fmt.Sprintf("n%03d.%s", i, []string{"md", "txt", "yaml", "conf"}[i%4])
 		var lines []string
 		for range 5 + r.Intn(40) {
 			lines = append(lines, "an ordinary line about number "+randomText(r, digits, 3))
@@ -397,32 +428,40 @@ func TestNewSecretAmongKnownOnes(t *testing.T) {
 			}
 		}
 		for range 1 + r.Intn(6) {
-			lines = slices.Insert(lines, r.Intn(len(lines)+1), kinds[r.Intn(len(kinds))]())
+			at := r.Intn(len(lines))
+			lines[at] = strings.Repeat(" ", r.Intn(2)*2) + secret(name, old)
+			known[name] = append(known[name], at)
 		}
-		files[fmt.Sprintf("n%03d.md", i)] = lines
+		files[name] = lines
+	}
+	write := func(name string, lines []string) {
+		lineBreak := "\n"
+		if r.Intn(3) == 0 {
+			lineBreak = "\r\n"
+		}
+		repo.write(name, strings.ReplaceAll(strings.Join(lines, "\n")+"\n", "\n", lineBreak))
 	}
 	for name, lines := range files {
-		repo.write(name, strings.Join(lines, "\n")+"\n")
+		write(name, lines)
 	}
 	repo.commit("approved")
-	var want []string
 	added := map[string]string{}
 	for name, lines := range files {
-		lines = slices.Insert(slices.Clone(lines), r.Intn(len(lines)+1), "a harmless edit")
-		if r.Intn(2) == 0 {
-			added[name] = kinds[r.Intn(len(kinds))]()
-			if scanText(t, name, added[name]+"\n") == nil {
-				added[name] = kinds[0]() // not every password is found
-			}
+		lines = slices.Clone(lines)
+		switch r.Intn(4) {
+		case 0: // one more
+			added[name] = secret(name, kinds)
 			lines = slices.Insert(lines, r.Intn(len(lines)+1), added[name])
-			want = append(want, name)
+		case 1: // another one in the place of an old one
+			added[name] = secret(name, kinds)
+			lines[known[name][0]] = added[name]
 		}
-		repo.write(name, strings.Join(lines, "\n")+"\n")
+		write(name, slices.Insert(lines, r.Intn(len(lines)+1), "a harmless edit"))
 	}
 	got := repo.preflight().quarantined
-	for name, lines := range files {
-		if slices.Contains(got, name) != slices.Contains(want, name) {
-			t.Errorf("%s (%d lines): quarantined = %v, new: %q", name, len(lines), slices.Contains(got, name), added[name])
+	for name := range files {
+		if slices.Contains(got, name) != (added[name] != "") {
+			t.Errorf("%s (%d lines): quarantined = %v, new: %q", name, len(files[name]), slices.Contains(got, name), added[name])
 		}
 	}
 }
@@ -471,6 +510,11 @@ func TestSecretsUnderOtherNames(t *testing.T) {
 		"a/secret.yaml": "calendar_secret_url: https://calendar.acme.internal/ical/private-" + randomText(r, hexes, 32) + "/basic.ics",
 		"b/secret.yaml": "webhook_secret: https://n8n.acme.internal/webhook/6f1c2b9a-52d1-4f0e-9c11-0f3f5a7b9d21",
 		"c/secret.yaml": "sas_token: https://acct.acme.internal/c?sv=2026&sig=" + randomText(r, base62, 40),
+		"d/secret.yaml": "token_url:\ntoken: Kedi" + "Mama2026",
+		"e/secret.yaml": "grafana_password:\n  password: Kedi" + "Mama2026",
+		"f/secret.yaml": "password_file:\npassword: Kedi" + "Mama2026",
+		"g/secret.yaml": "password:\n  Kedi" + "Mama2026",
+		"h/secret.json": "{\"password\":\n\"Kedi" + "Mama2026\"}",
 		"secrets.toml":  "password_plaintext = \"Kedi" + "Mama2026\"",
 	} {
 		if scanText(t, file, text+"\n") == nil {

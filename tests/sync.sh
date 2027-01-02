@@ -815,9 +815,12 @@ test_note_saved_often_is_no_alert() {
     git commit -qam one; echo two >> list.md
     look
     echo "and now it stays"
-    look' _ "${E2E_APP}/syncalibur.sh" "${E2E_APP}/functions-$$.sh" 9>&-) > "${S}/out" 2>&1
+    look
+    LAST_BLOCKED="" PATHS_ROUNDS=0
+    echo "and now it never ends"
+    for i in 1 2 3 4 5 6; do git commit -qam "$i"; echo "$i" >> list.md; look; done' _ "${E2E_APP}/syncalibur.sh" "${E2E_APP}/functions-$$.sh" 9>&-) > "${S}/out" 2>&1
   expect "an alert although it was committed: $(cat "${S}/out")" not grep -q "ALERT" <(sed '/and now it stays/,$d' "${S}/out")
-  expect "no alert at all: $(cat "${S}/out")" grep -q "ALERT: Pull from 'origin/main' would overwrite local file(s): list.md" "${S}/out"
+  expect "no alert at all: $(cat "${S}/out")" test "$(grep -c "ALERT: Pull from 'origin/main' would overwrite local file(s): list.md" "${S}/out")" -eq 2
 }
 
 test_conflict_names_with_spaces() {
