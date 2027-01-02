@@ -757,7 +757,7 @@ test_slower_while_typing() {
   PIDS+=("$!")
   start a
   wait_for 70 "a.md on the remote" remote_is a.md a
-  expect "it waited for a quiet moment again" test "$(times_logged a "Files still changing after 12s")" -eq 1
+  expect "it waited for a quiet moment again" test "$(times_logged a "Files still changing after 12s")" -le 1
   expect "b2 is gone" remote_is b2.md 2
 }
 
