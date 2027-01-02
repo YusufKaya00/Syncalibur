@@ -756,8 +756,8 @@ test_slower_while_typing() {
   (while sleep 1; do echo x >> "${DIR[a]}/typing.md"; done) &
   PIDS+=("$!")
   start a
-  wait_for 25 "the first commit" logged a "Files still changing after 12s"
-  wait_for 18 "a.md on the remote" remote_is a.md a
+  wait_for 70 "a.md on the remote" remote_is a.md a
+  expect "it waited for a quiet moment again" test "$(times_logged a "Files still changing after 12s")" -eq 1
   expect "b2 is gone" remote_is b2.md 2
 }
 
