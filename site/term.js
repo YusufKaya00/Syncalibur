@@ -270,7 +270,7 @@ if (plate) {
     row("undo [N]", "Take the last N commits off this branch and pause auto-sync; your files stay as they are"),
     row("undo --revert [N]", "Take the last N commits back with a new commit, also on the other machines"),
     row("redo [N|--list]", "Bring undone commits back"),
-    row("resolve", "Show conflicting files; --ours keeps your version, --theirs the remote's"),
+    row("resolve", "Show conflicting files; keep --ours, --theirs (the remote's) or --both"),
     row("abort", "Cancel a merge or rebase that is in progress"),
     "",
     "  Look:",
@@ -396,13 +396,16 @@ if (plate) {
       span("err", "    ✕ config/pool.yaml"), "",
       `  ${span("sync", "syncalibur resolve --ours")}     keep your version of these files`,
       `  ${span("sync", "syncalibur resolve --theirs")}   take the remote's version of these files`,
+      `  ${span("sync", "syncalibur resolve --both")}     keep the lines of both, one after the other (good for notes and lists)`,
       "  Changes in all other files are kept from both sides, and the version you don't take stays in the history.",
       "  Or combine them by hand: git merge origin/main, edit the files, 'git add' them, then 'syncalibur resolve'.");
-    const whose = side === "--ours" ? "your version" : "the remote's version";
+    const both = side === "--both";
+    const whose = both ? "the lines of both versions" : side === "--ours" ? "your version" : "the remote's version";
     const merge = { h: hash(), m: "Merge remote-tracking branch 'refs/remotes/origin/main'", merged: st.conflict };
     st.commits.unshift(merge);
-    print(`Combining 'main' with 'origin/main', ${whose} wins where they clash...`, `  ${whose} of:`, "    • config/pool.yaml",
+    print(`Combining 'main' with 'origin/main', ${both ? "with the lines of both" : `${whose} wins`} where they clash...`, `  ${whose} of:`, "    • config/pool.yaml",
       span("ok", `✓ Combined in commit ${merge.h}.`),
+      ...(both ? ["  Look through these files when you have a moment: lines that say the same in two ways are both there."] : []),
       note(`  Both versions stay in the history. Yours: git show refs/syncalibur/backup-resolve-${Math.floor(Date.now() / 1000)}-000:<file>   The remote's: git show ${merge.merged.h}:<file>`),
       ...pushedLines(1).slice(1), span("ok", "✓ Pushed; the other machines get it with their next sync."));
     st.conflict = null; st.ahead = 0; st.behind = 0; st.lastPush = time();
@@ -480,7 +483,8 @@ if (plate) {
       if (!a[0]) return resolve("");
       if (a[0] === "--ours" || a[0] === "ours") return resolve("--ours");
       if (a[0] === "--theirs" || a[0] === "theirs") return resolve("--theirs");
-      return wrongArg("resolve", a[0], "--ours, --theirs, --abort");
+      if (a[0] === "--both" || a[0] === "both") return resolve("--both");
+      return wrongArg("resolve", a[0], "--ours, --theirs, --both, --abort");
     },
     abort: () => (st.conflict
       ? print(span("sync", "ℹ Nothing to abort in api: a sync stops before it changes your files."), "  Your branch and the remote both have new commits. 'syncalibur resolve' shows what is in the way.")

@@ -97,6 +97,7 @@ Nothing in your files changes. You get an alert, your edits are still committed 
 syncalibur resolve            # shows the files both sides changed
 syncalibur resolve --ours     # keep your version of these files
 syncalibur resolve --theirs   # take the remote's version of these files
+syncalibur resolve --both     # keep the lines of both, one after the other (good for notes and lists)
 ```
 
 Changes in all other files are kept from both sides, and the version you don't take stays in the history. To combine them by hand, run `git merge origin/main`, edit the files, `git add` them, then `syncalibur resolve`. `syncalibur abort` cancels a merge or rebase that is in progress.
@@ -251,7 +252,7 @@ Go back:
   undo [N]                  Take the last N commits off this branch and pause auto-sync; your files stay as they are
   undo --revert [N]         Take the last N commits back with a new commit, also on the other machines
   redo [N|--list]           Bring undone commits back
-  resolve                   Show conflicting files; --ours keeps your version, --theirs the remote's
+  resolve                   Show conflicting files; keep --ours, --theirs (the remote's) or --both
   abort                     Cancel a merge or rebase that is in progress
   checkpoint [list|save]    List or create safety checkpoints
   tidy                      Squash the commits that are not pushed yet into one

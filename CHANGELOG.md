@@ -28,7 +28,7 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Syncing
 - One file with a secret or a syntax error no longer stops the whole repository; only that file is held back.
-- `syncalibur resolve` really solves a conflict: it shows the files, takes the version you choose, and pushes.
+- `syncalibur resolve` really solves a conflict: it shows the files, takes the version you choose, and pushes. `--both` keeps the lines of both, so no note is lost.
 - Two-way sync works with git older than 2.38, where every divergence used to look like a conflict.
 - A force-push on the remote is followed, and the old state is kept.
 - With several push URLs, each is tracked on its own; one that is down or refuses doesn't hide, stop or delay the others.

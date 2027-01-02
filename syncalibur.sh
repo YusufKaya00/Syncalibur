@@ -7157,28 +7157,63 @@ has_unmerged() { [[ -n "$(git ls-files -u | head -n 1)" ]]; }
 # In a rebase git replays your commits onto the remote's, so there "ours" is the remote's side
 stage_of_side() {
   local op="$1" side="$2"
-  if [[ "${op}" == "rebase" ]]; then
+  if [[ "${side}" == "both" ]]; then
+    echo both
+  elif [[ "${op}" == "rebase" ]]; then
     if [[ "${side}" == "ours" ]]; then echo 3; else echo 2; fi
   else
     if [[ "${side}" == "ours" ]]; then echo 2; else echo 3; fi
   fi
 }
 
+# both_versions <base> <ours> <theirs>: prints the id of a text with the lines of both where they clash; fails for what
+# is no text
+both_versions() {
+  local dir sha="" i=0 blob
+  dir="$(mktemp -d "${GIT_DIR}/syncalibur.both.XXXXXX")" || return 1
+  for blob in "$@"; do
+    if [[ -z "${blob}" ]]; then : > "${dir}/${i}"; else git cat-file blob "${blob}" > "${dir}/${i}" || break; fi
+    (( $(head -c 8000 "${dir}/${i}" | LC_ALL=C tr -d '\000' | wc -c) == $(head -c 8000 "${dir}/${i}" | wc -c) )) || break
+    # Without a line break at the end the last line of one would run into the first of the other
+    [[ -z "$(tail -c 1 "${dir}/${i}")" ]] || echo >> "${dir}/${i}"
+    i=$(( i + 1 ))
+  done
+  (( i == 3 )) && git merge-file -p --union "${dir}/1" "${dir}/0" "${dir}/2" > "${dir}/new" 2>/dev/null \
+    && sha="$(git hash-object -w --stdin < "${dir}/new")"
+  rm -rf "${dir:?}"
+  [[ -n "${sha}" ]] && printf '%s\n' "${sha}"
+}
+
 # take_side <stage>: every unmerged path gets that stage's version, or goes away if that side has none. Works on the
 # index entries, because 'git checkout --ours' fails for all files at once when one of them has no such side.
+# With "both", the lines of both; a file that only one side still has stays, and of a picture or link this side's.
 take_side() {
-  local stage="$1" entry meta path mode sha entry_stage
+  local stage="$1" entry meta path mode sha entry_stage base mine note
   local -a paths=()
   local -a entries=()
   while IFS= read -r -d '' path; do paths+=("${path}"); done < <(unmerged_paths)
   while IFS= read -r -d '' entry; do entries+=("${entry}"); done < <(git ls-files --full-name -u -z)
 
   for path in ${paths[@]+"${paths[@]}"}; do
-    mode=""
+    mode="" base="" mine="" note=""
     for entry in ${entries[@]+"${entries[@]}"}; do
       [[ "${entry#*$'\t'}" == "${path}" ]] || continue
       meta="${entry%%$'\t'*}"
       read -r meta sha entry_stage <<< "${meta}"
+      if [[ "${stage}" == both ]]; then
+        case "${entry_stage}" in
+          1) base="${sha}" ;;
+          2) mode="${meta}" mine="${sha}" ;;
+          3)
+            if [[ -z "${mine}" ]]; then
+              mode="${meta}"
+            elif [[ "${meta}" != 100* || "${mode}" != 100* ]] || ! sha="$(both_versions "${base}" "${mine}" "${sha}")"; then
+              sha="${mine}" note=" (not text: your version)"
+            fi
+            ;;
+        esac
+        continue
+      fi
       [[ "${entry_stage}" == "${stage}" ]] || continue
       mode="${meta}"
       break
@@ -7195,7 +7230,7 @@ take_side() {
       printf '%s\0' "${path}" | git checkout-index -q -f -z --stdin || return 1
       git --literal-pathspecs update-index -q --refresh -- "${path}" >/dev/null 2>&1 || true
     fi
-    printf '    %s• %s%s\n' "${C_SLATE}" "${path}" "${C_RESET}"
+    printf '    %s• %s%s%s\n' "${C_SLATE}" "${path}" "${note}" "${C_RESET}"
   done
   ! has_unmerged
 }
@@ -7209,7 +7244,13 @@ files_with_markers() {
   done < <(git diff --cached --name-only -z --no-renames --diff-filter=d)
 }
 
-side_name() { if [[ "$1" == "ours" ]]; then echo "your version"; else echo "the remote's version"; fi; }
+side_name() {
+  case "$1" in
+    ours) echo "your version" ;;
+    theirs) echo "the remote's version" ;;
+    both) echo "the lines of both versions" ;;
+  esac
+}
 
 # Lists the unmerged files with what happened on each side
 print_unmerged() {
@@ -7229,6 +7270,7 @@ print_resolve_choices() {
   echo ""
   echo "  syncalibur resolve --ours     keep your version of these files"
   echo "  syncalibur resolve --theirs   take the remote's version of these files"
+  echo "  syncalibur resolve --both     keep the lines of both, one after the other (good for notes and lists)"
   echo "  Changes in all other files are kept from both sides, and the version you don't take stays in the history."
 }
 
@@ -7309,10 +7351,12 @@ cmd_resolve() {
   local side="" arg
   for arg in "$@"; do
     case "${arg}" in
-      --ours | ours) [[ "${side}" == "theirs" ]] && { usage_error "Choose one: --ours or --theirs."; return 2; }; side="ours" ;;
-      --theirs | theirs) [[ "${side}" == "ours" ]] && { usage_error "Choose one: --ours or --theirs."; return 2; }; side="theirs" ;;
+      --ours | ours | --theirs | theirs | --both | both)
+        [[ -z "${side}" || "${side}" == "${arg#--}" ]] || { usage_error "Choose one: --ours, --theirs or --both."; return 2; }
+        side="${arg#--}"
+        ;;
       --abort | abort) cmd_abort; return $? ;;
-      *) is_repo_arg "${arg}" || { usage_error "'resolve' does not know '${arg}' (--ours, --theirs, --abort)."; return 2; } ;;
+      *) is_repo_arg "${arg}" || { usage_error "'resolve' does not know '${arg}' (--ours, --theirs, --both, --abort)."; return 2; } ;;
     esac
   done
   cd "${REPO_ROOT}" || return 1
@@ -7350,6 +7394,12 @@ cmd_resolve() {
     print_resolve_choices
     echo "  syncalibur abort              cancel the ${op}"
     echo "  Or edit the files yourself, run 'git add' on them, then 'syncalibur resolve'."
+    return 1
+  fi
+
+  if [[ "${side}" == "both" && "${op}" != "merge" ]] && has_unmerged; then
+    echo -e "${C_AMBER}▲ --both works in a merge. In a ${op} the lines would come in again with every commit.${C_RESET}"
+    echo "  Choose --ours or --theirs, or cancel the ${op} with 'syncalibur abort' and then 'syncalibur resolve --both'."
     return 1
   fi
 
@@ -7428,7 +7478,11 @@ resolve_diverged() {
     echo -e "${C_RED}✕ Could not save a backup of your commits. Nothing was merged.${C_RESET}" >&2
     return 1
   fi
-  echo -e "${C_CYAN}Combining '${branch}' with '${remote}/${branch}', $(side_name "${side}") wins where they clash...${C_RESET}"
+  if [[ "${side}" == "both" ]]; then
+    echo -e "${C_CYAN}Combining '${branch}' with '${remote}/${branch}', with the lines of both where they clash...${C_RESET}"
+  else
+    echo -e "${C_CYAN}Combining '${branch}' with '${remote}/${branch}', $(side_name "${side}") wins where they clash...${C_RESET}"
+  fi
   if ! out="$(git -c rerere.enabled=false merge --no-edit "${upstream}" 2>&1)"; then
     if [[ "$(operation_in_progress)" != "merge" ]]; then
       printf '%s\n' "${out}" >&2
@@ -7451,6 +7505,7 @@ resolve_diverged() {
   update_submodules "${backup}"
   clear_conflict_state
   echo -e "${C_GREEN}✓ Combined in commit $(git rev-parse --short HEAD).${C_RESET}"
+  [[ "${side}" != "both" ]] || echo "  Look through these files when you have a moment: lines that say the same in two ways are both there."
   echo -e "  ${C_SLATE}Both versions stay in the history. Yours: git show ${backup}:<file>   The remote's: git show $(git rev-parse --short "${upstream}"):<file>${C_RESET}"
 
   if push_changes "$(get_remote)" "${branch}"; then
@@ -8597,7 +8652,7 @@ _syncalibur_completions() {
     release)    COMPREPLY=( $(compgen -W "auto patch minor major --dry-run --draft" -- "${cur}") ); return ;;
     shield)     COMPREPLY=( $(compgen -W "on off toggle status" -- "${cur}") ); return ;;
     hook)       COMPREPLY=( $(compgen -W "install uninstall status" -- "${cur}") ); return ;;
-    resolve)    words="--ours --theirs" ;;
+    resolve)    words="--ours --theirs --both" ;;
     checkpoint) COMPREPLY=( $(compgen -W "list save" -- "${cur}") ); return ;;
     alert)      words="--test --wait" ;;
     pr)         COMPREPLY=( $(compgen -W "main --dry-run --preview" -- "${cur}") ); return ;;
@@ -9134,7 +9189,7 @@ usage() {
     ${C_CYAN}undo [N]${C_RESET}                  Take the last N commits off this branch and pause auto-sync; your files stay as they are
     ${C_CYAN}undo --revert [N]${C_RESET}         Take the last N commits back with a new commit, also on the other machines
     ${C_CYAN}redo [N|--list]${C_RESET}           Bring undone commits back
-    ${C_CYAN}resolve${C_RESET}                   Show conflicting files; --ours keeps your version, --theirs the remote's
+    ${C_CYAN}resolve${C_RESET}                   Show conflicting files; keep --ours, --theirs (the remote's) or --both
     ${C_CYAN}abort${C_RESET}                     Cancel a merge or rebase that is in progress
     ${C_CYAN}checkpoint [list|save]${C_RESET}    List or create safety checkpoints
     ${C_CYAN}tidy${C_RESET}                      Squash the commits that are not pushed yet into one

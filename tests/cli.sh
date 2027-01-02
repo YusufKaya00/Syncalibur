@@ -646,6 +646,53 @@ test_resolve_in_merge() {
   return 0
 }
 
+test_resolve_both() {
+  printf 'x\0y' > "${A}/pic.dat"
+  commit "${A}" gone-a.md 1
+  commit "${A}" gone-b.md 1
+  git -C "${A}" add pic.dat && git -C "${A}" commit -qm pic
+  push "${A}"
+  git -C "${B}" pull -q
+  commit "${A}" story.txt $'one\nfrom a\nthree'
+  commit "${B}" story.txt $'one\nfrom b\nthree'
+  printf 'new in a' > "${A}/new note.md"
+  printf 'new in b\n' > "${B}/new note.md"
+  printf 'x\0a' > "${A}/pic.dat"
+  printf 'x\0b' > "${B}/pic.dat"
+  git -C "${A}" rm -q gone-a.md
+  echo 2 > "${B}/gone-a.md"
+  git -C "${B}" rm -q gone-b.md
+  echo 2 > "${A}/gone-b.md"
+  git -C "${A}" add -A && git -C "${A}" commit -qm a
+  git -C "${B}" add -A && git -C "${B}" commit -qm b
+  push "${A}"
+  fails 2 "${B}" resolve --ours --both
+  fails 1 "${B}" resolve
+  says "--both"
+  ok "${B}" resolve --both
+  says "pic.dat (not text: your version)"
+  resolved "${B}" $'from b\nfrom a'
+  [[ "$(git -C "${B}" show 'HEAD:new note.md')" == $'new in b\nnew in a' ]] || die "new note.md is: $(git -C "${B}" show 'HEAD:new note.md')"
+  expect "pic.dat is not b's" test "$(git -C "${B}" show HEAD:pic.dat | tr '\0' -)" = x-b
+  expect "gone-a.md was changed by b and is lost" in_head "${B}" gone-a.md
+  expect "gone-b.md was changed by a and is lost" in_head "${B}" gone-b.md
+  expect "not pushed" in_sync "${B}"
+  expect "something is left behind" test -z "$(ls -d "${B}"/.git/syncalibur.both.* 2>/dev/null)"
+}
+
+test_resolve_both_in_progress() {
+  diverge
+  git -C "${B}" fetch -q
+  git -C "${B}" merge origin/main > /dev/null 2>&1 && die "setup: no conflict"
+  ok "${B}" resolve --both
+  resolved "${B}" $'from b\nfrom a'
+  git -C "${B}" reset -q --hard HEAD~1
+  git -C "${B}" rebase origin/main > /dev/null 2>&1 && die "setup: no conflict"
+  fails 1 "${B}" resolve --both
+  says "--both works in a merge"
+  ok "${B}" abort
+}
+
 # 'syncalibur resolve --ours | head -n 1'
 test_reader_that_leaves() {
   diverge
