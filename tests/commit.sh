@@ -613,6 +613,13 @@ test_deleted_next_to_a_held_file() {
   expect "list.md is still there" not in_head list.md
 }
 
+test_hash_files_that_are_gone() {
+  echo a > '"a'
+  echo b > "b c"
+  app 'hash_files "\"a" gone "b c"; file_sizes "\"a" gone "b c"' > "${S}/out" 2>&1
+  [[ "$(tr '\n' ' ' < "${S}/out")" == "$(git hash-object "./\"a") - $(git hash-object "b c") 2 0 2 " ]] || die "$(cat "${S}/out")"
+}
+
 test_many_moved_images() {
   mkdir img
   local i
@@ -644,19 +651,20 @@ test_upstream_that_is_in_already() {
 test_connection_that_breaks_off() {
   # shellcheck disable=SC2016
   app 'DAEMON_RUNNING=1
-    for m in "fatal: the remote end hung up unexpectedly" "client_loop: send disconnect: Broken pipe" \
+    for m in "" "fatal: the remote end hung up unexpectedly" "client_loop: send disconnect: Broken pipe" \
       "Connection to github.com closed by remote host." "Connection closed by 192.0.2.7 port 22" \
       "error: RPC failed; curl 56 OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 110" "Timeout, server github.com not responding."; do
-      CONNECTION_CUTS=0
-      connection_was_cut "${m}" || { echo "a failure: ${m}"; exit 1; }
-      ! connection_was_cut "${m}" || { echo "never a failure: ${m}"; exit 1; }
+      CONNECTION_CUTS=$'\''\n'\''
+      connection_was_cut "${m}" origin || { echo "a failure: ${m}"; exit 1; }
+      ! connection_was_cut "${m}" origin || { echo "never a failure: ${m}"; exit 1; }
+      connection_was_cut "${m}" backup || { echo "the same for all remotes: ${m}"; exit 1; }
     done
     for m in "ERROR: Repository not found. fatal: Could not read from remote repository." \
       "git@github.com: Permission denied (publickey). fatal: Could not read from remote repository." \
       "error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413 | fatal: the remote end hung up unexpectedly" \
       "remote: fatal: pack exceeds maximum allowed size | fatal: the remote end hung up unexpectedly"; do
-      CONNECTION_CUTS=0
-      ! connection_was_cut "${m}" || { echo "no failure: ${m}"; exit 1; }
+      CONNECTION_CUTS=$'\''\n'\''
+      ! connection_was_cut "${m}" origin || { echo "no failure: ${m}"; exit 1; }
     done' > "${S}/out" 2>&1 || die "$(cat "${S}/out")"
 }
 

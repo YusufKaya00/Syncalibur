@@ -797,6 +797,29 @@ test_moved_file_that_waits_is_changed_elsewhere() {
   expect "the log does not say why" logged a "'pic.png' is back: another computer changed it"
 }
 
+# The same note in the way twice, but it was committed in between: somebody just saves often
+test_note_saved_often_is_no_alert() {
+  seq 30 > "${DIR[a]}/list.md"
+  save a
+  G b pull -q
+  commit b list.md "$(echo first; seq 2 30)"
+  push b
+  G a fetch -q
+  echo one >> "${DIR[a]}/list.md"
+  # shellcheck disable=SC2016
+  (cd "${DIR[a]}" && SYNCALIBUR_CONFIG="${S}/a.env" bash -c 'sed "/^if (( HELP_REQUESTED )); then\$/,\$d" "$1" > "$2"; lib="$2"; set -- status; . "${lib}"
+    DAEMON_RUNNING=1
+    trigger_failure_alert() { echo "ALERT: $2"; }
+    look() { paths_in_the_way origin/main && block_paths_in_the_way origin/main origin main; }
+    look
+    git commit -qam one; echo two >> list.md
+    look
+    echo "and now it stays"
+    look' _ "${E2E_APP}/syncalibur.sh" "${E2E_APP}/functions-$$.sh" 9>&-) > "${S}/out" 2>&1
+  expect "an alert although it was committed: $(cat "${S}/out")" not grep -q "ALERT" <(sed '/and now it stays/,$d' "${S}/out")
+  expect "no alert at all: $(cat "${S}/out")" grep -q "ALERT: Pull from 'origin/main' would overwrite local file(s): list.md" "${S}/out"
+}
+
 test_conflict_names_with_spaces() {
   commit a "meeting notes.md" a
   commit a "c d.md" a
@@ -852,6 +875,20 @@ test_refusing_backup_delays_nobody() {
   done
   expect "the state hides the failed backup" state_is a FAILED
   expect "the backup is asked all the time" test "$(times_logged a "srv/backup...")" -eq 1
+}
+
+# One target needs longer than the limit: it gets more time, whatever the other one does
+test_slow_backup_gets_through() {
+  two_push_urls a
+  wrap_git 'if [[ " $* " == *" push "*"/srv/backup.git "* ]]; then sleep 5; fi'
+  change_cfg a PUSH_TIMEOUT 3
+  change_cfg a RETRY_BASE 2
+  start a
+  echo one > "${DIR[a]}/one.md"
+  wait_for 20 "one.md on the remote" remote_is one.md one
+  (while sleep 3; do echo x >> "${DIR[a]}/busy.md"; done) &
+  PIDS+=("$!")
+  wait_for 45 "one.md on the backup" git -C "${S}/srv/backup.git" cat-file -e main:one.md
 }
 
 test_diverged_backup_named() {

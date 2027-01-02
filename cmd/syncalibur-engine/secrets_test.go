@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -321,13 +322,109 @@ func TestSecretsFilesWithoutSecrets(t *testing.T) {
 			t.Errorf("%s: %s", file, hit)
 		}
 	}
+}
+
+// What the committed version has is forgiven, as long as nothing about it is new.
+func TestForgivenAndNot(t *testing.T) {
+	r := rand.New(rand.NewSource(10))
+	gh := "gh" + "p_" + randomText(r, base62, 36)
+	long := randomText(r, base62, 40)
+	kedi := "Kedi" + "Mama"
+	type edit struct{ file, before, after string }
+	forgiven, held := []edit{
+		{"secrets.json", "{\n\"password\": \"" + kedi + "2026\"\n}", "{\n\"password\": \"" + kedi + "2026\"\n,\"more\": 1}"},
+		{"secrets.yaml", "db_password: " + kedi + "#2026\n", "db_password: " + kedi + "#2026\nport: 1\n"},
+		{"a.md", "token " + gh + " is revoked\n", "the token " + gh + " was revoked\n"},
+		{"b.md", "| DB password | " + long + " |\r\n", "| DB password | " + long + " |\nmore\n"},
+		{"c.py", "url = 'postgres://u:Hunter2Hunter2@db/x'\n", "import os\nurl = 'postgres://u:Hunter2Hunter2@db/x'\n"},
+	}, []edit{
+		{"secrets.yaml", "db_password: " + kedi + "#2026\n", "db_password: " + kedi + "#2027\nport: 1\n"},
+		{"secrets.yaml", "password: " + kedi + "\n", "password: " + kedi + "\nroot_password: " + kedi + "2027x\n"},
+		{"secrets.yaml", "password: correct horse battery\n", "password: correct pony battery\n"},
+		{"secrets.yaml", "password: Kedi12'34\n", "password: Kedi12'99\n"},
+		{"secrets.toml", "password = \"" + kedi + "'2026\"\n", "password = \"" + kedi + "'2027\"\n"},
+		{"secrets.json", "{\"password\": \"" + kedi + "\\\"2026\"}", "{\"password\": \"" + kedi + "\\\"2027\"}"},
+		{"wp-config.php", "define('DB_PASSWORD', \"" + kedi + "'1\");\n", "define('DB_PASSWORD', \"" + kedi + "'2\");\n"},
+		{"a.py", "url = 'postgres://u:Hunter2Hunter2@db/x'\n", "url = 'postgres://u:Hunter2Hunter2@db/x'\nnew = 'postgres://u:Hunter2Hunter2New9@db/x'\n"},
+		{"a.md", gh + "\n", gh + "\n" + gh + "x\n"},
+		{"b.md", "token: " + long + "\n", "token: " + long + "AB12\n"},
+	}
 	repo := newTestRepo(t)
-	repo.write("secrets.json", `{"password": "Kedi`+`Mama2026"}`)
+	name := func(i int, e edit, kind string) string { return fmt.Sprintf("%s%02d/%s", kind, i, e.file) }
+	for i, e := range forgiven {
+		repo.write(name(i, e, "ok"), e.before)
+	}
+	for i, e := range held {
+		repo.write(name(i, e, "no"), e.before)
+	}
 	repo.commit("approved")
-	repo.write("secrets.json", `{"password": "Kedi`+`Mama2026", "more": 1}`)
-	wantNames(t, "approved", repo.preflight().quarantined)
-	repo.write("secrets.json", `{"password": "Kedi`+`Mama2027", "more": 1}`)
-	wantNames(t, "a new one", repo.preflight().quarantined, "secrets.json")
+	var want []string
+	for i, e := range forgiven {
+		repo.write(name(i, e, "ok"), e.after)
+	}
+	for i, e := range held {
+		repo.write(name(i, e, "no"), e.after)
+		want = append(want, name(i, e, "no"))
+	}
+	wantNames(t, "after the edits", repo.preflight().quarantined, want...)
+}
+
+// A new secret anywhere in a file full of known ones is found, and harmless edits are not.
+func TestNewSecretAmongKnownOnes(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	begin, end := "-----BEGIN RSA PRIVATE "+"KEY-----\n", "-----END RSA PRIVATE "+"KEY-----"
+	kinds := []func() string{
+		func() string { return "x gh" + "p_" + randomText(r, base62, 36) + " y" },
+		func() string { return "token: " + randomText(r, base62, 30) },
+		func() string {
+			return "- Yönetici şifresi: " + randomText(r, base62, 9) + "!" + randomText(r, base62, 9) + "?"
+		},
+		func() string { return "psql postgres://app:" + randomText(r, base62, 14) + "@db.internal/x" },
+		func() string {
+			return begin + "MIIE" + randomText(r, base62, 60) + "\n" + randomText(r, base62, 64) + "\n" + randomText(r, base62, 64) + "\n" + end
+		},
+	}
+	repo := newTestRepo(t)
+	files := map[string][]string{}
+	for i := range 120 {
+		var lines []string
+		for range 5 + r.Intn(40) {
+			lines = append(lines, "an ordinary line about number "+randomText(r, digits, 3))
+		}
+		if i%10 == 0 { // more than one window
+			for range 40000 {
+				lines = append(lines, "an ordinary line about number "+randomText(r, digits, 3))
+			}
+		}
+		for range 1 + r.Intn(6) {
+			lines = slices.Insert(lines, r.Intn(len(lines)+1), kinds[r.Intn(len(kinds))]())
+		}
+		files[fmt.Sprintf("n%03d.md", i)] = lines
+	}
+	for name, lines := range files {
+		repo.write(name, strings.Join(lines, "\n")+"\n")
+	}
+	repo.commit("approved")
+	var want []string
+	added := map[string]string{}
+	for name, lines := range files {
+		lines = slices.Insert(slices.Clone(lines), r.Intn(len(lines)+1), "a harmless edit")
+		if r.Intn(2) == 0 {
+			added[name] = kinds[r.Intn(len(kinds))]()
+			if scanText(t, name, added[name]+"\n") == nil {
+				added[name] = kinds[0]() // not every password is found
+			}
+			lines = slices.Insert(lines, r.Intn(len(lines)+1), added[name])
+			want = append(want, name)
+		}
+		repo.write(name, strings.Join(lines, "\n")+"\n")
+	}
+	got := repo.preflight().quarantined
+	for name, lines := range files {
+		if slices.Contains(got, name) != slices.Contains(want, name) {
+			t.Errorf("%s (%d lines): quarantined = %v, new: %q", name, len(lines), slices.Contains(got, name), added[name])
+		}
+	}
 }
 
 func TestCredentialAssignments(t *testing.T) {
@@ -362,6 +459,22 @@ func TestCredentialAssignments(t *testing.T) {
 			t.Errorf("missed: %s", tc.line)
 		} else if s := hit.String(); strings.Contains(s, value[4:18]) || !strings.Contains(s, "line 1") {
 			t.Errorf("report: %s", s)
+		}
+	}
+}
+
+func TestSecretsUnderOtherNames(t *testing.T) {
+	r := rand.New(rand.NewSource(12))
+	for file, text := range map[string]string{
+		"secrets.json":  `{"secretText": "Kedi` + `Mama2026"}`,
+		"secrets.yaml":  "password_profile: Kedi" + "Mama2026",
+		"a/secret.yaml": "calendar_secret_url: https://calendar.acme.internal/ical/private-" + randomText(r, hexes, 32) + "/basic.ics",
+		"b/secret.yaml": "webhook_secret: https://n8n.acme.internal/webhook/6f1c2b9a-52d1-4f0e-9c11-0f3f5a7b9d21",
+		"c/secret.yaml": "sas_token: https://acct.acme.internal/c?sv=2026&sig=" + randomText(r, base62, 40),
+		"secrets.toml":  "password_plaintext = \"Kedi" + "Mama2026\"",
+	} {
+		if scanText(t, file, text+"\n") == nil {
+			t.Errorf("missed: %s in %s", text[:14], file)
 		}
 	}
 }

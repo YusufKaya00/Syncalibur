@@ -680,6 +680,61 @@ test_resolve_both() {
   expect "something is left behind" test -z "$(ls -d "${B}"/.git/syncalibur.both.* 2>/dev/null)"
 }
 
+# Files that only look like text, a mode, Syncalibur's own settings
+test_resolve_both_special_files() {
+  printf '*.png filter=lfs\n*.dat -merge\n' > "${A}/.gitattributes"
+  git -C "${A}" add .gitattributes
+  commit "${A}" p.png old
+  commit "${A}" q.dat old
+  commit "${A}" run.sh $'#!/bin/sh\nold\nend'
+  commit "${A}" .syncalibur 'PULL_INTERVAL=60'
+  push "${A}"
+  git -C "${B}" pull -q
+  local r
+  for r in "${A}" "${B}"; do
+    echo "of ${r##*/}" > "${r}/p.png"
+    echo "of ${r##*/}" > "${r}/q.dat"
+    printf '#!/bin/sh\nof %s\nend\n' "${r##*/}" > "${r}/run.sh"
+  done
+  chmod +x "${A}/run.sh"
+  echo 'PULL_INTERVAL=61' > "${A}/.syncalibur"
+  echo 'PULL_INTERVAL=62' > "${B}/.syncalibur"
+  for r in "${A}" "${B}"; do git -C "${r}" add -A && git -C "${r}" commit -qm edits; done
+  push "${A}"
+  ok "${B}" resolve --both
+  [[ "$(git -C "${B}" show HEAD:p.png)" == "of ${B##*/}" ]] || die "p.png is: $(git -C "${B}" show HEAD:p.png)"
+  [[ "$(git -C "${B}" show HEAD:q.dat)" == "of ${B##*/}" ]] || die "q.dat is: $(git -C "${B}" show HEAD:q.dat)"
+  (( $(git -C "${B}" show HEAD:run.sh | grep -c '^of ') == 2 )) || die "run.sh is: $(git -C "${B}" show HEAD:run.sh)"
+  [[ "$(git -C "${B}" ls-tree HEAD run.sh)" == 100755* ]] || die "run.sh can't be run any more"
+  (( $(git -C "${B}" show HEAD:.syncalibur | grep -c PULL_INTERVAL) == 1 )) || die "a setting is there twice"
+  expect "the tree is not clean" clean "${B}"
+}
+
+# A step that fails on the way: nothing is committed, and everything can be taken back
+test_resolve_that_fails_halfway() {
+  diverge
+  commit "${A}" z.txt "from a"
+  push "${A}"
+  commit "${B}" z.txt "from b"
+  local side real step before
+  before="$(head_of "${B}")"
+  real="$(command -v git)"
+  for side in both:hash-object both:cat-file both:checkout-index ours:checkout-index; do
+    step="${side#*:}" side="${side%%:*}"
+    # shellcheck disable=SC2016
+    printf '#!/bin/bash\n[[ "$1" == %s && "$*" != *--batch* ]] && { [[ "$1" != checkout-index ]] || head -c 9 | %q checkout-index -q -f -z --stdin; echo "fatal: No space left on device" >&2; exit 128; }\nexec %q "$@"\n' \
+      "${step}" "${real}" "${real}" > "${HOME}/.local/bin/git"
+    chmod +x "${HOME}/.local/bin/git"
+    fails 1 "${B}" resolve "--${side}"
+    rm "${HOME}/.local/bin/git"
+    expect "${side}, ${step}: a commit was made" test "$(head_of "${B}")" = "${before}"
+    expect "${side}, ${step}: the merge is still there" not test -e "${B}/.git/MERGE_HEAD"
+    expect "${side}, ${step}: the tree is not clean" clean "${B}"
+  done
+  ok "${B}" resolve --both
+  resolved "${B}" $'from b\nfrom a'
+}
+
 test_resolve_both_in_progress() {
   diverge
   git -C "${B}" fetch -q

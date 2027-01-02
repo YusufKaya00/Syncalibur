@@ -2567,13 +2567,17 @@ is_offline_error() {
 
 # The connection broke off in the middle of a push: a computer that goes to sleep, Wi-Fi that ends. Once is no reason to
 # call anybody. But some servers hang up on what they don't want, so a second time in a row is a failure.
-CONNECTION_CUTS=0
+# connection_was_cut <output> <remote or url>
+CONNECTION_CUTS=$'\n' # the remotes and URLs it has happened to
 connection_was_cut() {
   [[ -n "${DAEMON_RUNNING:-}" ]] || return 1
   grep -qiE 'remote rejected|remote: (fatal|error)|returned error: [1-5][0-9][0-9]|Permission denied|Authentication failed|Host key verification failed|not found|does not exist' <<< "$1" && return 1
-  grep -qiE 'Broken pipe|Connection (to .* )?closed by|hung up unexpectedly|not responding|SSL_ERROR_SYSCALL|recv error|Operation too slow|unexpected disconnect|not closed cleanly|Could not read from remote repository' <<< "$1" || return 1
-  CONNECTION_CUTS=$(( CONNECTION_CUTS + 1 ))
-  (( CONNECTION_CUTS == 1 ))
+  # git can also end without a word
+  [[ -z "${1//[[:space:]]/}" ]] \
+    || grep -qiE 'Broken pipe|Connection (to .* )?closed by|hung up unexpectedly|not responding|SSL_ERROR_SYSCALL|recv error|Operation too slow|unexpected disconnect|not closed cleanly|Could not read from remote repository' <<< "$1" \
+    || return 1
+  [[ "${CONNECTION_CUTS}" != *$'\n'"$2"$'\n'* ]] || return 1
+  CONNECTION_CUTS="${CONNECTION_CUTS}$2"$'\n'
 }
 
 record_push_state_once() {
@@ -2687,6 +2691,7 @@ fetch_branch() {
 add_path_in_the_way() {
   case ", ${PATHS_IN_THE_WAY}, " in *", $1, "*) return 0 ;; esac
   PATHS_IN_THE_WAY="${PATHS_IN_THE_WAY:+${PATHS_IN_THE_WAY}, }$1"
+  PATHS_KEY="${PATHS_KEY}$1:$(git rev-parse -q --verify "HEAD:$1" 2>/dev/null) "
 }
 
 # paths_in_the_way <tree> [range]: fills PATHS_IN_THE_WAY with local files that moving the working tree from HEAD to
@@ -2694,12 +2699,12 @@ add_path_in_the_way() {
 # rebase, files that only a commit in between touches; <range> adds the paths of such commits.
 paths_in_the_way() {
   local target="$1" range="${2:-}" dirty path parent ignorecase
-  PATHS_IN_THE_WAY=""
+  PATHS_IN_THE_WAY="" PATHS_KEY=""
   ignorecase="$(git config --bool core.ignorecase 2>/dev/null || true)"
-  dirty=$'\n'"$(git -c core.quotePath=false diff --no-renames --ignore-submodules=dirty --name-only HEAD -- 2>/dev/null)"$'\n'
-  if [[ "${dirty}" != $'\n\n' ]]; then
-    while IFS= read -r path; do
-      [[ -n "${path}" && "${dirty}" == *$'\n'"${path}"$'\n'* ]] || continue
+  dirty=$'\002'"$(git diff --no-renames --ignore-submodules=dirty --name-only -z HEAD -- 2>/dev/null | LC_ALL=C tr '\000' '\002')"
+  if [[ "${dirty}" != $'\002' ]]; then
+    while IFS= read -r -d '' path; do
+      [[ "${dirty}" == *$'\002'"${path}"$'\002'* ]] || continue
       # Moved, but its new name is held back, and now there is a newer version of it: back to its old place
       if [[ "${MOVES_TOLD}" == *$'\002'"${path}"$'\002'* && ! -e "${path}" && ! -L "${path}" ]] \
         && git --literal-pathspecs checkout -q HEAD -- "${path}" 2>/dev/null; then
@@ -2707,7 +2712,7 @@ paths_in_the_way() {
         continue
       fi
       add_path_in_the_way "${path}"
-    done < <(git -c core.quotePath=false diff --no-renames --name-only HEAD "${target}" --)
+    done < <(git diff --no-renames --name-only -z HEAD "${target}" --)
   fi
 
   while IFS= read -r -d '' path; do
@@ -3261,11 +3266,11 @@ safe_bidirectional_sync() {
 }
 
 # Usually the file was saved a moment ago and the next round commits it: the daemon asks for a person only when the same
-# files are in the way twice. Returns what the pull returns.
+# files are in the way twice, and nobody has committed them in between. Returns what the pull returns.
 block_paths_in_the_way() {
   if [[ -n "${DAEMON_RUNNING:-}" && "${LAST_BLOCKED}" != "Pull from '$1' would overwrite local file(s): ${PATHS_IN_THE_WAY}" \
-    && "${PATHS_SEEN_IN_THE_WAY}" != "${PATHS_IN_THE_WAY}" ]]; then
-    PATHS_SEEN_IN_THE_WAY="${PATHS_IN_THE_WAY}"
+    && "${PATHS_SEEN_IN_THE_WAY}" != "${PATHS_KEY}" ]]; then
+    PATHS_SEEN_IN_THE_WAY="${PATHS_KEY}"
     LAST_BI_SYNC_TS=0
     return 3
   fi
@@ -4925,9 +4930,22 @@ file_sizes() {
   fi
 }
 
-# mostly_the_same <blob> <file>: does the file still have half of the lines? One that was moved and edited has.
+# hash_files <file...>: the blob id of each, one per line; "-" for one that can't be read
+hash_files() {
+  local out path
+  out="$(for path in "$@"; do [[ "${path}" == '"'* ]] && path="./${path}"; printf '%s\n' "${path}"; done | git hash-object --stdin-paths 2>/dev/null)"
+  if (( $(grep -c . <<< "${out}") == $# )); then
+    printf '%s\n' "${out}"
+  else # git stopped at the first one it could not read
+    for path in "$@"; do git hash-object -- "./${path}" 2>/dev/null || echo "-"; done
+  fi
+}
+
+# mostly_the_same <blob> <file>: does the file still have half of the lines? One that was moved and edited has. If nobody
+# can tell, it has.
 mostly_the_same() {
   local all common
+  [[ -r "$2" ]] || return 0
   all="$(git cat-file blob "$1" 2>/dev/null | distinct_lines | wc -l)"
   common="$(LC_ALL=C comm -12 <(git cat-file blob "$1" 2>/dev/null | distinct_lines) <(distinct_lines < "$2") | wc -l)"
   (( all > 0 && common * 2 >= all ))
@@ -4977,8 +4995,8 @@ hold_moved_files() {
   (( ${#news_held[@]} > 0 )) || return 0
   for path in "${news_held[@]}"; do names="${names}${path##*/}"$'\002'; done
   # The same content. Many small files are the same by chance
-  while read -r j i; do same[j]="${i}"; done < <(awk 'NR == FNR { if (!($1 in at)) at[$1] = n++; next } $3 >= 32 && $1 in at { print $2, at[$1] }' \
-    <(for path in "${news_held[@]}"; do [[ "${path}" == '"'* ]] && path="./${path}"; printf '%s\n' "${path}"; done | git hash-object --stdin-paths 2>/dev/null) \
+  while read -r j i; do same[j]="${i}"; done < <(awk 'NR == FNR { if (!($1 in at)) at[$1] = NR - 1; next } $3 >= 32 && $1 in at { print $2, at[$1] }' \
+    <(hash_files "${news_held[@]}") \
     <(for (( j = 0; j < ${#gone[@]}; j++ )); do printf '%s %s %s\n' "${olds[${gone[j]}]#* }" "${j}" "${sizes[j]:-0}"; done))
 
   : > "${work}/out"
@@ -5000,7 +5018,7 @@ hold_moved_files() {
     SKIPPED_PATHS="${SKIPPED_PATHS}${path}"$'\002'
     MOVES_TOLD="${MOVES_TOLD}${path}"$'\002'
     if [[ "${told}" != *$'\002'"${path}"$'\002'* ]] && (( ++waiting <= 5 )); then
-      log "▲ '$(printable "${path}")' stays on the other computers for now: it was moved to '$(printable "${moved}")', which is held back. Once that is fixed or in .gitignore, the move goes out."
+      log "▲ '$(printable "${path}")' stays on the other computers for now: it was moved to '$(printable "${moved}")', which is held back. If you add that one to .gitignore, the others lose the file."
     fi
   done
   (( waiting <= 5 )) || log "  The same goes for $(( waiting - 5 )) more file(s)."
@@ -5436,7 +5454,7 @@ push_error_summary() {
   echo "${summary:-unknown error, see ${LOG_FILE}}"
 }
 
-PUSH_LIMIT=""
+PUSH_LIMITS=$'\n' # "<remote or url> <seconds>" for those that need longer
 NO_REMOTE_TOLD=0
 
 describe_url() {
@@ -5461,15 +5479,21 @@ record_held_files() {
 
 # push_to <remote or url> <branch>: one git push
 push_to() {
-  local limit="${PUSH_LIMIT:-${PUSH_TIMEOUT}}" rc=0 started="${SECONDS}"
+  local limit="${PUSH_TIMEOUT}" rest rc=0 started="${SECONDS}" nl=$'\n'
+  if [[ "${PUSH_LIMITS}" == *"${nl}$1 "* ]]; then
+    rest=${PUSH_LIMITS#*"${nl}$1 "}
+    limit=${rest%%"${nl}"*}
+  fi
   net_git "${limit}" push --recurse-submodules=on-demand -- "$1" "refs/heads/$2:refs/heads/$2" || rc=$?
   printf '%s\n' "${RUN_OUTPUT}" 2>/dev/null >> "${LOG_FILE}"
   if (( rc == 0 )); then
     network_result "$1" ok
-    (( (SECONDS - started) * 2 >= PUSH_TIMEOUT )) || PUSH_LIMIT=""
+    CONNECTION_CUTS=${CONNECTION_CUTS//"${nl}$1${nl}"/${nl}}
+    (( (SECONDS - started) * 2 >= PUSH_TIMEOUT )) || PUSH_LIMITS=${PUSH_LIMITS//"${nl}$1 ${limit}${nl}"/${nl}}
   elif (( rc == 124 )); then
-    PUSH_LIMIT="$(raise_limit "${limit}")"
-    log "▲ Push took longer than ${limit}s; the next try gets ${PUSH_LIMIT}s."
+    rest="$(raise_limit "${limit}")"
+    PUSH_LIMITS=${PUSH_LIMITS//"${nl}$1 ${limit}${nl}"/${nl}}"$1 ${rest}${nl}"
+    log "▲ Push took longer than ${limit}s; the next try gets ${rest}s."
   fi
   return "${rc}"
 }
@@ -5480,7 +5504,7 @@ push_as_pull_request() {
   pr_branch="sync/auto-$(date '+%Y%m%d-%H%M%S')"
   pr_body="$(render_auto_pr_body "${REPO_ROOT}" "${branch}" "${pr_branch}" "${pr_title}" "Protected Branch Auto-PR (\`GH006\`)")"
   log "⇄ Branch '${branch}' is protected; pushing to '${pr_branch}' and opening templated Pull Request..."
-  net_git "${PUSH_LIMIT:-${PUSH_TIMEOUT}}" push --recurse-submodules=on-demand -- "${remote}" "refs/heads/${branch}:refs/heads/${pr_branch}" || return 1
+  net_git "$(( PUSH_TIMEOUT * 2 ))" push --recurse-submodules=on-demand -- "${remote}" "refs/heads/${branch}:refs/heads/${pr_branch}" || return 1
   if command -v gh > /dev/null 2>&1; then
     run_captured 60 gh pr create --base "${branch}" --head "${pr_branch}" --title "${pr_title}" --body "${pr_body}" || true
   elif command -v glab > /dev/null 2>&1; then
@@ -5620,7 +5644,7 @@ push_changes() {
         (( first )) && main_ok=1
       fi
       note_pushed "${dest}" "${branch}" "${sha}" "${remote}" "${fetch_url}"
-    elif (( rc != 124 )) && { is_offline_error "${RUN_OUTPUT}" || connection_was_cut "${RUN_OUTPUT}"; }; then
+    elif (( rc != 124 )) && { is_offline_error "${RUN_OUTPUT}" || connection_was_cut "${RUN_OUTPUT}" "${dest}"; }; then
       network_result "${dest}" offline
       offline="${offline:+${offline}, }${name}"
     else
@@ -5676,7 +5700,6 @@ push_changes() {
   fi
 
   back_online
-  CONNECTION_CUTS=0
   if (( by_url )); then
     # Only now: unpushed_count looks at this ref, and it must not say 0 while one URL is behind
     git update-ref "refs/remotes/${remote}/${branch}" "${sha}" 2>/dev/null || true
@@ -7166,72 +7189,120 @@ stage_of_side() {
   fi
 }
 
-# both_versions <base> <ours> <theirs>: prints the id of a text with the lines of both where they clash; fails for what
-# is no text
+# both_versions <path> <base> <ours> <theirs>: prints the id of a text with the lines of both where they clash.
+# Returns 2 when this is no text, 1 when it failed.
 both_versions() {
-  local dir sha="" i=0 blob
+  local path="$1" dir sha="" i=0 blob rc=0
+  shift
   dir="$(mktemp -d "${GIT_DIR}/syncalibur.both.XXXXXX")" || return 1
   for blob in "$@"; do
-    if [[ -z "${blob}" ]]; then : > "${dir}/${i}"; else git cat-file blob "${blob}" > "${dir}/${i}" || break; fi
-    (( $(head -c 8000 "${dir}/${i}" | LC_ALL=C tr -d '\000' | wc -c) == $(head -c 8000 "${dir}/${i}" | wc -c) )) || break
+    if [[ -z "${blob}" ]]; then : > "${dir}/${i}"; else git cat-file blob "${blob}" > "${dir}/${i}" || rc=1; fi
     # Without a line break at the end the last line of one would run into the first of the other
-    [[ -z "$(tail -c 1 "${dir}/${i}")" ]] || echo >> "${dir}/${i}"
+    if (( rc == 0 )) && [[ -s "${dir}/${i}" ]] && { [[ -n "$(tail -c 1 "${dir}/${i}")" ]]; } 2>/dev/null; then
+      echo >> "${dir}/${i}" || rc=1
+    fi
     i=$(( i + 1 ))
   done
-  (( i == 3 )) && git merge-file -p --union "${dir}/1" "${dir}/0" "${dir}/2" > "${dir}/new" 2>/dev/null \
-    && sha="$(git hash-object -w --stdin < "${dir}/new")"
+  if (( rc == 0 )); then
+    case "${path}" in
+      .syncalibur | .syncalibur.env | syncalibur.env) merge_config "${dir}/0" "${dir}/1" "${dir}/2" > "${dir}/new" || rc=1 ;;
+      *)
+        if ! LC_ALL=C git merge-file -p --union "${dir}/1" "${dir}/0" "${dir}/2" > "${dir}/new" 2> "${dir}/err"; then
+          rc=1
+          if grep -qi binary "${dir}/err"; then rc=2; else cat "${dir}/err" >&2; fi
+        fi
+        ;;
+    esac
+  fi
+  if (( rc == 0 )); then sha="$(git hash-object -w --stdin < "${dir}/new")" || rc=1; fi
   rm -rf "${dir:?}"
-  [[ -n "${sha}" ]] && printf '%s\n' "${sha}"
+  (( rc == 0 )) || return "${rc}"
+  printf '%s\n' "${sha}"
+}
+
+# Unmerged files that only look like text, or that have a merge program of their own (Git LFS): \002 between the names
+not_for_both() {
+  local path attr value
+  while IFS= read -r -d '' path && IFS= read -r -d '' attr && IFS= read -r -d '' value; do
+    case "${attr}=${value}" in
+      filter=lfs) printf '%s\002' "${path}" ;;
+      merge=unspecified | merge=set | merge=text | merge=union | filter=*) ;;
+      *) printf '%s\002' "${path}" ;;
+    esac
+  done < <(unmerged_paths | git check-attr --stdin -z filter merge 2>/dev/null)
 }
 
 # take_side <stage>: every unmerged path gets that stage's version, or goes away if that side has none. Works on the
 # index entries, because 'git checkout --ours' fails for all files at once when one of them has no such side.
 # With "both", the lines of both; a file that only one side still has stays, and of a picture or link this side's.
+# The index comes last: until then 'git merge --abort' can take everything back.
 take_side() {
-  local stage="$1" entry meta path mode sha entry_stage base mine note
-  local -a paths=()
-  local -a entries=()
-  while IFS= read -r -d '' path; do paths+=("${path}"); done < <(unmerged_paths)
-  while IFS= read -r -d '' entry; do entries+=("${entry}"); done < <(git ls-files --full-name -u -z)
+  local stage="$1" dir entry path last="" mode sha note rc=0 i exotic=$'\002'
+  local -a modes=() shas=()
+  dir="$(mktemp -d "${GIT_DIR}/syncalibur.side.XXXXXX")" || return 1
+  for i in info files files-info gone said; do : > "${dir}/${i}"; done
+  [[ "${stage}" != both ]] || exotic="${exotic}$(not_for_both)"
 
-  for path in ${paths[@]+"${paths[@]}"}; do
-    mode="" base="" mine="" note=""
-    for entry in ${entries[@]+"${entries[@]}"}; do
-      [[ "${entry#*$'\t'}" == "${path}" ]] || continue
-      meta="${entry%%$'\t'*}"
-      read -r meta sha entry_stage <<< "${meta}"
-      if [[ "${stage}" == both ]]; then
-        case "${entry_stage}" in
-          1) base="${sha}" ;;
-          2) mode="${meta}" mine="${sha}" ;;
-          3)
-            if [[ -z "${mine}" ]]; then
-              mode="${meta}"
-            elif [[ "${meta}" != 100* || "${mode}" != 100* ]] || ! sha="$(both_versions "${base}" "${mine}" "${sha}")"; then
-              sha="${mine}" note=" (not text: your version)"
-            fi
-            ;;
-        esac
-        continue
+  while true; do
+    IFS= read -r -d '' entry || entry=""
+    path="${entry#*$'\t'}"
+    if [[ -n "${last}" && "${path}" != "${last}" ]]; then
+      note=""
+      if [[ "${stage}" != both ]]; then
+        mode="${modes[stage]:-}" sha="${shas[stage]:-}"
+      elif [[ -z "${modes[2]:-}" || -z "${modes[3]:-}" ]]; then
+        mode="${modes[2]:-${modes[3]:-}}" sha="${shas[2]:-${shas[3]:-}}"
+      else
+        mode="${modes[2]}" i=2
+        if [[ "${modes[2]}" == 100* && "${modes[3]}" == 100* && "${exotic}" != *$'\002'"${last}"$'\002'* ]]; then
+          i=0
+          sha="$(both_versions "${last}" "${shas[1]:-}" "${shas[2]}" "${shas[3]}")" || i=$?
+        fi
+        if (( i == 1 )); then
+          rc=1
+          break
+        elif (( i == 2 )); then
+          sha="${shas[2]}" note=" (not text: your version)"
+        elif [[ "${modes[1]:-}" == "${modes[2]}" ]]; then
+          mode="${modes[3]}" # only the other side made it executable
+        fi
       fi
-      [[ "${entry_stage}" == "${stage}" ]] || continue
-      mode="${meta}"
-      break
-    done
-    if [[ -z "${mode}" ]]; then
-      git --literal-pathspecs rm -q -f --cached -- "${path}" >/dev/null || return 1
-      # Submodule folders stay: they can hold work that is nowhere else
-      if [[ -L "${path}" || ! -d "${path}" ]]; then rm -f -- "${path}" || return 1; fi
-      printf '    %s• %s (deleted)%s\n' "${C_SLATE}" "${path}" "${C_RESET}"
-      continue
+      if [[ -n "${mode}" ]]; then
+        printf '%s %s 0\t%s\0' "${mode}" "${sha}" "${last}" >> "${dir}/info"
+        if [[ "${mode}" != "160000" ]]; then
+          printf '%s %s 0\t%s\0' "${mode}" "${sha}" "${last}" >> "${dir}/files-info"
+          printf '%s\0' "${last}" >> "${dir}/files"
+        fi
+      else
+        note=" (deleted)"
+        for sha in "${shas[@]}"; do break; done # mode 0 removes it; the id only has to look like one
+        printf '0 %s\t%s\0' "${sha}" "${last}" >> "${dir}/info"
+        printf '%s\0' "${last}" >> "${dir}/gone"
+      fi
+      printf '    %s• %s%s%s\n' "${C_SLATE}" "${last}" "${note}" "${C_RESET}" >> "${dir}/said"
+      modes=() shas=()
     fi
-    printf '%s %s 0\t%s\0' "${mode}" "${sha}" "${path}" | git update-index -z --index-info || return 1
-    if [[ "${mode}" != "160000" ]]; then
-      printf '%s\0' "${path}" | git checkout-index -q -f -z --stdin || return 1
-      git --literal-pathspecs update-index -q --refresh -- "${path}" >/dev/null 2>&1 || true
-    fi
-    printf '    %s• %s%s%s\n' "${C_SLATE}" "${path}" "${note}" "${C_RESET}"
-  done
+    [[ -n "${entry}" ]] || break
+    last="${path}" entry="${entry%%$'\t'*}"
+    i="${entry##* }" mode="${entry%% *}" entry="${entry#* }"
+    modes[i]="${mode}" shas[i]="${entry%% *}"
+  done < <(git ls-files --full-name -u -z)
+
+  if (( rc == 0 )) && [[ -s "${dir}/files" ]]; then
+    GIT_INDEX_FILE="${dir}/index" git update-index -z --index-info < "${dir}/files-info" \
+      && GIT_INDEX_FILE="${dir}/index" git checkout-index -q -f -z --stdin < "${dir}/files" || rc=1
+  fi
+  while (( rc == 0 )) && IFS= read -r -d '' path; do
+    # Submodule folders stay: they can hold work that is nowhere else
+    if [[ -L "${path}" || ! -d "${path}" ]]; then rm -f -- "${path}" || rc=1; fi
+  done < "${dir}/gone"
+  if (( rc == 0 )) && [[ -s "${dir}/info" ]]; then
+    git update-index -z --index-info < "${dir}/info" || rc=1
+    git update-index -q --refresh > /dev/null 2>&1 || true
+  fi
+  (( rc )) || cat "${dir}/said"
+  rm -rf "${dir:?}"
+  (( rc == 0 )) || return 1
   ! has_unmerged
 }
 
@@ -8245,7 +8316,7 @@ run_daemon() {
   local look_again=1 last_look=0 full_check=15 cycle_marks="" noop_looks=0
   # idle_snapshot: files that can't be committed and were left alone; hold_snapshot: the last commit failed on these
   local idle_snapshot="" hold_snapshot="" next_hold_retry=0 hold_delay=15 snap commit_rc fs_event=1
-  local push_pending=0 next_retry=0 retry_delay="${RETRY_BASE}" checked="" blocked_head="" force_sync=0 was_paused=1
+  local push_pending=0 next_retry=0 retry_delay="${RETRY_BASE}" took checked="" blocked_head="" force_sync=0 was_paused=1
   local last_commit_ts=0 first_commit_ts=0 last_cycle=0 only_main=0 tried_head="" last_pull=0 was_offline=0 wait_secs offline_delay=20
   (( RETRY_BASE < offline_delay )) && offline_delay="${RETRY_BASE}"
 
@@ -8485,7 +8556,7 @@ run_daemon() {
           should_open_pr=1
         fi
 
-        rc=0
+        rc=0 took="${SECONDS}"
         if (( only_main )); then
           should_open_pr=0
         fi
@@ -8515,8 +8586,11 @@ run_daemon() {
           *)
             # Blocked: the pull decides when it goes on
             if (( ! PULL_BLOCKED )); then
-              next_retry=$(( $(date +%s) + retry_delay ))
-              (( rc == 4 )) || log "↻ Retrying the push in ${retry_delay}s."
+              # A backup that says nothing costs its whole time limit, and nothing else happens meanwhile
+              took=$(( (SECONDS - took) * 5 ))
+              (( MIRROR_BEHIND && took > retry_delay )) || took="${retry_delay}"
+              next_retry=$(( $(date +%s) + took ))
+              (( rc == 4 )) || log "↻ Retrying the push in ${took}s."
               retry_delay=$(( retry_delay * 2 > RETRY_MAX ? RETRY_MAX : retry_delay * 2 ))
             fi
             ;;

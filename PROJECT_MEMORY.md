@@ -86,7 +86,7 @@ Held back by the shell (`block_reason`): sensitive names (`matches_sensitive`: a
 
 - Signatures and credential assignments run on all content of every file. Only the entropy guess (tokens of 24 characters or more, 4.4 bits per character or more, not word-like) skips comments, test files, lock files and generated bundles. In documents it only looks at the value of a credential assignment.
 - Plain hex, UUIDs, paths, URLs, placeholders and documented example keys pass. `*.example`, `*.sample`, `*.template`, `*.dist`, `*.default` and `*.skel` are not judged by name.
-- `forgiveKnownTokens`: a secret that the committed version of the file has does not hold back an edit. It compares the whole secret (`secretHit.known`; for a private key the block up to `-----END`), because keys of one kind all begin the same. Private keys in base64 are never forgiven.
+- `forgiveKnownTokens`: a secret that the committed version of the file has does not hold back an edit. `knownPart` decides what has to be the same: a token with a shape of its own as a whole token; passwords and assignments as the whole line, because nobody can tell where such a value ends; private keys as all their lines, because keys of one kind begin the same.
 - Reports name the kind and the line and never contain the secret.
 
 ### Syntax gate
@@ -116,10 +116,10 @@ Checks for Kubernetes, Dockerfile and Terraform exist in `main.go`, but they are
 
 - Remote: `SYNCALIBUR_REMOTE`, else `all`, else `origin`, else the first. With `all`, pulls come from `origin`.
 - Several push URLs are pushed one after another, the one we pull from first, each with its own `refs/syncalibur/pushed/` ref. While the others wait for their next try (`MIRROR_BEHIND`), new commits still go to the first.
-- `FETCH_LIMIT` and `PUSH_LIMIT` grow when git takes too long and go back after a quick one. HTTPS that sends nothing for 180 seconds is cut off (`GIT_HTTP_LOW_SPEED_TIME`).
+- `FETCH_LIMIT` and `PUSH_LIMITS` (per target) grow when git takes too long and go back after a quick one. A second target that used up its limit waits five times as long, because nothing else happens while git waits. HTTPS that sends nothing for 180 seconds is cut off (`GIT_HTTP_LOW_SPEED_TIME`).
 - A protected branch (`GH006`) goes to `sync/auto-<time>` with a pull request (`gh` or `glab`).
 - Somebody was faster (`SOMEBODY_WAS_FASTER`): pull without waiting for a quiet moment and push again, up to four times. Nothing new came in = it is another problem, and reported.
-- An HTTP error or a refused login is a failure, not "offline". A connection that breaks off in the middle of a push (`connection_was_cut`) counts as offline once, the second time in a row as a failure. The network probe only saves time: after 5 minutes of "unreachable" the real command is tried anyway.
+- An HTTP error or a refused login is a failure, not "offline". A connection that breaks off in the middle of a push (`connection_was_cut`) counts as offline once per target, the second time in a row as a failure. The network probe only saves time: after 5 minutes of "unreachable" the real command is tried anyway.
 
 **Locks:** `is_lock_held_by_process`, `heal_stale_index_lock` and `heal_stale_ref_locks` remove a git lock only after 10 minutes and only when no git process works in the repository.
 
